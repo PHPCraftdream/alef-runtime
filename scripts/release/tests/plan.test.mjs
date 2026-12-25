@@ -11,7 +11,7 @@ import { copyInto, filesToCopy } from '../publish-package.mjs';
 
 const PLATFORMS = [
   { os: 'windows-latest', name: 'windows-x64', target: 'x86_64-pc-windows-msvc', bin: 'alef.exe' },
-  { os: 'macos-14', name: 'macos-arm64', target: 'aarch64-apple-darwin', bin: 'alef' },
+  { os: 'macos-15', name: 'macos-arm64', target: 'aarch64-apple-darwin', bin: 'alef' },
   { os: 'macos-15-intel', name: 'macos-x64', target: 'x86_64-apple-darwin', bin: 'alef' },
   { os: 'ubuntu-24.04', name: 'linux-x64', target: 'x86_64-unknown-linux-gnu', bin: 'alef' },
 ];

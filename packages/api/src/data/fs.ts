@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import type { DirEntry, FileStat, Volume, VolumeEvent, WatchEvent } from '../../types/index.ts';
+import type { DirEntry, FileStat, TransferProgress, Volume, VolumeEvent, WatchEvent } from '../../types/index.ts';
 import { openReadable, openWritable, type Readable, type Writable } from '../core/stream.ts';
 import { call } from '../core/transport.ts';
 import type { Cancelable } from '../core/events.ts';
@@ -171,6 +171,30 @@ export interface TreeOptions extends Cancelable {
   recursive?: boolean;
 }
 
+export interface TransferOptions extends Cancelable {
+  /** Replace a file that is at the target; without it the call fails with `ALREADY_EXISTS`. A folder is never replaced by `copy`. */
+  overwrite?: boolean;
+  /** Told a few times a second how far the work is; at the end once more, with everything done. */
+  onProgress?: (progress: TransferProgress) => void;
+}
+
+export interface CopyOptions extends TransferOptions {
+  /** A link inside the folder: made anew in the copy (default) or left out. It is never followed. */
+  links?: 'copy' | 'skip';
+}
+
+/** With `onProgress` the runtime answers with a stream that ends with the work; closing it stops the work. */
+async function transfer(command: string, args: Record<string, unknown>, options: TransferOptions): Promise<void> {
+  const { signal, onProgress } = options;
+  if (!onProgress) return call<void>(command, args, { signal });
+  signal?.throwIfAborted();
+  const { stream } = await call<{ stream: number }>(command, { ...args, progress: true }, { signal });
+  for await (const frame of await openReadable(stream, { signal })) {
+    if (frame.kind === 'json') onProgress(frame.value as TransferProgress);
+  }
+  signal?.throwIfAborted();
+}
+
 /**
  * Files and folders. A path must lie inside `permissions.fs.read` (reading, listing, looking at) or
  * `permissions.fs.write` (changing), or be one the user picked in a dialog; anything else fails with
@@ -227,13 +251,21 @@ export const fs = {
     return call<void>('fs.remove', { path, recursive }, rest);
   },
 
-  /** Moves or renames; both ends must lie in `fs.write`. */
-  rename: (from: string, to: string, options: Cancelable = {}): Promise<void> =>
-    call<void>('fs.rename', { from, to }, options),
+  /**
+   * Moves or renames; both ends must lie in `fs.write`. To another disk the entry is copied and then
+   * removed; `onProgress` tells of that copy. A link is moved as a link. Aborting `signal` before the
+   * copy is whole leaves the source as it was.
+   */
+  rename: (from: string, to: string, options: TransferOptions = {}): Promise<void> =>
+    transfer('fs.rename', { from, to, overwrite: options.overwrite }, options),
 
-  /** Copies a file, or a folder with everything in it (the target must not be there, links inside are refused). */
-  copy: (from: string, to: string, options: Cancelable = {}): Promise<void> =>
-    call<void>('fs.copy', { from, to }, options),
+  /**
+   * Copies a file, or a folder with everything in it, with times and rights where the disk keeps
+   * them. The target appears only when it is whole: a failure or an aborted `signal` leaves nothing
+   * behind. Folders are not merged.
+   */
+  copy: (from: string, to: string, options: CopyOptions = {}): Promise<void> =>
+    transfer('fs.copy', { from, to, overwrite: options.overwrite, links: options.links }, options),
 
   /** Opens a file; the handle must be closed (it is, with the document). */
   open: async (path: string, options: FileOpenOptions = {}): Promise<FileHandle> => {

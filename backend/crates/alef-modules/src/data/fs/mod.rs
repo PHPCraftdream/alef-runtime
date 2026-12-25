@@ -23,7 +23,7 @@ pub(in crate::data) mod space;
 mod volume;
 mod watch;
 
-pub use meta::dto::{DirEntry, FileKind, FileStat};
+pub use meta::dto::{DirEntry, FileKind, FileStat, TransferProgress};
 
 /// A file another module fills (`http.download`): the path as `permissions.fs.write` lets it be written,
 /// or its place in the stand-in when the user chose one.
@@ -96,9 +96,27 @@ struct WatchArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TwoPaths {
+struct RenameArgs {
     from: String,
     to: String,
+    #[serde(default)]
+    overwrite: bool,
+    /// Answer with a stream of `TransferProgress`.
+    #[serde(default)]
+    progress: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyArgs {
+    from: String,
+    to: String,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default)]
+    links: ops::tree::Links,
+    #[serde(default)]
+    progress: bool,
 }
 
 /// Runs a blocking operation of the disk off the async threads.
@@ -274,14 +292,16 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                 let place = at
                     .place(&ctx, Permission::FsWrite, &args.path, Reach::Entry)
                     .await?;
-                blocking(move || ops::remove(&place, args.recursive)).await?;
-                null()
+                ops::transfer::run(&ctx, false, move |watcher| {
+                    ops::tree::remove(&place, args.recursive, watcher)
+                })
+                .await
             }
         })?;
 
     let at = space.clone();
     registry
-        .command::<TwoPaths>("fs.rename")?
+        .command::<RenameArgs>("fs.rename")?
         .handler(move |ctx, args| {
             let at = at.clone();
             async move {
@@ -291,14 +311,16 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                 let to = at
                     .place(&ctx, Permission::FsWrite, &args.to, Reach::Entry)
                     .await?;
-                blocking(move || ops::rename(&from, &to)).await?;
-                null()
+                ops::transfer::run(&ctx, args.progress, move |watcher| {
+                    ops::tree::rename(&from, &to, args.overwrite, watcher)
+                })
+                .await
             }
         })?;
 
     let at = space.clone();
     registry
-        .command::<TwoPaths>("fs.copy")?
+        .command::<CopyArgs>("fs.copy")?
         .handler(move |ctx, args| {
             let at = at.clone();
             async move {
@@ -308,8 +330,10 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                 let to = at
                     .place(&ctx, Permission::FsWrite, &args.to, Reach::Through)
                     .await?;
-                blocking(move || ops::copy(&from, &to)).await?;
-                null()
+                ops::transfer::run(&ctx, args.progress, move |watcher| {
+                    ops::tree::copy(&from, &to, args.overwrite, args.links, watcher)
+                })
+                .await
             }
         })?;
 

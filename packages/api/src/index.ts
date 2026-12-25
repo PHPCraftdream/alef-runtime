@@ -157,6 +157,7 @@ export type {
   SessionId,
   StreamId,
   Theme,
+  TransferProgress,
   WatchEvent,
   WatchKind,
   WindowDef,

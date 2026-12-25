@@ -180,8 +180,8 @@ mod tests {
             let _ = send.send(result);
         });
         let rendered = receive
-            .recv_timeout(Duration::from_secs(5))
-            .expect("macOS icon rendering worker exceeded five seconds")
+            .recv_timeout(Duration::from_secs(60))
+            .expect("macOS icon rendering worker exceeded a minute (the first lookup of a cold system takes seconds)")
             .expect("macOS icon rendering failed");
         worker.join().expect("macOS icon rendering worker panicked");
         for (requested, png, width, height) in rendered {

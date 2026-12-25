@@ -69,8 +69,35 @@ test('the commands that change carry their paths and options', async () => {
   assert.deepEqual((await sent('fs.remove', () => fs.remove('/d', { recursive: true }))).args, { path: '/d', recursive: true });
   assert.deepEqual((await sent('fs.rename', () => fs.rename('/a', '/b'))).args, { from: '/a', to: '/b' });
   assert.deepEqual((await sent('fs.copy', () => fs.copy('/a', '/b'))).args, { from: '/a', to: '/b' });
+  assert.deepEqual((await sent('fs.rename', () => fs.rename('/a', '/b', { overwrite: true }))).args, { from: '/a', to: '/b', overwrite: true });
+  assert.deepEqual((await sent('fs.copy', () => fs.copy('/a', '/b', { overwrite: true, links: 'skip' }))).args, { from: '/a', to: '/b', overwrite: true, links: 'skip' });
   assert.equal((await sent('fs.tempFile', () => fs.tempFile(), { json: '/cache/tmp/alef-1' })).result, '/cache/tmp/alef-1');
   assert.equal((await sent('fs.tempDir', () => fs.tempDir(), { json: '/cache/tmp/alef-2' })).result, '/cache/tmp/alef-2');
+});
+
+test('a transfer with onProgress is told step by step and ends with the stream', async () => {
+  const step = (bytes, files) => ({ bytes, totalBytes: 9, files, totalFiles: 2 });
+  for (const [command, run] of [['fs.copy', fs.copy], ['fs.rename', fs.rename]]) {
+    streams.set(31, { chunks: [join(jsonFrame(step(4, 1)), jsonFrame(step(9, 2)), endFrame())] });
+    const told = [];
+    const { args } = await sent(command, () => run('/a', '/b', { onProgress: done => told.push(done) }), { json: { stream: 31 } });
+    assert.deepEqual(args, { from: '/a', to: '/b', progress: true });
+    assert.deepEqual(told, [step(4, 1), step(9, 2)]);
+    streams.set(31, { chunks: [join(jsonFrame(step(4, 1)), errorFrame({ code: 'ALREADY_EXISTS', message: 'no' }))] });
+    await assert.rejects(run('/a', '/b', { onProgress() {} }), error => error instanceof AlefError && error.code === 'ALREADY_EXISTS');
+  }
+});
+
+test('an aborted transfer closes the stream and rejects', { timeout: 10000 }, async () => {
+  const live = liveStream();
+  streams.set(32, live.reply ?? live);
+  replies.set('fs.copy', { json: { stream: 32 } });
+  const controller = new AbortController();
+  const before = runtime.calls('runtime.stream.close').length;
+  const copying = fs.copy('/a', '/b', { signal: controller.signal, onProgress: () => controller.abort(new Error('enough')) });
+  live.push(jsonFrame({ bytes: 1, totalBytes: 9, files: 0, totalFiles: 1 }));
+  await assert.rejects(copying);
+  assert.equal(runtime.calls('runtime.stream.close').length, before + 1);
 });
 
 test('a failure keeps the code of its cause and the signal reaches fetch', async () => {

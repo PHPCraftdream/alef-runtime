@@ -4,7 +4,7 @@
 import { spawnSync } from 'node:child_process';
 import * as nodeCrypto from 'node:crypto';
 import { createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, hkdfSync, pbkdf2Sync, randomBytes, scryptSync } from 'node:crypto';
-import { closeSync, createReadStream, existsSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import { join } from 'node:path';
 
@@ -20,6 +20,12 @@ const FS_CHECKS = [
   'fs-volumes-list-mounted-roots-and-watch-stream-opens-and-closes', 'fs-watch-reports-real-metadata-change',
   'fs-volume-watch-reports-linux-mount-and-unmount',
 ];
+
+/** The page polls the file: it appears with all of its content or not at all. */
+const writeWhole = (path, text) => {
+  writeFileSync(`${path}.part`, text);
+  renameSync(`${path}.part`, path);
+};
 
 const FS_SUBSTITUTE_CHECKS = [
   'fs-a-stand-in-starts-as-an-empty-folder', 'fs-a-stand-in-keeps-what-is-written-and-answers-like-a-disk',
@@ -303,7 +309,7 @@ export function dataScenarios({ drive, exe, verbose }) {
           if (mountSkip || mounted || volumeError || !existsSync(mountReady) || existsSync(mountStatus)) return;
           const result = spawnSync('sudo', ['-n', 'mount', '-t', 'tmpfs', '-o', 'size=1m', 'alef-e2e', mountRoot], { encoding: 'utf8', timeout: 10000 });
           mounted = !result.error && result.status === 0;
-          try { writeFileSync(mountStatus, JSON.stringify({ ok: mounted, error: result.error?.message ?? result.stderr ?? `mount exited ${result.status}` })); }
+          try { writeWhole(mountStatus, JSON.stringify({ ok: mounted, error: result.error?.message ?? result.stderr ?? `mount exited ${result.status}` })); }
           catch (error) { volumeError = error; }
         } catch (error) { volumeError = error; }
       }, 100);
@@ -312,7 +318,7 @@ export function dataScenarios({ drive, exe, verbose }) {
           if (volumeError || !mounted || !existsSync(unmountReady) || existsSync(unmountStatus)) return;
           const result = spawnSync('sudo', ['-n', 'umount', mountRoot], { encoding: 'utf8', timeout: 10000 });
           if (!result.error && result.status === 0) mounted = false;
-          try { writeFileSync(unmountStatus, JSON.stringify({ ok: !mounted, error: result.error?.message ?? result.stderr ?? `umount exited ${result.status}` })); }
+          try { writeWhole(unmountStatus, JSON.stringify({ ok: !mounted, error: result.error?.message ?? result.stderr ?? `umount exited ${result.status}` })); }
           catch (error) { volumeError = error; }
         } catch (error) { volumeError = error; }
       }, 100);

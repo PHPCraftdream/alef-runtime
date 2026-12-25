@@ -36,7 +36,15 @@ export type DirEntry = { name: string,
   /**
    * The path of the entry as the application names it.
    */
-  path: string, kind: FileKind, size: number, };
+  path: string, kind: FileKind, size: number,
+  /**
+   * Milliseconds since the Unix epoch; absent where the file system keeps no such time.
+   */
+  modified?: number,
+  /**
+   * The desktop hides it: the attribute of Windows and macOS, the leading dot outside Windows.
+   */
+  hidden: boolean, readonly: boolean, };
 
 export type FileKind = "file" | "dir" | "symlink" | "other";
 
@@ -99,6 +107,15 @@ export type Role = { id: string, title: string, description: string,
    * What the role can do (`text`, `tool_calls`, `usage`, `cancel`).
    */
   capabilities: Array<string>, };
+
+/**
+ * How far `fs.copy` or `fs.rename` to another disk is.
+ */
+export type TransferProgress = { bytes: number, totalBytes: number,
+  /**
+   * Files and links; folders are not counted.
+   */
+  files: number, totalFiles: number, };
 
 export type UpdaterCheckReply = { available: boolean, version?: string, notes?: string, runtime?: UpdaterRuntimeRequirement, };
 
