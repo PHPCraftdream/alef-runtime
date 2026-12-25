@@ -188,7 +188,8 @@ async function transfer(command: string, args: Record<string, unknown>, options:
   const { signal, onProgress } = options;
   if (!onProgress) return call<void>(command, args, { signal });
   signal?.throwIfAborted();
-  const { stream } = await call<{ stream: number }>(command, { ...args, progress: true }, { signal });
+  // Not tied to the signal: the work has begun, and only its stream can stop it.
+  const { stream } = await call<{ stream: number }>(command, { ...args, progress: true });
   for await (const frame of await openReadable(stream, { signal })) {
     if (frame.kind === 'json') onProgress(frame.value as TransferProgress);
   }

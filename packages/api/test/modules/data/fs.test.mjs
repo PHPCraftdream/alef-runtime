@@ -100,6 +100,15 @@ test('an aborted transfer closes the stream and rejects', { timeout: 10000 }, as
   assert.equal(runtime.calls('runtime.stream.close').length, before + 1);
 });
 
+test('a transfer aborted before its stream is open is stopped all the same', { timeout: 10000 }, async () => {
+  const controller = new AbortController();
+  replies.set('fs.copy', { get json() { controller.abort(); return { stream: 33 }; } });
+  const before = runtime.calls('runtime.stream.close').length;
+  await assert.rejects(fs.copy('/a', '/b', { signal: controller.signal, onProgress() {} }), { name: 'AbortError' });
+  const closed = runtime.calls('runtime.stream.close').slice(before);
+  assert.deepEqual(closed.map(request => runtime.argsOf(request)), [{ id: 33 }]);
+});
+
 test('a failure keeps the code of its cause and the signal reaches fetch', async () => {
   for (const code of ['NOT_FOUND', 'ALREADY_EXISTS', 'NOT_A_DIRECTORY', 'IS_A_DIRECTORY', 'DIRECTORY_NOT_EMPTY', 'PERMISSION_DENIED']) {
     replies.set('fs.remove', { status: 409, json: { code, message: 'no' } });
