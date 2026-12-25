@@ -168,10 +168,12 @@ fn copy_file(
     #[cfg(target_os = "macos")]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        /// `sys/clonefile.h`; libc lacks it.
+        const CLONE_NOFOLLOW: u32 = 0x1;
         let source = CString::new(from.as_os_str().as_bytes())?;
         let target = CString::new(to.as_os_str().as_bytes())?;
         // SAFETY: both are NUL-terminated strings that outlive the call.
-        if unsafe { libc::clonefile(source.as_ptr(), target.as_ptr(), libc::CLONE_NOFOLLOW) } == 0 {
+        if unsafe { libc::clonefile(source.as_ptr(), target.as_ptr(), CLONE_NOFOLLOW) } == 0 {
             step(meta.len());
             return Ok(());
         }
