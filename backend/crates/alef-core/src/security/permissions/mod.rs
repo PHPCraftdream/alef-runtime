@@ -48,6 +48,8 @@ pub enum Permission {
     NetSocket,
     /// Open a `shell.openExternal` URL.
     ShellOpenExternal,
+    /// Start a program or open a file as a double click would (`shell.launch`).
+    ShellLaunch,
     /// Read the clipboard (`clipboard.read`).
     ClipboardRead,
     /// Register global shortcuts (`shortcut.global`).
@@ -92,6 +94,7 @@ impl Permission {
             Self::NetHttp => "net.http",
             Self::NetSocket => "net.socket",
             Self::ShellOpenExternal => "shell.openExternal",
+            Self::ShellLaunch => "shell.launch",
             Self::ClipboardRead => "clipboard.read",
             Self::ShortcutGlobal => "shortcut.global",
             Self::Tray => "tray",
@@ -124,6 +127,7 @@ pub enum Reach {
 /// (as the manifest wrote it) and the place inside that scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shadow {
+    /// For `$DISKS` on Windows the drive or share follows the scope.
     pub scope: String,
     pub inside: PathBuf,
 }
@@ -197,6 +201,8 @@ pub struct PermissionSet {
     http: Vec<Scoped<UrlScope>>,
     socket: Vec<Scoped<SocketScope>>,
     shell: Vec<Scoped<UrlScope>>,
+    /// Start programs (`shell.launch`).
+    launch: bool,
     env: HashSet<String>,
     clipboard: bool,
     shortcut: bool,
@@ -225,13 +231,22 @@ pub struct PermissionSet {
     protected: Vec<Vec<String>>,
 }
 
+/// The scope of every disk, written the same on every system.
+const ALL_DISKS: &str = "$DISKS/**";
+
 /// `$VAR` is only valid as the first path segment; its value is taken literally. A scope whose
 /// base names a folder of Rush (the model keys live there) is not even askable.
 fn path_pattern(scope: &str, vars: &PathVars) -> Result<PathPattern, AlefError> {
+    if scope == ALL_DISKS {
+        return Ok(PathPattern::all_disks());
+    }
     let parsed = match scope.strip_prefix('$') {
         Some(rest) => {
             let end = rest.find(['/', '\\']).unwrap_or(rest.len());
             let name = &rest[..end];
+            if name == "DISKS" {
+                return Err(invalid(format!("$DISKS is only written as {ALL_DISKS}")));
+            }
             if name == "APP" && vars.app.is_none() {
                 return Err(invalid("$APP is unavailable for archive applications"));
             }
@@ -345,6 +360,7 @@ impl PermissionSet {
             http: scoped(&policy.net.http, UrlScope::parse)?,
             socket: scoped(&policy.net.socket, SocketScope::parse)?,
             shell: scoped(&policy.shell.open_external, UrlScope::parse)?,
+            launch: policy.shell.launch,
             env,
             clipboard: policy.clipboard.read,
             shortcut: policy.shortcut.global,
@@ -390,12 +406,13 @@ impl PermissionSet {
         self
     }
 
-    fn is_protected(&self, components: &[String]) -> bool {
+    fn is_protected(&self, path: &Path, components: &[String]) -> bool {
         rush::protected(components)
             || self.protected.iter().any(|folder| {
                 components.len() >= folder.len()
                     && folder.iter().zip(components).all(|(a, b)| same(a, b))
             })
+            || rush::aliased(path, &self.protected)
     }
 
     /// Whether the manifest allows elevating (`runas`) items of the context menu.
@@ -470,6 +487,7 @@ impl PermissionSet {
             (self.shortcut, "shortcut.global"),
             (self.tray, "tray"),
             (self.context_menu, "shell.contextMenu"),
+            (self.launch, "shell.launch"),
             (self.secrets, "secrets"),
             (self.webcrypto, "webcrypto"),
             (self.camera, "media.camera"),
@@ -604,6 +622,7 @@ impl PermissionSet {
             Permission::ShortcutGlobal => flag(self.shortcut, "shortcut.global"),
             Permission::Tray => flag(self.tray, "tray"),
             Permission::ShellContextMenu => flag(self.context_menu, "shell.contextMenu"),
+            Permission::ShellLaunch => flag(self.launch, "shell.launch"),
             Permission::Secrets => flag(self.secrets, "secrets"),
             Permission::WebCrypto => flag(self.webcrypto, "webcrypto"),
             Permission::MediaCamera => flag(self.camera, "media.camera"),
@@ -733,7 +752,7 @@ impl PermissionSet {
             })
             .ok_or_else(|| refusal(permission))?;
         let components = parts(&resolved);
-        if self.is_protected(&components) {
+        if self.is_protected(&resolved, &components) {
             return Err(refusal(permission));
         }
         if grants.allows(write, &components) {
@@ -749,7 +768,11 @@ impl PermissionSet {
             Some((Decision::Deny, _)) | None => Err(refusal(permission)),
             Some((decision, entry)) => Ok(Authorized {
                 shadow: (decision == Decision::Substitute).then(|| Shadow {
-                    scope: entry.raw.clone(),
+                    // Each drive of `$DISKS` has a stand-in of its own.
+                    scope: match entry.scope.volume(&components) {
+                        Some(volume) => format!("{}@{volume}", entry.raw),
+                        None => entry.raw.clone(),
+                    },
                     inside: entry.scope.inside(&components),
                 }),
                 path: resolved,

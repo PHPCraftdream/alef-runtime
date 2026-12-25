@@ -97,6 +97,11 @@ async function main() {
   await check('shell-open-path-does-not-start-a-program', async () => {
     await expectCode('a program', shell.openPath(t.tool), 'PERMISSION_DENIED');
   });
+  await check('shell-launch-hands-a-program-to-the-desktop', async () => {
+    await shell.launch(t.tool);
+    await expectCode('launch outside', shell.launch(t.outside), 'PERMISSION_DENIED');
+    await expectCode('launch of nothing', shell.launch(t.gone), 'NOT_FOUND');
+  });
   await check('shell-a-path-that-is-not-there-is-not-found', async () => {
     for (const command of ['openPath', 'showInFolder', 'trash']) {
       await expectCode(`${command} of nothing`, shell[command](t.gone), 'NOT_FOUND');

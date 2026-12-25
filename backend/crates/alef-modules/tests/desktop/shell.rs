@@ -370,6 +370,79 @@ async fn unknown_fields_and_wrong_shapes_are_refused() {
     assert!(asked(&fixture).is_empty());
 }
 
+/// `open_manifest(true, false)` with `shell.launch`.
+fn launch_manifest() -> String {
+    open_manifest(true, false).replace(
+        "        openExternal: [ https://example.com/docs/* ]",
+        "        openExternal: [ https://example.com/docs/* ]\n        launch: true",
+    )
+}
+
+#[tokio::test]
+async fn launch_hands_a_program_over_and_needs_its_right_and_a_readable_file() {
+    let fixture = Fixture::new(Some(&launch_manifest()), &[]).await;
+    let directory = workdir(&fixture);
+    let program = directory.path().join("setup.exe");
+    fs::write(&program, "x").unwrap();
+    let body = json!({ "path": program.to_string_lossy() });
+    fixture
+        .call("shell.launch", body.clone())
+        .await
+        .expect("launch");
+    assert_eq!(
+        asked(&fixture),
+        [ShellRequest {
+            operation: "launch",
+            target: text(&program)
+        }]
+    );
+    let outside = tempfile::tempdir().unwrap();
+    for (path, code) in [
+        (
+            outside.path().join("setup.exe"),
+            ErrorCode::PermissionDenied,
+        ),
+        (directory.path().join("never-was.exe"), ErrorCode::NotFound),
+    ] {
+        let error = fixture
+            .call("shell.launch", json!({ "path": path.to_string_lossy() }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code, "{path:?}");
+    }
+    assert_eq!(asked(&fixture).len(), 1);
+    let without = Fixture::new(Some(&open_manifest(true, false)), &[]).await;
+    let error = without.call("shell.launch", body).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::PermissionDenied);
+    assert!(asked(&without).is_empty());
+}
+
+/// A shell script is started directly, in its own folder.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn the_system_shell_starts_an_executable_in_its_folder() {
+    use std::{os::unix::fs::PermissionsExt, thread, time::Duration};
+    let directory = tempfile::tempdir().unwrap();
+    let script = directory.path().join("tool");
+    fs::write(&script, "#!/bin/sh\nprintf done > part && mv part ran\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    // A test forking at the same moment may still hold the script open for writing.
+    let mut tries = 0;
+    while let Err(error) = SystemShell.launch(&script) {
+        tries += 1;
+        assert!(tries < 100, "{error}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let ran = directory.path().join("ran");
+    for _ in 0..500 {
+        if ran.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read_to_string(ran).unwrap(), "done");
+}
+
 #[test]
 #[ignore = "moves a file to the trash of the desktop"]
 fn the_system_trash_takes_a_file_and_a_folder() {

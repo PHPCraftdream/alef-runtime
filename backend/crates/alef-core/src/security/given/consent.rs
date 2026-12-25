@@ -87,11 +87,10 @@ impl Right {
     /// Why the right is red: it runs whatever it is told, so allowing it bypasses every other
     /// protection, including the folder of Rush and the model keys it holds.
     fn is_red(&self) -> bool {
-        match (&self.scope, self.permission.as_str()) {
-            (None, "ai.builtin.exec" | "ai.builtin.bash") => true,
-            (Some(_), "cli.exec") => true,
-            _ => false,
-        }
+        matches!(
+            (&self.scope, self.permission.as_str()),
+            (None, "ai.builtin.exec" | "ai.builtin.bash" | "shell.launch") | (Some(_), "cli.exec")
+        )
     }
 
     pub fn level(&self) -> RiskLevel {

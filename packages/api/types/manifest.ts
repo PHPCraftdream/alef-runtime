@@ -394,7 +394,11 @@ export type ShellPermissions = {
   /**
    * Whether an elevating (`runas`) item may be invoked; refused when omitted.
    */
-  contextMenuRunas?: boolean, };
+  contextMenuRunas?: boolean,
+/**
+ * Whether the page may start programs (`shell.launch`); denied when omitted.
+ */
+launch?: boolean, };
 
 /**
  * Global shortcut permissions.

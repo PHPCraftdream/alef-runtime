@@ -121,6 +121,10 @@ pub struct ShellPermissions {
     #[serde(default, rename = "contextMenuRunas")]
     #[ts(optional, as = "Option<bool>")]
     pub context_menu_runas: bool,
+    /// Whether the page may start programs (`shell.launch`); denied when omitted.
+    #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
+    pub launch: bool,
 }
 
 /// Clipboard permissions.
