@@ -169,6 +169,25 @@ test('images travel as PNG bytes, and no image is null', async () => {
   assert.equal((await sent('clipboard.readImage', () => clipboard.readImage(), { json: null })).result, null);
 });
 
+test('files are read as they are and written as a body of paths with the operation', async () => {
+  const held = { paths: ['/home/a', '/home/тест'], operation: 'cut' };
+  const read = await sent('clipboard.readFiles', () => clipboard.readFiles(), { json: held });
+  assert.deepEqual(read.result, held);
+  assert.equal(read.args, null);
+
+  const paths = ['/home/a b'];
+  const copied = await sent('clipboard.writeFiles', () => clipboard.writeFiles(paths));
+  assert.deepEqual(copied.args, { operation: 'copy' });
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(copied.request.body)), paths);
+  const cut = await sent('clipboard.writeFiles', () => clipboard.writeFiles(paths, { operation: 'cut' }));
+  assert.deepEqual(cut.args, { operation: 'cut' });
+
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(clipboard.writeFiles(paths, { signal: controller.signal }), { name: 'AbortError' });
+  await assert.rejects(clipboard.readFiles({ signal: controller.signal }), { name: 'AbortError' });
+});
+
 test('reading without the permission rejects, and the signal reaches fetch', async () => {
   replies.set('clipboard.readText', { status: 403, json: DENIED });
   await assert.rejects(clipboard.readText(), error => error instanceof AlefError && error.code === 'PERMISSION_DENIED');

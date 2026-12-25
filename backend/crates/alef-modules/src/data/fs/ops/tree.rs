@@ -224,10 +224,8 @@ fn copy_file(
     step: &mut dyn FnMut(u64) -> bool,
 ) -> io::Result<()> {
     use std::ffi::c_void;
-    use windows_sys::Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{CopyFileExW, COPY_FILE_FAIL_IF_EXISTS},
-    };
+    use windows_sys::Win32::{Foundation::HANDLE, Storage::FileSystem::CopyFileExW};
+    const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x1;
     /// A link put in place of the file meanwhile is copied as a link.
     const COPY_FILE_COPY_SYMLINK: u32 = 0x800;
     const PROGRESS_CONTINUE: u32 = 0;

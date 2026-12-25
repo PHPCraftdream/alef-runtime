@@ -109,6 +109,8 @@ const ARGS = {
   'clipboard.writeHtml': ['probe'],
   'clipboard.readImage': [],
   'clipboard.writeImage': [new Uint8Array(1)],
+  'clipboard.readFiles': [],
+  'clipboard.writeFiles': [['/probe']],
   'fs.readBytes': ['/probe'],
   'fs.readText': ['/probe'],
   'fs.writeBytes': ['/probe', new Uint8Array(1)],

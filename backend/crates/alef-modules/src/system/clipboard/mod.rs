@@ -1,8 +1,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `clipboard`: text, HTML and PNG images. Reading needs the `clipboard.read` permission, writing
-//! none. Text, HTML and images travel as bytes (UTF-8, UTF-8, PNG) because they outgrow a JSON body.
+//! `clipboard`: text, HTML, PNG images and files. Reading needs the `clipboard.read` permission,
+//! writing none (files: the document's own filesystem rights, see [`files`]). Text, HTML and images travel as bytes (UTF-8, UTF-8, PNG) because they outgrow a JSON body.
 //! The system clipboard is one [`ClipboardBackend`]; another one, kept in memory, serves runs that
 //! must not touch the clipboard of the user.
+mod files;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+use linux as native;
+#[cfg(target_os = "macos")]
+use macos as native;
+#[cfg(windows)]
+use windows as native;
+
+pub use files::{FileList, FileOperation, MAX_GRANTED};
+
 use std::{
     fmt::Debug,
     io::Cursor,
@@ -39,6 +56,9 @@ pub trait ClipboardBackend: Send + Sync + Debug {
     fn write_html(&self, html: &str) -> Result<(), AlefError>;
     fn read_image(&self) -> Result<Option<Image>, AlefError>;
     fn write_image(&self, image: Image) -> Result<(), AlefError>;
+    /// The files on the clipboard; no paths when there are none.
+    fn read_files(&self) -> Result<FileList, AlefError>;
+    fn write_files(&self, files: &FileList) -> Result<(), AlefError>;
 }
 
 /// The clipboard of the desktop. One handle lives as long as the backend: on X11 whoever wrote the
@@ -133,6 +153,17 @@ impl ClipboardBackend for SystemClipboard {
         };
         self.with(|clipboard| clipboard.set_image(data))
     }
+
+    // Not arboard: it lacks the mark of a cut. The lock keeps our own calls apart.
+    fn read_files(&self) -> Result<FileList, AlefError> {
+        let _handle = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        native::read()
+    }
+
+    fn write_files(&self, files: &FileList) -> Result<(), AlefError> {
+        let _handle = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        native::write(files)
+    }
 }
 
 /// A clipboard that lives in this process only. Like the real one it holds one thing at a time:
@@ -149,6 +180,7 @@ enum Held {
     Text(String),
     Html(String),
     Picture(Image),
+    Files(FileList),
 }
 
 impl MemoryClipboard {
@@ -191,6 +223,18 @@ impl ClipboardBackend for MemoryClipboard {
 
     fn write_image(&self, image: Image) -> Result<(), AlefError> {
         *self.held() = Held::Picture(image);
+        Ok(())
+    }
+
+    fn read_files(&self) -> Result<FileList, AlefError> {
+        Ok(match &*self.held() {
+            Held::Files(files) => files.clone(),
+            _ => FileList::default(),
+        })
+    }
+
+    fn write_files(&self, files: &FileList) -> Result<(), AlefError> {
+        *self.held() = Held::Files(files.clone());
         Ok(())
     }
 }
@@ -264,15 +308,19 @@ impl Pair {
     /// stand-in finds its own writes there and writes nothing to the clipboard of the user. A
     /// document whose manifest does not ask to read, or whose reading was denied, still writes.
     fn pick(&self, ctx: &CallContext) -> Arc<dyn ClipboardBackend> {
-        let decision = ctx
-            .permissions
-            .check(Permission::ClipboardRead, None, &ctx.grants())
-            .unwrap_or(Decision::Allow);
-        if decision == Decision::Substitute {
+        if self.substituted(ctx) {
             self.stand_in.clone()
         } else {
             self.real.clone()
         }
+    }
+
+    fn substituted(&self, ctx: &CallContext) -> bool {
+        let decision = ctx
+            .permissions
+            .check(Permission::ClipboardRead, None, &ctx.grants())
+            .unwrap_or(Decision::Allow);
+        decision == Decision::Substitute
     }
 }
 
@@ -345,6 +393,7 @@ pub(crate) fn register(
                 }
             }
         })?;
+    files::register(registry, pair.clone())?;
     registry
         .command::<()>("clipboard.writeImage")?
         .handler(move |ctx, ()| {
