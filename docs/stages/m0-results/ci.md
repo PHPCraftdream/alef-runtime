@@ -167,6 +167,7 @@ const jobs = process.env.ALEF_CARGO_JOBS ?? '1';
 События и входы. `push`, `pull_request`, `workflow_dispatch`, `schedule` — `cron: '37 2 * * *'` (ежедневно, полный прогон). Входы dispatch: `full` (boolean), `crates` (строка — список крейтов через запятую, переопределяет план), `e2e` (строка — список сценариев через запятую, переопределяет план; `none` выключает e2e). Overrides применяются только к неполному плану. Примеры:
 
 - полный прогон ветки: `gh workflow run ci.yml --ref <branch> -f full=true`;
+- прогон перед релизом, вместе с macOS: `gh workflow run ci.yml --ref <branch> -f macos=true`. С 25.12.2026 macOS не входит в обычный полный прогон (ветки, `main`, ночной): машин arm64 приходится ждать часами. Она идёт на ветках `release-check/**`, тегах `v*` и по этому входу; замеры и правила ниже про «четыре ОС» относятся к такому прогону;
 - только свои тесты: `gh workflow run ci.yml --ref <branch> -f crates=alef-modules -f e2e=fs,fs-substitute`.
 
 Concurrency: `group: ci-${{ github.ref }}`, `cancel-in-progress` — только у прогонов не-main (`${{ github.ref != 'refs/heads/main' }}`).

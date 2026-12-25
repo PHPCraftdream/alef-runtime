@@ -241,6 +241,11 @@ export function dispatchOnlyPlan(data) {
   };
 }
 
+// macOS runs before a release only: a release tag, a release-check/** branch or a dispatch with macos=true.
+export function macosWanted(ref, input) {
+  return input || /^refs\/(heads\/release-check\/|tags\/v)/.test(ref);
+}
+
 // The build matrix of a plan: only the platforms whose runner the plan names (an `include`
 // list written in the workflow would add every platform again, whatever `os` says).
 export function matrixFor(os, platforms) {
@@ -278,7 +283,7 @@ function parseArgs(argv) {
     const flag = argv[i];
     if (!flag.startsWith('--')) continue;
     const next = argv[i + 1];
-    if (flag === '--full' && (next === 'true' || next === 'false')) {
+    if ((flag === '--full' || flag === '--macos') && (next === 'true' || next === 'false')) {
       // workflow passes the dispatch input's value; bare --full stays true
       args[flag] = next;
       i++;
@@ -367,7 +372,11 @@ function main() {
   let event = args['--event'] ?? process.env.GITHUB_EVENT_NAME ?? '';
   const ref = args['--ref'] ?? process.env.GITHUB_REF ?? '';
   const message = args['--message'] ?? process.env.COMMIT_MESSAGE ?? '';
-  const manualFull = (args['--full'] === true || args['--full'] === 'true') || process.env.INPUT_FULL === 'true';
+  const macos = macosWanted(ref, args['--macos'] === true || args['--macos'] === 'true');
+  if (macos) data.runners_all = [...data.runners_all, ...data.runners_macos];
+  const overrides = { crates: args['--crates'], e2e: args['--e2e'] };
+  const manualFull = (args['--full'] === true || args['--full'] === 'true') || process.env.INPUT_FULL === 'true'
+    || (macos && !dispatchOverridesGiven(overrides));
   const before = args['--before'];
   const after = args['--after'];
 
@@ -411,7 +420,6 @@ function main() {
   } catch (error) {
     plan = fullFallback(`planner error: ${error?.message ?? String(error)}`, data);
   }
-  const overrides = { crates: args['--crates'], e2e: args['--e2e'] };
   // A dispatch with overrides on a ref that has no diff base (main itself) is the targeted run
   // that was asked for, not a full one.
   if (plan.full && event === 'workflow_dispatch' && !manualFull && dispatchOverridesGiven(overrides)) {

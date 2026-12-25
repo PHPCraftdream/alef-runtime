@@ -1,9 +1,11 @@
 {
   "runners_all": [
     "windows-latest",
-    "macos-15",
-    "macos-15-intel",
     "ubuntu-24.04"
+  ],
+  "runners_macos": [
+    "macos-15",
+    "macos-15-intel"
   ],
   "runners_linux": [
     "ubuntu-24.04"
