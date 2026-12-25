@@ -11,11 +11,11 @@ e2e = []
 
 [dependencies]
 bytes = "=1.12.1"
-chrono = { version = "=0.4.45", default-features = false, features = ["std", "clock"] }
+jiff = { version = "=0.2.37", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 ktav = "=0.8.1"
 semver = "=1.0.28"
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 sha2 = "=0.10.9"
 tokio = { version = "=1.53.3", features = ["rt", "sync", "time", "macros"] }
 ts-rs = { version = "=12.0.1", features = ["serde-json-impl", "no-serde-warnings"] }

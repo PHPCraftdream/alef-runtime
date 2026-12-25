@@ -294,9 +294,11 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-/// The user's UTC offset in seconds, right now (chrono reads the system timezone).
+/// The user's UTC offset in seconds, right now; 0 when the system does not tell its timezone.
 pub fn local_utc_offset_seconds() -> i32 {
-    chrono::Local::now().offset().local_minus_utc()
+    jiff::tz::TimeZone::system()
+        .to_offset(jiff::Timestamp::now())
+        .seconds()
 }
 
 /// The calendar day of `unix_ms` in the user's local timezone; the only way callers get a day key.
