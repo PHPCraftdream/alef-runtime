@@ -93,6 +93,7 @@ const ARGS = {
   'tray.create': [{ icon: new Uint8Array(1) }],
   'shell.openExternal': ['https://example.com/'],
   'shell.openPath': ['/probe'],
+  'shell.launch': ['/probe'],
   'shell.showInFolder': ['/probe'],
   'shell.trash': ['/probe'],
   'shell.fileIcon': [{ path: '/probe' }],

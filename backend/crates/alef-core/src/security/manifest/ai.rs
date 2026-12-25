@@ -453,6 +453,7 @@ mod tests {
             },
             shell: ShellPermissions {
                 open_external: Vec::new(),
+                launch: false,
                 context_menu: false,
                 context_menu_runas: false,
             },

@@ -132,6 +132,7 @@ test('a refusal of a dialog is an AlefError and the signal reaches fetch', async
 test('shell commands carry the address or the path', async () => {
   assert.deepEqual((await sent('shell.openExternal', () => shell.openExternal('https://example.com/docs/a'))).args, { url: 'https://example.com/docs/a' });
   assert.deepEqual((await sent('shell.openPath', () => shell.openPath('/home/a.txt'))).args, { path: '/home/a.txt' });
+  assert.deepEqual((await sent('shell.launch', () => shell.launch('/home/a.exe'))).args, { path: '/home/a.exe' });
   assert.deepEqual((await sent('shell.showInFolder', () => shell.showInFolder('/home/a.txt'))).args, { path: '/home/a.txt' });
   const trashed = await sent('shell.trash', () => shell.trash('/home/a.txt'));
   assert.deepEqual(trashed.args, { path: '/home/a.txt' });

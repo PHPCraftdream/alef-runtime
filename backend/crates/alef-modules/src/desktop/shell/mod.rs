@@ -5,6 +5,7 @@
 //! executable, a script, a shortcut, an application bundle) is refused by its extension against a
 //! list, otherwise "read and open" would be a way around `cli.exec`. The list is a floor: an
 //! extension the user has bound to an interpreter of their own is not known to it.
+//! Starting is `launch`, a right of its own (`shell.launch`).
 pub mod context_menu;
 pub mod dialog;
 pub mod icon;
@@ -40,6 +41,10 @@ pub trait ShellBackend: Send + Sync + Debug {
     fn open_external(&self, url: &str) -> Result<(), AlefError>;
     /// Opens a file or folder with the program the desktop has for it.
     fn open_path(&self, path: &Path) -> Result<(), AlefError>;
+    /// Does what a double click on the file does: a program is started.
+    fn launch(&self, path: &Path) -> Result<(), AlefError> {
+        self.open_path(path)
+    }
     /// Shows the file in the file manager, selected where the file manager can do that.
     fn show_in_folder(&self, path: &Path) -> Result<(), AlefError>;
     /// Moves the file or folder to the trash.
@@ -103,6 +108,9 @@ impl ShellBackend for PretendShell {
     fn open_path(&self, path: &Path) -> Result<(), AlefError> {
         self.take("openPath", &path.to_string_lossy())
     }
+    fn launch(&self, path: &Path) -> Result<(), AlefError> {
+        self.take("launch", &path.to_string_lossy())
+    }
     fn show_in_folder(&self, path: &Path) -> Result<(), AlefError> {
         self.take("showInFolder", &path.to_string_lossy())
     }
@@ -128,6 +136,15 @@ impl ShellBackend for SystemShell {
         opener::open(path).map_err(|error| failed("openPath", error))
     }
 
+    fn launch(&self, path: &Path) -> Result<(), AlefError> {
+        // A file manager runs these itself: the desktop has no handler for them.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if is_native_program(path) {
+            return spawn_detached(path).map_err(|error| failed("launch", error));
+        }
+        opener::open(path).map_err(|error| failed("launch", error))
+    }
+
     fn show_in_folder(&self, path: &Path) -> Result<(), AlefError> {
         reveal(path).map_err(|error| failed("showInFolder", error))
     }
@@ -135,6 +152,42 @@ impl ShellBackend for SystemShell {
     fn trash(&self, path: &Path) -> Result<(), AlefError> {
         trash::delete(path).map_err(|error| failed("trash", error))
     }
+}
+
+/// A file with an execute bit that the kernel runs: an ELF binary or a `#!` script.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_native_program(path: &Path) -> bool {
+    use std::{io::Read, os::unix::fs::PermissionsExt};
+    let executable = fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+    let mut head = [0; 4];
+    executable
+        && fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut head))
+            .is_ok()
+        && (head == *b"\x7fELF" || head.starts_with(b"#!"))
+}
+
+/// Starts the program in its folder, in a process group of its own, without a shell or arguments.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn spawn_detached(path: &Path) -> std::io::Result<()> {
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    let mut command = Command::new(path);
+    if let Some(folder) = path.parent() {
+        command.current_dir(folder);
+    }
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Reaped when it ends, so that it leaves no zombie.
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Starts the file manager on the file and returns without waiting for it.
@@ -389,6 +442,30 @@ pub(crate) fn register(
                     ));
                 }
                 blocking(&backend, move |b| b.open_path(&path)).await?;
+                Ok(Reply::Json(serde_json::Value::Null))
+            }
+        })?;
+    let this = pair.clone();
+    registry
+        .command::<PathArgs>("shell.launch")?
+        .permission(Permission::ShellLaunch, |_| None)
+        .substitutes()
+        .handler(move |ctx, args| {
+            let this = this.clone();
+            async move {
+                let (path, read) = ctx.permissions.authorize(
+                    Permission::FsRead,
+                    Some(&args.path),
+                    &ctx.grants(),
+                )?;
+                // A stand-in for either right starts nothing.
+                let backend = if ctx.decision().stricter(read) == Decision::Substitute {
+                    this.stand_in.clone()
+                } else {
+                    this.real.clone()
+                };
+                existing(&path)?;
+                blocking(&backend, move |b| b.launch(&path)).await?;
                 Ok(Reply::Json(serde_json::Value::Null))
             }
         })?;

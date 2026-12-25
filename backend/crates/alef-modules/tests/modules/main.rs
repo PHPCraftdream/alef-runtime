@@ -165,6 +165,7 @@ async fn the_command_surface_is_exactly_the_documented_one() {
             "shell.contextMenu.close",
             "shell.contextMenu.invoke",
             "shell.fileIcon",
+            "shell.launch",
             "shell.openExternal",
             "shell.openPath",
             "shell.showInFolder",

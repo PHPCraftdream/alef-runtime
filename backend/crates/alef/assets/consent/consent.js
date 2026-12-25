@@ -11,7 +11,7 @@ const GROUPS = [
   ['net', 'Network'],
   ['cli', 'Programs'],
   ['ai', 'AI'],
-  ['shell', 'Opening addresses'],
+  ['shell', 'Desktop'],
   ['app', 'Environment'],
   ['clipboard', 'Clipboard'],
   ['webcrypto', 'WebCrypto'],

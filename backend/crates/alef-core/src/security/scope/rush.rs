@@ -114,6 +114,64 @@ pub(crate) fn protected(components: &[String]) -> bool {
     Rush::config().protected(components)
 }
 
+/// Whether `path` reaches one of the `folders` under another spelling (a share of this computer, a
+/// macOS firmlink, a bind mount): an ancestor of the path is the very folder on the disk.
+pub(crate) fn aliased(path: &Path, folders: &[Vec<String>]) -> bool {
+    let held: Vec<(u64, u64)> = folders
+        .iter()
+        .filter_map(|folder| file_id(&folder.iter().collect::<PathBuf>()))
+        .collect();
+    !held.is_empty()
+        && path
+            .ancestors()
+            .filter_map(file_id)
+            .any(|id| held.contains(&id))
+}
+
+/// The device and file number of what is at `path`.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    /// `BY_HANDLE_FILE_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Information {
+        attributes: u32,
+        times: [u32; 6],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index: [u32; 2],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: std::os::windows::io::RawHandle,
+            information: *mut Information,
+        ) -> i32;
+    }
+    /// Needed to open a folder.
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut information = Information::default();
+    // SAFETY: the handle is open for the call and the structure has the documented layout.
+    let done = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) };
+    let index = u64::from(information.index[0]) << 32 | u64::from(information.index[1]);
+    // A file system without file numbers reports zero: nothing to tell apart by.
+    (done != 0 && index != 0).then(|| (u64::from(information.volume), index))
+}
+
 /// The first configured root as a path, for tests that build a scope inside it.
 #[cfg(test)]
 pub(crate) fn first_root_path() -> Option<PathBuf> {
@@ -363,6 +421,20 @@ mod tests {
             &grants,
         )
         .expect("allowed");
+    }
+
+    #[test]
+    fn the_scope_of_every_disk_does_not_reach_a_rush_folder() {
+        let set = set_with_read(vec!["$DISKS/**".to_owned()]);
+        let root = first_root_path().expect("a Rush root");
+        let error = set
+            .authorize_path(
+                Permission::FsRead,
+                root.join("keys").to_str(),
+                &Grants::new(),
+            )
+            .expect_err("refused");
+        assert_eq!(error.code, crate::ErrorCode::PermissionDenied);
     }
 
     #[test]
