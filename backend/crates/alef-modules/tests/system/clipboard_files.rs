@@ -17,9 +17,13 @@ use serde_json::{json, Value};
 
 const MANIFEST: &str = include_str!("../fixtures/app.ktav");
 
+/// Everything below `folder`, as a scope of the manifest.
+fn scope(folder: &Path) -> String {
+    format!("{}/**", folder.to_string_lossy().replace('\\', "/"))
+}
+
 /// Reading the clipboard allowed; files readable below `read`, writable below `write`.
 fn manifest(read: &Path, write: &Path) -> String {
-    let scope = |folder: &Path| format!("{}/**", folder.to_string_lossy().replace('\\', "/"));
     let text = MANIFEST
         .replace('\r', "")
         .replace("read: false", "read: true")
@@ -238,6 +242,8 @@ async fn a_substituted_clipboard_reads_and_grants_nothing_real() {
     let folders = folders();
     let mut consent = Consent::undecided();
     consent.set(Right::plain("clipboard.read"), Decision::Substitute);
+    let readable = scope(&folders.open);
+    consent.set(Right::scoped("fs.read", &readable), Decision::Allow);
     let fixture = fixture(&folders).await.with_consent(consent);
     let secret = folders.outside.join("a.txt");
     put(&fixture, &[&secret], FileOperation::Copy);
