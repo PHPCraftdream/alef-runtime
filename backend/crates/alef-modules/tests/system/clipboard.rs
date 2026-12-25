@@ -8,7 +8,7 @@ use std::io::Cursor;
 
 use crate::common::{desktop_asked, Fixture};
 use alef_core::{registry::command::Reply, security::permissions::Permission, ErrorCode};
-use alef_modules::{ClipboardBackend, Image, SystemClipboard};
+use alef_modules::{ClipboardBackend, FileList, FileOperation, Image, SystemClipboard};
 use bytes::Bytes;
 use image::{ImageFormat, RgbaImage};
 use serde_json::Value;
@@ -272,7 +272,7 @@ async fn the_memory_clipboard_is_what_a_pretending_run_gives() {
 
 #[test]
 #[ignore = "changes the clipboard of the desktop"]
-fn the_system_clipboard_keeps_text_html_and_pictures() {
+fn the_system_clipboard_keeps_text_html_pictures_and_files() {
     if !desktop_asked() {
         eprintln!("skipped: ALEF_TEST_DESKTOP=1 allows the test to use the clipboard");
         return;
@@ -309,9 +309,60 @@ fn the_system_clipboard_keeps_text_html_and_pictures() {
         .expect("a picture is there");
     assert_eq!(back, picture);
 
+    files_round_trip(&clipboard);
+
     if before.is_empty() {
         clipboard.write_text("").ok();
     } else {
         clipboard.write_text(&before).expect("restore the text");
     }
+}
+
+/// The paths as the file system names them: platforms differ in prefixes and links.
+fn resolved(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    paths
+        .iter()
+        .map(|path| std::fs::canonicalize(path).expect("the file is there"))
+        .collect()
+}
+
+fn files_round_trip(clipboard: &SystemClipboard) {
+    let folder = tempfile::tempdir().expect("a folder");
+    let base = std::fs::canonicalize(folder.path()).expect("canonical");
+    let base = std::path::PathBuf::from(base.to_string_lossy().trim_start_matches(r"\\?\"));
+    let file = base.join("a b #% тест.txt");
+    let inner = base.join("folder");
+    std::fs::write(&file, "x").expect("a file");
+    std::fs::create_dir(&inner).expect("a folder");
+    let paths = vec![file, inner];
+
+    for operation in [FileOperation::Cut, FileOperation::Copy] {
+        let written = FileList {
+            paths: paths.clone(),
+            operation,
+        };
+        clipboard.write_files(&written).expect("write files");
+        let read = clipboard.read_files().expect("read files");
+        assert_eq!(read.operation, operation);
+        assert_eq!(resolved(&read.paths), resolved(&paths));
+        // Another program's view. On Linux arboard keeps the CR of a standard URI list.
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let mut other = arboard::Clipboard::new().expect("a second handle");
+            let seen = other.get().file_list().expect("files");
+            assert_eq!(resolved(&seen), resolved(&paths));
+        }
+    }
+
+    // A list another program wrote, without any mark.
+    let mut other = arboard::Clipboard::new().expect("a second handle");
+    other.set().file_list(&paths).expect("foreign files");
+    let read = clipboard.read_files().expect("read foreign files");
+    assert_eq!(read.operation, FileOperation::Copy);
+    assert_eq!(resolved(&read.paths), resolved(&paths));
+
+    clipboard.write_text("no files").expect("write text");
+    let none = clipboard.read_files().expect("read no files");
+    assert_eq!(none, FileList::default());
+    drop(other);
 }

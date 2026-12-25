@@ -111,6 +111,7 @@ export {
   type WaitResult,
 } from './system/cli.ts';
 export { clipboard } from './system/clipboard.ts';
+export type { ClipboardFiles, ClipboardOperation } from './system/clipboard.ts';
 export { notification, type NotificationOptions } from './system/notification.ts';
 export { path } from './system/path.ts';
 export { os, type OsEvent } from './system/os.ts';

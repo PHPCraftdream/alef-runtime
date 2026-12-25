@@ -6,6 +6,14 @@ const encoder = new TextEncoder();
 // A byte order mark at the start is part of the text on the clipboard: keep it.
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 
+/** What a paste is meant to do with files. */
+export type ClipboardOperation = 'copy' | 'cut';
+
+export interface ClipboardFiles {
+  paths: string[];
+  operation: ClipboardOperation;
+}
+
 /**
  * The clipboard. Reading needs `permissions.clipboard.read`, writing needs nothing. The clipboard
  * holds one thing at a time: writing text replaces an image and the other way round. Contents
@@ -33,4 +41,25 @@ export const clipboard = {
   /** `png` is a PNG of up to 8192 by 8192 pixels. */
   writeImage: (png: Uint8Array<ArrayBuffer>, options: Cancelable = {}): Promise<void> =>
     call<void>('clipboard.writeImage', null, { ...options, body: png }),
+
+  /**
+   * The files another program or this one copied or cut; no `paths` when there are none. The
+   * document may read them (not write) until it ends; at most 500 are returned.
+   */
+  readFiles: (options: Cancelable = {}): Promise<ClipboardFiles> =>
+    call<ClipboardFiles>('clipboard.readFiles', null, options),
+
+  /**
+   * Puts existing files on the clipboard for a file manager to paste. `paths` are absolute and
+   * readable by the document, for `'cut'` also writable. macOS has no mark for a cut: only this
+   * runtime reads it as one, Finder pastes a copy.
+   */
+  writeFiles: (
+    paths: string[],
+    { operation = 'copy', ...options }: { operation?: ClipboardOperation } & Cancelable = {},
+  ): Promise<void> =>
+    call<void>('clipboard.writeFiles', { operation }, {
+      ...options,
+      body: encoder.encode(JSON.stringify(paths)),
+    }),
 };
