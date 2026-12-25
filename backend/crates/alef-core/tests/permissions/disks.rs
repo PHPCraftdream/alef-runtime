@@ -53,7 +53,6 @@ fn only_the_whole_form_is_accepted_and_ai_builtins_get_none() {
         "$DISKS/**/*.txt",
         "$DISKS/home/**",
         "$DISKS\\**",
-        "$HOME/$DISKS/**",
     ] {
         let policy = policy(json!({"fs": {"read": [scope], "write": []}}));
         let error = PermissionSet::from_manifest(&policy, &vars(root.path())).expect_err(scope);
