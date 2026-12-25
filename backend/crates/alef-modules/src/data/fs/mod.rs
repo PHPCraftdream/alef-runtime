@@ -292,7 +292,9 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                 let place = at
                     .place(&ctx, Permission::FsWrite, &args.path, Reach::Entry)
                     .await?;
+                let permissions = ctx.permissions.clone();
                 ops::transfer::run(&ctx, false, move |watcher| {
+                    permissions.check_tree(Permission::FsWrite, &place.real)?;
                     ops::tree::remove(&place, args.recursive, watcher)
                 })
                 .await
@@ -311,7 +313,9 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                 let to = at
                     .place(&ctx, Permission::FsWrite, &args.to, Reach::Entry)
                     .await?;
+                let permissions = ctx.permissions.clone();
                 ops::transfer::run(&ctx, args.progress, move |watcher| {
+                    permissions.check_tree(Permission::FsWrite, &from.real)?;
                     ops::tree::rename(&from, &to, args.overwrite, watcher)
                 })
                 .await
@@ -330,7 +334,9 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                 let to = at
                     .place(&ctx, Permission::FsWrite, &args.to, Reach::Through)
                     .await?;
+                let permissions = ctx.permissions.clone();
                 ops::transfer::run(&ctx, args.progress, move |watcher| {
+                    permissions.check_tree(Permission::FsRead, &from.real)?;
                     ops::tree::copy(&from, &to, args.overwrite, args.links, watcher)
                 })
                 .await

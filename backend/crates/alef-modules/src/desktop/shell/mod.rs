@@ -499,6 +499,7 @@ pub(crate) fn register(
                     Some(&args.path),
                     &ctx.grants(),
                 )?;
+                ctx.permissions.check_tree(Permission::FsWrite, &path)?;
                 existing(&path)?;
                 blocking(&backend, move |b| b.trash(&path)).await?;
                 Ok(Reply::Json(serde_json::Value::Null))

@@ -415,6 +415,21 @@ impl PermissionSet {
             || rush::aliased(path, &self.protected)
     }
 
+    /// Refuses to copy, move or remove the folder `path` (canonical) as a whole when a protected
+    /// folder lies in it: the content would come within reach under another name.
+    pub fn check_tree(&self, permission: Permission, path: &Path) -> Result<(), AlefError> {
+        let components = parts(path);
+        let holds = self.protected.iter().any(|folder| {
+            folder.len() >= components.len()
+                && components.iter().zip(folder).all(|(a, b)| same(a, b))
+                && folder.iter().collect::<PathBuf>().exists()
+        });
+        if holds {
+            return Err(refusal(permission));
+        }
+        Ok(())
+    }
+
     /// Whether the manifest allows elevating (`runas`) items of the context menu.
     pub fn context_menu_runas(&self) -> bool {
         self.context_menu_runas
