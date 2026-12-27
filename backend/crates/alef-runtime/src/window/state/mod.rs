@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use super::host::events;
 use super::input::clipboard::ClipboardKeys;
+use super::platform;
 use crate::ui::{event_json, WINDOW_STATE_EVENT};
 use alef_core::{registry::window::WindowInfo, SessionId};
 use resize_wait::WakeGeneration;
@@ -181,7 +182,11 @@ impl State {
             if let Some(maximized) = self.maximize_when_shown.take() {
                 self.window.set_maximized(maximized);
             }
-            self.window.focus_window();
+            if platform::in_background() {
+                platform::send_to_back(&self.window);
+            } else {
+                self.window.focus_window();
+            }
         });
         self.revealed = true;
         self.snapshot_dirty = true;

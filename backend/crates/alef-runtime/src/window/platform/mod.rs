@@ -24,10 +24,24 @@ pub(crate) struct PhysicalRect {
     pub height: u32,
 }
 
+/// Whether the application was asked to open behind everything else and leave the focus where it
+/// is (`ALEF_BACKGROUND=1`, for launches made by a script while someone works at the machine).
+pub(crate) fn in_background() -> bool {
+    std::env::var_os("ALEF_BACKGROUND").is_some_and(|value| value == "1")
+}
+
+/// Puts a window behind the others without activating it; only Windows needs telling.
+pub(crate) fn send_to_back(window: &winit::window::Window) {
+    #[cfg(target_os = "windows")]
+    windows::send_to_back(window);
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
+
 /// What every window of the runtime starts from. On Windows a window without decorations keeps the
 /// drop shadow of the system, so its edge shows against what is behind it.
 pub(crate) fn window_attributes() -> winit::window::WindowAttributes {
-    let attributes = winit::window::Window::default_attributes();
+    let attributes = winit::window::Window::default_attributes().with_active(!in_background());
     #[cfg(target_os = "windows")]
     let attributes = winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(
         attributes, true,

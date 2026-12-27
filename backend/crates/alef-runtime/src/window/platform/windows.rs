@@ -4,16 +4,38 @@ use std::io;
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, SystemParametersInfoW, SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES,
+    GetCursorPos, SetWindowPos, SystemParametersInfoW, HWND_BOTTOM, SPI_GETWHEELSCROLLCHARS,
+    SPI_GETWHEELSCROLLLINES, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
 };
 use winit::dpi::PhysicalPosition;
 use winit::monitor::MonitorHandle;
 use winit::platform::windows::{MonitorHandleExtWindows, WindowAttributesExtWindows};
-use winit::window::{Icon, WindowAttributes};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::{Icon, Window, WindowAttributes};
 
 use super::{PhysicalRect, ScrollAxis};
 
 pub(crate) const SUPPORTS_NATIVE_RESIZE: bool = true;
+
+pub(crate) fn send_to_back(window: &Window) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+        // SAFETY: the handle is that of the live window borrowed here; nothing is retained.
+        unsafe {
+            SetWindowPos(
+                handle.hwnd.get(),
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+}
 
 pub(crate) fn apply_window_icon(attributes: WindowAttributes, icon: Icon) -> WindowAttributes {
     attributes
