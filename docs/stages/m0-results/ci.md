@@ -19,7 +19,7 @@
 | Пакет/шаг | Кто требует | Статус |
 |---|---|---|
 | Win: `ilammy/msvc-dev-cmd@v1` | MSVC/SDK: link.exe для всех нативных сборок (mozjs_sys, aws-lc-sys, freetype-sys …) | требуется |
-| Win: choco `llvm` | bindgen 0.72.1 (крейт mozjs) ищет libclang | требуется |
+| Win: choco `llvm` 22.1.8 (в образе 20, заголовкам MSVC 14.52 нужен Clang 22+) | bindgen 0.72.1 (крейт mozjs) ищет libclang | требуется |
 | Win: choco `cmake` / `ninja` | aws-lc-sys 0.45.0 (build-dep cmake); ninja — из README репозитория | cmake — требуется; ninja — precaution |
 | macOS: `xcode-select -p` + brew `cmake ninja` | Xcode CLT (clang/libclang, тулчейн); surfman macOS — системные фреймворки (objc2, CGL) | CLT — требуется; cmake/ninja — precaution (обычно в образе) |
 | Linux: `clang libclang-dev` | bindgen 0.72.1 (clang-sys) | требуется |
