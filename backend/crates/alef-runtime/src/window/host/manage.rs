@@ -162,7 +162,7 @@ impl App {
             );
             (window, rendering)
         } else {
-            let mut attributes = Window::default_attributes()
+            let mut attributes = platform::window_attributes()
                 .with_title(&title)
                 .with_inner_size(physical_size(
                     (placement.width, placement.height),

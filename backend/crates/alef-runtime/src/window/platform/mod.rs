@@ -24,6 +24,17 @@ pub(crate) struct PhysicalRect {
     pub height: u32,
 }
 
+/// What every window of the runtime starts from. On Windows a window without decorations keeps the
+/// drop shadow of the system, so its edge shows against what is behind it.
+pub(crate) fn window_attributes() -> winit::window::WindowAttributes {
+    let attributes = winit::window::Window::default_attributes();
+    #[cfg(target_os = "windows")]
+    let attributes = winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(
+        attributes, true,
+    );
+    attributes
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
     apply_window_icon, cursor_position, wheel_scroll_units, work_area, SUPPORTS_NATIVE_RESIZE,
