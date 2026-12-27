@@ -14,14 +14,12 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use alef_broker::ipc::endpoint::Endpoint;
 use alef_broker::peer::spare::{Assignment, Spare};
 use alef_broker::protocol::message::Launch as BrokerLaunch;
 use alef_broker::protocol::warm::SlotKind as WireKind;
 use alef_launch::args::{parse_args, Command, SpareKind};
-use alef_launch::consent::Asker;
 use alef_runtime::{run_warm, WarmAssignment, WarmPrepare};
 
 use super::endpoint::endpoint_from_arg;
@@ -31,7 +29,6 @@ use crate::cli::dispatch::resolve_run;
 use crate::cli::failure::Failure;
 
 /// How long the spare waits for the single assignment of its life.
-const ASSIGN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What the assignment leaves for the finish on the main thread.
 enum SpareOutcome {
@@ -151,9 +148,9 @@ fn assignment(
     if spare.ready().is_err() {
         return Err(quiet_exit());
     }
-    let launch = match spare.wait_assignment(ASSIGN_TIMEOUT) {
+    let launch = match spare.wait_assignment(None) {
         Ok(Assignment::Launch(launch)) => launch,
-        // Shutdown, timeout or a lost connection: the process just ends.
+        // Shutdown or a lost connection: the process just ends.
         Err(_) => return Err(quiet_exit()),
     };
     let result = run_assigned(launch, &shared, &runtime_slot);
@@ -176,7 +173,7 @@ fn run_assigned(
                 .map_err(|_| AssignFailure::Decline("an argument from another platform".into()))?,
         );
     }
-    let cli_launch = match parse_args(argv.clone())
+    let mut cli_launch = match parse_args(argv.clone())
         .map_err(|error| AssignFailure::Decline(format!("warm-spare: {error}")))?
     {
         Command::Run(launch) => launch,
@@ -192,17 +189,9 @@ fn run_assigned(
     let current = env::ProcessEnv.vars();
     env::apply(&current, &launch.env, &mut env::ProcessEnvTarget)
         .map_err(AssignFailure::Decline)?;
-    // An interactive permission prompt cannot happen here: no window exists
-    // on this thread. The client runs cold and asks in its own process.
-    if matches!(
-        Asker::from_environment(cli_launch.grant, cli_launch.no_prompt)
-            .map_err(AssignFailure::Decline)?,
-        Asker::Window { .. }
-    ) {
-        return Err(AssignFailure::Decline(
-            "an interactive permission decision may be required".to_owned(),
-        ));
-    }
+    // The spare never opens the permission window: what was decided before is used, and a launch
+    // with a right nobody decided on is declined, so the client asks in its own process.
+    cli_launch.no_prompt = true;
     // This thread's runtime outlives the assignment: the finish on the main
     // thread uses its handle (Bridge and the signal task).
     let runtime = Arc::new(

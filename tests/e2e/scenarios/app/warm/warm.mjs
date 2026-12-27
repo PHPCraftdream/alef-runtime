@@ -86,7 +86,8 @@ const PROBE_PAGE = [
   'const main = async () => {',
   '  await api.app.info();',
   "  console.log('WARM-PROBE info-ok');",
-  "  api.call('e2e.report', { line: 'WARM-PROBE info-ok' }).catch(() => {});",
+  // Awaited: a quit right after a report that is still on its way can win the race.
+  "  await api.call('e2e.report', { line: 'WARM-PROBE info-ok' }).catch(() => {});",
   '  await api.app.quit(0);',
   '};',
   'main();',
@@ -176,9 +177,9 @@ ${readFileSync(brokerLog, 'utf8').split(String.fromCharCode(10)).map(line => `  
       }
 
       /** One `alef run <site>` (the warm-capable client); returns after exit with a deadline. */
-      async function runClient(site, { envExtra = {}, input } = {}) {
+      async function runClient(site, { envExtra = {}, input, undecidedConsent = false } = {}) {
         const started = Date.now();
-        const running = startApp({ exe, args: ['run', site], env: { ...fragment, ...envExtra }, verbose, input });
+        const running = startApp({ exe, args: ['run', site], env: { ...fragment, ...envExtra }, verbose, input, undecidedConsent });
         const ready = await running.waitFor(line => line.startsWith(ALEF_READY), timeoutMs, ALEF_READY, { survivesExit: true }).catch(() => null);
         const exit = await running.waitForExit(timeoutMs);
         // The wall-clock spawn -> first ALEF_READY line; null unless the run succeeded completely.
@@ -255,6 +256,30 @@ ${readFileSync(brokerLog, 'utf8').split(String.fromCharCode(10)).map(line => `  
               console.log(`${run.stdout ?? ''}${run.stderr ?? ''}`.split(/\r?\n/).map(line => `      | ${line}`).join('\n'));
             }
           }
+        }
+
+        // -- 4b. the spare waits as long as it has to, and a plain launch takes it -------------
+        {
+          // Longer than the idle timeout of the broker's connections: time itself is under test.
+          await new Promise(resolve => setTimeout(resolve, 35000));
+          const before = await grantedTotal('before the plain launch');
+          // No scripted consent, no flags: the decisions stored by the first run are all it needs.
+          const plain = await runClient(basicSite, { envExtra: { ALEF_WARM_DEBUG: '1', ALEF_TIMING: '1' }, undecidedConsent: true });
+          const after = await grantedTotal('after the plain launch');
+          const next = await pollStatus(state => slotState(state, 'windowed') === 'ready', 'the next spare after the plain launch', 60000);
+          const checks = {
+            'exit code 0': plain.exit?.code === 0,
+            'exactly one probe marker': plain.lines.filter(line => line.includes(WARM_PROBE)).length === 1,
+            'the waiting spare was taken': after === before + 1,
+            'no decline on stderr': !plain.lines.some(line => line.includes('warm start unavailable')),
+            'another spare is ready': next.ok,
+          };
+          for (const [name, ok] of Object.entries(checks)) console.log(`    ${ok ? 'ok  ' : 'FAIL'} plain launch after idling: ${name}`);
+          const failed = Object.entries(checks).filter(([, ok]) => !ok).map(([name]) => `plain launch after idling: ${name}`);
+          if (failed.length > 0) showBrokerLog();
+          problems.push(...failed);
+          lines.push(...plain.lines);
+          grantedBefore += 1;
         }
 
         // -- 5. a console application declines to the cold path, exactly once -------------------

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use super::broker::Broker;
 use super::spawner::{ExitInfo, SpareId, SpareProcess, Spawner};
 use crate::ipc::endpoint::Endpoint;
-use crate::ipc::server::Server;
+use crate::ipc::server::{Server, IDLE_TIMEOUT};
 use crate::ipc::{Client, ConnectError};
 use crate::pool::{Clock, Jitter, PoolConfig, SlotKind};
 use crate::protocol::auth::Token;
@@ -277,6 +277,10 @@ fn pool_cfg() -> PoolConfig {
 }
 
 fn harness(name: &str, cfg: PoolConfig) -> (FakeSpawner, Harness) {
+    harness_with_idle(name, cfg, IDLE_TIMEOUT)
+}
+
+fn harness_with_idle(name: &str, cfg: PoolConfig, idle: Duration) -> (FakeSpawner, Harness) {
     let tmp = tempfile::tempdir().unwrap();
     let ep = Endpoint::for_session(tmp.path(), name);
     let (spawner, rx) = FakeSpawner::new();
@@ -288,7 +292,7 @@ fn harness(name: &str, cfg: PoolConfig) -> (FakeSpawner, Harness) {
         FixedJitter,
         "test-version".into(),
     ));
-    let server = Arc::new(Server::bind(&ep).expect("bind"));
+    let server = Arc::new(Server::bind(&ep).expect("bind").with_idle_timeout(idle));
     let s2 = Arc::clone(&server);
     let b2 = Arc::clone(&broker);
     let tok = token();
@@ -797,3 +801,4 @@ fn admin_shutdown_acks_and_stops() {
 }
 
 mod pending;
+mod standby;

@@ -124,9 +124,9 @@ impl Spare {
 
     /// Wait for the one `Assign`, `Shutdown`, or the explicit timeout. The
     /// read timeout is set for the duration of the call and left in place.
-    pub fn wait_assignment(&mut self, timeout: Duration) -> Result<Assignment, WaitError> {
+    pub fn wait_assignment(&mut self, timeout: Option<Duration>) -> Result<Assignment, WaitError> {
         self.client
-            .set_read_timeout(Some(timeout))
+            .set_read_timeout(timeout)
             .map_err(WaitError::Io)?;
         loop {
             match self.client.recv_raw() {
