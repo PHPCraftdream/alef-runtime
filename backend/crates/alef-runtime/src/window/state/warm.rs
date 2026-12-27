@@ -20,6 +20,7 @@ use winit::window::{Window, WindowId};
 
 use crate::ui::integration::menu::Menus;
 use crate::ui::Wake;
+use crate::window::platform;
 use crate::window::{app_from, App, WarmAssignment, WarmPrepare};
 use crate::Bridge;
 
@@ -41,7 +42,7 @@ pub(in crate::window) fn prepare_hidden(
 ) -> io::Result<PreparedWindow> {
     let window = Rc::new(
         event_loop
-            .create_window(Window::default_attributes().with_visible(false))
+            .create_window(platform::window_attributes().with_visible(false))
             .map_err(io::Error::other)?,
     );
     let rendering = super::rendering::new(event_loop, &window, quiet)?;
