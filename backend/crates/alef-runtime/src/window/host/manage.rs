@@ -441,6 +441,8 @@ impl App {
         self.trays.release_window(self.windows[index].window_id);
         self.menus.release_window(self.windows[index].window_id);
         let state = self.windows.remove(index);
+        // Off the screen first: taking the engine and its GL context apart takes about a second.
+        state.window.set_visible(false);
         self.shortcuts.release_window(state.window_id);
         self.ids.unbind(state.window_id);
         let (sessions, window) = (self.sessions.clone(), state.window_id);
