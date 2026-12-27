@@ -16,10 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 use zbus::{
-    connection::Connection,
-    object_server::ObjectServer,
-    proxy,
-    zvariant::{ObjectPath, OwnedValue, Structure, Value},
+    connection::Connection, object_server::ObjectServer, proxy, ObjectPath, OwnedVariant,
+    Structure, Variant,
 };
 
 const ITEM_PATH: &str = "/org/alef/broker/StatusNotifierItem";
@@ -48,7 +46,7 @@ trait Watcher {
 
 /// Connects to the session bus and requires a watcher host, like the app tray.
 fn connect() -> Result<Connection, zbus::Error> {
-    async_io::block_on(async {
+    zbus::block_on(async {
         let conn = Connection::session().await?;
         let watcher = WatcherProxy::new(&conn).await?;
         if !watcher.is_status_notifier_host_registered().await? {
@@ -136,56 +134,56 @@ impl ItemIface {
 }
 
 /// The dbusmenu layout wire type: `(ia{sv}av)`, children boxed in variants.
-#[derive(serde::Serialize, zbus::zvariant::Type)]
+#[derive(serde::Serialize, zbus::Type)]
 struct LayoutNode(
     i32,
-    std::collections::HashMap<String, OwnedValue>,
-    Vec<OwnedValue>,
+    std::collections::HashMap<String, OwnedVariant>,
+    Vec<OwnedVariant>,
 );
 
-fn owned(value: Value<'static>) -> Result<OwnedValue, zbus::zvariant::Error> {
-    OwnedValue::try_from(value)
+fn owned(value: Variant<'static>) -> Result<OwnedVariant, zbus::Error> {
+    OwnedVariant::try_from(value)
 }
 
-fn props(label: &str) -> std::collections::HashMap<String, OwnedValue> {
+fn props(label: &str) -> std::collections::HashMap<String, OwnedVariant> {
     let mut map = std::collections::HashMap::new();
-    let mut put = |key: &str, value: Value<'static>| {
+    let mut put = |key: &str, value: Variant<'static>| {
         if let Ok(value) = owned(value) {
             map.insert(key.to_owned(), value);
         }
     };
-    put("label", Value::from(label.to_owned()));
-    put("enabled", Value::from(true));
-    put("visible", Value::from(true));
-    put("type", Value::from("standard"));
+    put("label", Variant::from(label.to_owned()));
+    put("enabled", Variant::from(true));
+    put("visible", Variant::from(true));
+    put("type", Variant::from("standard"));
     map
 }
 
-fn separator_props() -> std::collections::HashMap<String, OwnedValue> {
+fn separator_props() -> std::collections::HashMap<String, OwnedVariant> {
     let mut map = std::collections::HashMap::new();
-    if let Ok(value) = owned(Value::from("separator".to_owned())) {
+    if let Ok(value) = owned(Variant::from("separator".to_owned())) {
         map.insert("type".to_owned(), value);
     }
     map
 }
 
-fn leaf(id: i32, label: &str) -> Result<OwnedValue, zbus::zvariant::Error> {
-    owned(Value::from(Structure::from((
+fn leaf(id: i32, label: &str) -> Result<OwnedVariant, zbus::Error> {
+    owned(Variant::from(Structure::from((
         id,
         props(label),
-        Vec::<OwnedValue>::new(),
+        Vec::<OwnedVariant>::new(),
     ))))
 }
 
-fn separator(id: i32) -> Result<OwnedValue, zbus::zvariant::Error> {
-    owned(Value::from(Structure::from((
+fn separator(id: i32) -> Result<OwnedVariant, zbus::Error> {
+    owned(Variant::from(Structure::from((
         id,
         separator_props(),
-        Vec::<OwnedValue>::new(),
+        Vec::<OwnedVariant>::new(),
     ))))
 }
 
-fn layout(labels: &Labels) -> Result<LayoutNode, zbus::zvariant::Error> {
+fn layout(labels: &Labels) -> Result<LayoutNode, zbus::Error> {
     let show = leaf(pure::SHOW_APPS_ITEM, &labels.apps)?;
     let settings = leaf(pure::SHOW_SETTINGS_ITEM, &labels.settings)?;
     // The separator carries an id too (ids must be unique); it never clicks.
@@ -198,7 +196,7 @@ fn layout(labels: &Labels) -> Result<LayoutNode, zbus::zvariant::Error> {
     ))
 }
 
-fn failed(error: zbus::zvariant::Error) -> zbus::fdo::Error {
+fn failed(error: zbus::Error) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(error.to_string())
 }
 
@@ -223,7 +221,7 @@ impl MenuIface {
         _property_names: Vec<String>,
     ) -> zbus::fdo::Result<(
         u32,
-        Vec<(i32, std::collections::HashMap<String, OwnedValue>)>,
+        Vec<(i32, std::collections::HashMap<String, OwnedVariant>)>,
     )> {
         let nodes = ids
             .iter()
@@ -250,13 +248,13 @@ impl MenuIface {
         false // the layout is static
     }
 
-    fn event(&self, item_id: i32, event_id: &str, _data: Value<'_>, _timestamp: u32) {
+    fn event(&self, item_id: i32, event_id: &str, _data: Variant<'_>, _timestamp: u32) {
         if event_id == "clicked" {
             let _ = self.clicks.send(item_id);
         }
     }
 
-    fn event_group(&self, events: Vec<(i32, String, Value<'_>, u32)>) -> Vec<i32> {
+    fn event_group(&self, events: Vec<(i32, String, Variant<'_>, u32)>) -> Vec<i32> {
         events
             .iter()
             .filter(|(_, event_id, _, _)| event_id == "clicked")
@@ -351,8 +349,8 @@ pub(crate) fn run_with(
     let conn =
         connect().map_err(|error| unavailable(format!("no session bus or SNI host: {error}")))?;
     let (clicks, received) = bounded::<i32>(CLICKS);
-    if let Err(error) = async_io::block_on(export(&conn, &prepared, clicks)) {
-        async_io::block_on(unexport(&conn));
+    if let Err(error) = zbus::block_on(export(&conn, &prepared, clicks)) {
+        zbus::block_on(unexport(&conn));
         return Err(error);
     }
     // The handle wakes the select through this channel; arm it before waiting.
@@ -361,7 +359,7 @@ pub(crate) fn run_with(
         let _ = wake_send.send(());
     }));
     if shutdown.requested() {
-        async_io::block_on(unexport(&conn));
+        zbus::block_on(unexport(&conn));
         return Ok(());
     }
     let mut next_check = Instant::now() + POLL;
@@ -369,29 +367,33 @@ pub(crate) fn run_with(
         let mut select = Select::new();
         let _wake = select.recv(&wake_recv);
         let _click = select.recv(&received);
-        // Poll, never block forever: exit() and the watcher check stay live.
-        let _ = select.select_timeout(POLL);
-        // Drain whatever arrived; `select_timeout` may return a ready index we
-        // did not keep, so both channels are read opportunistically.
-        while let Ok(item) = received.try_recv() {
-            if let Some(command) = pure::command_item(item) {
-                let _ = prepared.commands.send(command);
+        // Poll, never block forever: exit() and the watcher check stay live. Readiness only:
+        // a selected operation dropped uncompleted panics.
+        let _ = select.ready_timeout(POLL);
+        let closed = loop {
+            match received.try_recv() {
+                Ok(item) => {
+                    if let Some(command) = pure::command_item(item) {
+                        let _ = prepared.commands.send(command);
+                    }
+                }
+                Err(error) => break error == TryRecvError::Disconnected,
             }
-        }
+        };
         if shutdown.requested() {
             break Ok(());
         }
         if Instant::now() >= next_check {
-            if !async_io::block_on(watcher_alive(&conn)) {
+            if !zbus::block_on(watcher_alive(&conn)) {
                 break Err(unavailable("the StatusNotifierWatcher disappeared"));
             }
             next_check = Instant::now() + POLL;
         }
-        if let Err(TryRecvError::Disconnected) = received.try_recv() {
+        if closed {
             break Err(to_io("menu event channel closed"));
         }
     };
-    async_io::block_on(unexport(&conn));
+    zbus::block_on(unexport(&conn));
     drop(conn); // closing the connection drops the bus objects
     result
 }
@@ -430,3 +432,7 @@ mod tests {
         assert!(error.to_string().contains("no session bus"));
     }
 }
+
+#[cfg(test)]
+#[path = "dbus_tests.rs"]
+mod dbus_tests;

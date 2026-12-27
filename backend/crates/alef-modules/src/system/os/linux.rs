@@ -137,8 +137,37 @@ impl PowerBackend for LinuxPower {
 
 #[cfg(test)]
 mod tests {
-    use super::setup_raced_against_stop;
-    use std::time::Duration;
+    use super::{setup_raced_against_stop, LinuxPower, PowerBackend, PowerEvent};
+    use std::{sync::Arc, time::Duration};
+
+    #[test]
+    #[ignore = "needs a private bus as the system bus"]
+    fn dbus_logind_sleep_signals_reach_the_sink() {
+        let logind = zbus::block_on(async {
+            let connection = zbus::Connection::system().await?;
+            connection.request_name("org.freedesktop.login1").await?;
+            Ok::<_, zbus::Error>(connection)
+        })
+        .expect("a private bus without logind");
+        let (sender, events) = std::sync::mpsc::channel();
+        let watch = LinuxPower
+            .watch(Arc::new(move |event| {
+                let _ = sender.send(event);
+            }))
+            .expect("watch");
+        for (sleeping, expected) in [(true, PowerEvent::Suspend), (false, PowerEvent::Resume)] {
+            zbus::block_on(logind.emit_signal(
+                None::<&str>,
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "PrepareForSleep",
+                &(sleeping,),
+            ))
+            .expect("signal");
+            assert_eq!(events.recv_timeout(Duration::from_secs(10)), Ok(expected));
+        }
+        drop(watch);
+    }
 
     #[tokio::test]
     async fn a_never_completing_setup_is_interrupted_by_a_closed_stop_channel() {

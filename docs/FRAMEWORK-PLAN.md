@@ -52,7 +52,7 @@ Alef — десктопный фреймворк: пользователь пи�
 ```
 backend/
   Cargo.toml            workspace + [patch.crates-io]
-  patches/              servo-paint, servo-paint-api, surfman, winit (как сейчас)
+  patches/              servo-paint, surfman, winit
   crates/
     alef-core/          src/{lib.rs, protocol/, session/, security/, registry/, error.rs}
     alef-modules/       src/{lib.rs, desktop/, system/, data/, net/, devices/}

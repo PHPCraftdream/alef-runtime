@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Event-loop integration follows Servo 0.6's MPL-2.0 winit example.
+// Event-loop integration follows Servo's MPL-2.0 winit example.
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 

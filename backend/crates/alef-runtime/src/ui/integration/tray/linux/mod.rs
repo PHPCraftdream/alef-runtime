@@ -7,6 +7,8 @@
 //! xvfb included) every call fails with the same NOT_AVAILABLE error the empty backend
 //! reports.
 
+#[cfg(test)]
+pub(crate) mod fake_host;
 mod sni;
 
 use crate::ui::integration::{

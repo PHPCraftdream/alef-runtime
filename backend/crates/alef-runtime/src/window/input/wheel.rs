@@ -6,7 +6,7 @@ use servo::{WheelDelta, WheelMode};
 use winit::dpi::PhysicalSize;
 use winit::event::MouseScrollDelta;
 
-// Servo 0.6's winit embedding reference uses 76 logical pixels per wheel tick.
+// Servo's winit embedding reference uses 76 logical pixels per wheel tick.
 const REFERENCE_TICK_PIXELS: f64 = 76.0;
 const SCROLL_BY_PAGE: u32 = u32::MAX;
 

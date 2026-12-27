@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Window creation follows Servo 0.6's MPL-2.0 winit example.
+// Window creation follows Servo's MPL-2.0 winit example.
 //! All windows of the application: opening and closing them, and what a document may ask of them.
 use std::cell::Cell;
 use std::io;
@@ -301,7 +301,6 @@ impl App {
         crate::timing::mark("webview-built");
         self.ids.bind(webview.id(), window_id);
         webview.show();
-        webview.focus();
         servo.spin_event_loop();
         #[cfg(feature = "spike-integration")]
         if first {
