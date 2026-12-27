@@ -443,6 +443,53 @@ fn the_system_shell_starts_an_executable_in_its_folder() {
     assert_eq!(fs::read_to_string(ran).unwrap(), "done");
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn the_system_shell_starts_a_trusted_desktop_entry_in_its_path() {
+    use std::{os::unix::fs::PermissionsExt, thread, time::Duration};
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path();
+    // `sh` reads the script, so nothing freshly written is executed.
+    let script = folder.join("tool.sh");
+    fs::write(&script, "printf done > part && mv part ran\n").unwrap();
+    let entry = folder.join("tool.desktop");
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName=Tool\nExec=/bin/sh {}\nPath={}\n",
+        script.display(),
+        folder.display()
+    );
+    fs::write(&entry, text).unwrap();
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
+    SystemShell.launch(&entry).expect("launch");
+    let ran = folder.join("ran");
+    for _ in 0..500 {
+        if ran.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read_to_string(ran).unwrap(), "done");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_system_shell_starts_a_script_in_its_folder() {
+    use std::{thread, time::Duration};
+    let directory = tempfile::tempdir().unwrap();
+    let script = directory.path().join("tool.cmd");
+    fs::write(&script, "@cd > started.txt\r\n").unwrap();
+    SystemShell.launch(&script).expect("launch");
+    // The relative name lands next to the script only when that is the working folder.
+    let started = directory.path().join("started.txt");
+    for _ in 0..500 {
+        if started.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(started.exists());
+}
+
 #[test]
 #[ignore = "moves a file to the trash of the desktop"]
 fn the_system_trash_takes_a_file_and_a_folder() {

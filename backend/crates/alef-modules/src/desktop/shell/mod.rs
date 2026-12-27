@@ -137,12 +137,7 @@ impl ShellBackend for SystemShell {
     }
 
     fn launch(&self, path: &Path) -> Result<(), AlefError> {
-        // A file manager runs these itself: the desktop has no handler for them.
-        #[cfg(all(unix, not(target_os = "macos")))]
-        if is_native_program(path) {
-            return spawn_detached(path).map_err(|error| failed("launch", error));
-        }
-        opener::open(path).map_err(|error| failed("launch", error))
+        start(path).map_err(|error| failed("launch", error))
     }
 
     fn show_in_folder(&self, path: &Path) -> Result<(), AlefError> {
@@ -152,6 +147,77 @@ impl ShellBackend for SystemShell {
     fn trash(&self, path: &Path) -> Result<(), AlefError> {
         trash::delete(path).map_err(|error| failed("trash", error))
     }
+}
+
+/// Opens the file as `ShellExecute` does by default, with its own folder as the working one.
+#[cfg(windows)]
+fn start(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut text: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if text.contains(&0) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        text.push(0);
+        Ok(text)
+    }
+    let file = wide(path)?;
+    let folder = path.parent().map(wide).transpose()?;
+    // SAFETY: both strings are NUL-terminated and outlive the call; null means "no value".
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            file.as_ptr(),
+            std::ptr::null(),
+            folder.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    };
+    // The documented contract: a value above 32 is success.
+    if result as usize > 32 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start(path: &Path) -> std::io::Result<()> {
+    opener::open(path).map_err(std::io::Error::other)
+}
+
+/// A file manager runs desktop entries and programs itself: `xdg-open` would show them.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn start(path: &Path) -> std::io::Result<()> {
+    if is_trusted_entry(path) {
+        return start_entry(path);
+    }
+    if is_native_program(path) {
+        return spawn_detached(path);
+    }
+    opener::open(path).map_err(std::io::Error::other)
+}
+
+/// A `.desktop` file is started only with an execute bit, the mark of trust file managers ask for.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_trusted_entry(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.extension().is_some_and(|e| e == "desktop")
+        && fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// `Exec`, `Path` and `Terminal` of the entry are read by the desktop library.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn start_entry(path: &Path) -> std::io::Result<()> {
+    use gio::prelude::AppInfoExt;
+    let entry = gio::DesktopAppInfo::from_filename(path)
+        .ok_or_else(|| std::io::Error::other("not a desktop entry that can be started"))?;
+    entry
+        .launch(&[], None::<&gio::AppLaunchContext>)
+        .map_err(std::io::Error::other)
 }
 
 /// A file with an execute bit that the kernel runs: an ELF binary or a `#!` script.
