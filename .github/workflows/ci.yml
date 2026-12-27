@@ -251,6 +251,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends gnome-keyring
           dbus-run-session -- bash -c 'echo -n "alef-ci" | gnome-keyring-daemon --unlock --components=secrets > /dev/null && node scripts/cargo.mjs test --locked -p alef-modules --test data -- --ignored --nocapture'
 
+      # The trays and the logind watcher against a private bus, which also stands in for the system one.
+      - name: D-Bus backends (tray, logind; private bus)
+        if: runner.os == 'Linux' && (needs.plan.outputs.crates_all == 'true' || contains(needs.plan.outputs.crates, 'alef-modules') || contains(needs.plan.outputs.crates, 'alef-runtime'))
+        run: |
+          dbus-run-session -- bash -c 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" node scripts/cargo.mjs test --locked --workspace -- --ignored dbus_ --test-threads=1'
+
       # The ts-rs export tests link alef-modules, which on Linux needs glib/gio/gdk-pixbuf (the icons
       # and the context menu). Runs that skip the Servo prerequisites above (a change of JS only) need
       # these too; a docs-only change cannot move the generated types and skips the step.

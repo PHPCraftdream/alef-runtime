@@ -17,8 +17,7 @@ use std::{
 use zbus::{
     connection::Connection,
     object_server::{ObjectServer, SignalEmitter},
-    proxy,
-    zvariant::{ObjectPath, OwnedValue, Structure, Value},
+    proxy, ObjectPath, OwnedVariant, Structure, Variant,
 };
 
 /// Shared, mutable per-tray menu state read by the exported dbusmenu methods.
@@ -155,57 +154,57 @@ impl ItemIface {
 }
 
 /// The dbusmenu layout wire type: `(ia{sv}av)` per the spec, children boxed in variants.
-#[derive(serde::Serialize, zbus::zvariant::Type)]
-struct LayoutNode(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+#[derive(serde::Serialize, zbus::Type)]
+struct LayoutNode(i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
 
-fn owned(value: Value<'static>) -> Result<OwnedValue, zbus::zvariant::Error> {
-    OwnedValue::try_from(value)
+fn owned(value: Variant<'static>) -> Result<OwnedVariant, zbus::Error> {
+    OwnedVariant::try_from(value)
 }
 
-fn props(node: &MenuNode) -> HashMap<String, OwnedValue> {
+fn props(node: &MenuNode) -> HashMap<String, OwnedVariant> {
     use alef_core::registry::window::menu::MenuKind;
     let mut map = HashMap::new();
-    let mut put = |key: &str, value: Value<'static>| {
+    let mut put = |key: &str, value: Variant<'static>| {
         if let Ok(value) = owned(value) {
             map.insert(key.to_owned(), value);
         }
     };
     if !node.label.is_empty() {
-        put("label", Value::from(node.label.clone()));
+        put("label", Variant::from(node.label.clone()));
     }
-    put("enabled", Value::from(node.enabled));
-    put("visible", Value::from(true));
+    put("enabled", Variant::from(node.enabled));
+    put("visible", Variant::from(true));
     match node.kind {
-        MenuKind::Separator => put("type", Value::from("separator")),
+        MenuKind::Separator => put("type", Variant::from("separator")),
         MenuKind::Check => {
-            put("type", Value::from("standard"));
-            put("toggle-type", Value::from("checkbox"));
-            put("toggle-state", Value::from(i32::from(node.checked)));
+            put("type", Variant::from("standard"));
+            put("toggle-type", Variant::from("checkbox"));
+            put("toggle-state", Variant::from(i32::from(node.checked)));
         }
         MenuKind::Submenu => {
-            put("type", Value::from("standard"));
-            put("children-display", Value::from("submenu"));
+            put("type", Variant::from("standard"));
+            put("children-display", Variant::from("submenu"));
         }
-        MenuKind::Normal => put("type", Value::from("standard")),
+        MenuKind::Normal => put("type", Variant::from("standard")),
     }
     map
 }
 
 /// A child of a layout: the node as the struct (ia{sv}av), boxed in a variant.
-fn child_value(node: &MenuNode) -> Result<OwnedValue, zbus::zvariant::Error> {
+fn child_value(node: &MenuNode) -> Result<OwnedVariant, zbus::Error> {
     let children = node
         .children
         .iter()
         .map(child_value)
         .collect::<Result<Vec<_>, _>>()?;
-    owned(Value::from(Structure::from((
+    owned(Variant::from(Structure::from((
         node.id,
         props(node),
         children,
     ))))
 }
 
-fn layout(node: &MenuNode) -> Result<LayoutNode, zbus::zvariant::Error> {
+fn layout(node: &MenuNode) -> Result<LayoutNode, zbus::Error> {
     let children = node
         .children
         .iter()
@@ -214,7 +213,7 @@ fn layout(node: &MenuNode) -> Result<LayoutNode, zbus::zvariant::Error> {
     Ok(LayoutNode(node.id, props(node), children))
 }
 
-fn failed(error: zbus::zvariant::Error) -> zbus::fdo::Error {
+fn failed(error: zbus::Error) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(error.to_string())
 }
 
@@ -249,7 +248,7 @@ impl MenuIface {
         &self,
         ids: Vec<i32>,
         _property_names: Vec<String>,
-    ) -> zbus::fdo::Result<(u32, Vec<(i32, HashMap<String, OwnedValue>)>)> {
+    ) -> zbus::fdo::Result<(u32, Vec<(i32, HashMap<String, OwnedVariant>)>)> {
         let state = self.menu.lock().expect("menu state");
         let root = &state.menu.root;
         let nodes = ids
@@ -270,7 +269,7 @@ impl MenuIface {
         false // the layout is pushed with LayoutUpdated instead
     }
 
-    fn event(&self, item_id: i32, event_id: &str, _data: Value<'_>, _timestamp: u32) {
+    fn event(&self, item_id: i32, event_id: &str, _data: Variant<'_>, _timestamp: u32) {
         if event_id == "clicked" {
             let _ = self.events.send(Event::Menu {
                 id: self.id.clone(),
@@ -279,7 +278,7 @@ impl MenuIface {
         }
     }
 
-    fn event_group(&self, events: Vec<(i32, String, Value<'_>, u32)>) -> Vec<i32> {
+    fn event_group(&self, events: Vec<(i32, String, Variant<'_>, u32)>) -> Vec<i32> {
         let mut handled = Vec::new();
         for (item_id, event_id, _, _) in events {
             if event_id == "clicked" {
@@ -330,7 +329,7 @@ pub(crate) type Connector = fn() -> Result<Connection, zbus::Error>;
 /// Connects to the session bus and makes sure a StatusNotifierWatcher host is there.
 /// Any failure means no tray: the caller reports the NOT_AVAILABLE error.
 fn connect() -> Result<Connection, zbus::Error> {
-    async_io::block_on(async {
+    zbus::block_on(async {
         let conn = Connection::session().await?;
         let watcher = WatcherProxy::new(&conn).await?;
         if !watcher.is_status_notifier_host_registered().await? {
@@ -494,7 +493,7 @@ pub(crate) fn run_with(
             return;
         }
     };
-    let watcher = match async_io::block_on(WatcherProxy::new(&conn)) {
+    let watcher = match zbus::block_on(WatcherProxy::new(&conn)) {
         Ok(watcher) => watcher,
         Err(_) => {
             failed.store(true, Ordering::Release);
@@ -504,8 +503,7 @@ pub(crate) fn run_with(
     };
     let mut items = HashMap::new();
     while let Ok(call) = incoming.recv() {
-        let result =
-            async_io::block_on(dispatch(&conn, &watcher, &events, &mut items, call.command));
+        let result = zbus::block_on(dispatch(&conn, &watcher, &events, &mut items, call.command));
         let _ = call.reply.send(result);
     }
 }
@@ -523,7 +521,7 @@ mod tests {
             Arc,
         },
     };
-    use zbus::zvariant::OwnedValue;
+    use zbus::OwnedVariant;
 
     fn item(id: &str, label: &str) -> MenuItem {
         MenuItem {
@@ -554,19 +552,19 @@ mod tests {
         TrayMenu::build(&[apps, sep, item("exit", "Выход")]).unwrap()
     }
 
-    fn text<'a>(map: &'a HashMap<String, OwnedValue>, key: &str) -> &'a str {
+    fn text<'a>(map: &'a HashMap<String, OwnedVariant>, key: &str) -> &'a str {
         map.get(key)
             .and_then(|value| value.downcast_ref::<&str>().ok())
             .unwrap_or_default()
     }
 
-    fn flag(map: &HashMap<String, OwnedValue>, key: &str) -> bool {
+    fn flag(map: &HashMap<String, OwnedVariant>, key: &str) -> bool {
         map.get(key)
             .and_then(|value| value.downcast_ref::<bool>().ok())
             .unwrap_or_default()
     }
 
-    fn number(map: &HashMap<String, OwnedValue>, key: &str) -> i32 {
+    fn number(map: &HashMap<String, OwnedVariant>, key: &str) -> i32 {
         map.get(key)
             .and_then(|value| value.downcast_ref::<i32>().ok())
             .unwrap_or_default()
@@ -660,3 +658,7 @@ mod tests {
         assert!(failed.load(Ordering::Acquire));
     }
 }
+
+#[cfg(test)]
+#[path = "dbus_tests.rs"]
+mod dbus_tests;

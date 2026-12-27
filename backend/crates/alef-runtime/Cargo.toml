@@ -40,10 +40,9 @@ muda = "=0.19.3"
 tray-icon = "=0.24.2"
 
 # Linux tray: StatusNotifierItem + DBusMenu over D-Bus (no GTK); the same zbus as
-# alef-modules, and async-io to drive its futures on the tray worker thread.
+# alef-modules; `zbus::block_on` drives it on the tray worker thread.
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
-async-io = "=2.6.0"
+zbus = { version = "=6.9.0", default-features = false, features = ["default-rt", "proxy", "service"] }
 
 # Opt-in backend selection leaves default Windows builds on WGL.
 [target.'cfg(windows)'.dependencies]
