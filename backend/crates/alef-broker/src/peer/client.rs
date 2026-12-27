@@ -30,10 +30,6 @@ use super::own_hello;
 pub const ACK_TIMEOUT: Duration = Duration::from_secs(600);
 /// Wait for a `Status` answer to a `Query`.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
-/// Maximum silence between relay frames while the spare runs. Reset on every
-/// `Output`/`Exited` frame; a live-but-silent-for-longer app is reported
-/// [`Outcome::Ambiguous`] (never duplicated). Tunable by the wiring.
-pub const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Result of a warm launch attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,7 +39,7 @@ pub enum Outcome {
     /// A PROVEN decline before acceptance: run the unchanged cold path.
     Cold(ColdReason),
     /// The launch may or may not be running and this client lost the relay
-    /// (connection drop, unresolved query, relay idle cap). USER-FACING:
+    /// (connection drop, unresolved query). USER-FACING:
     /// report that the launch state is undetermined and let the user check
     /// or retry deliberately — this library never spawns a second process.
     Ambiguous,
@@ -142,7 +138,8 @@ fn relay(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Outcome {
-    let _ = client.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+    // An application runs as long as it likes and may say nothing; a broker that dies ends the read.
+    let _ = client.set_read_timeout(None);
     loop {
         match client.recv_raw() {
             Ok(body) => match decode_warm_relay_msg(&body) {
@@ -175,11 +172,6 @@ fn relay(
                     return Outcome::Ambiguous;
                 }
             },
-            Err(e) if is_timeout(&e) => {
-                // RELAY_IDLE_TIMEOUT elapsed: the process may still run; the
-                // query cannot tell (the broker already acked), so report.
-                return Outcome::Ambiguous;
-            }
             Err(e) => {
                 if cfg!(test) {
                     eprintln!("relay: the read failed: {e:?}");

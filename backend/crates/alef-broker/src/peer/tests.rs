@@ -319,7 +319,7 @@ fn try_launch_handled_with_relayed_output_and_exit_code() {
         assert_eq!(spare.kind, WireKind::Windowed);
         spare.ready().expect("ready");
         ready_tx.send(()).expect("ready signal");
-        match spare.wait_assignment(DEADLINE) {
+        match spare.wait_assignment(Some(DEADLINE)) {
             Ok(Assignment::Launch(l)) => assert_eq!(l.request_id, "r1"),
             other => panic!("expected assignment, got {other:?}"),
         }
@@ -407,7 +407,7 @@ fn spare_connect_ready_receives_assign() {
         .unwrap();
     // The spare takes the assignment first; the client is answered only
     // after the spare reports Started.
-    match spare.wait_assignment(DEADLINE) {
+    match spare.wait_assignment(Some(DEADLINE)) {
         Ok(Assignment::Launch(l)) => assert_eq!(l.request_id, "r1"),
         other => panic!("expected Assign, got {other:?}"),
     }
@@ -483,7 +483,7 @@ fn decline_after_assign_is_cold_not_handled() {
         let mut spare = Spare::connect(&ep, WireKind::Windowed, win.0).expect("spare connect");
         spare.ready().expect("ready");
         ready_tx.send(()).expect("ready signal");
-        match spare.wait_assignment(DEADLINE) {
+        match spare.wait_assignment(Some(DEADLINE)) {
             Ok(Assignment::Launch(_)) => {}
             other => panic!("expected assignment, got {other:?}"),
         }
@@ -528,7 +528,7 @@ fn spare_dies_after_assign_is_cold_no_spare() {
         let mut spare = Spare::connect(&ep, WireKind::Windowed, win.0).expect("spare connect");
         spare.ready().expect("ready");
         ready_tx.send(()).expect("ready signal");
-        match spare.wait_assignment(DEADLINE) {
+        match spare.wait_assignment(Some(DEADLINE)) {
             Ok(Assignment::Launch(_)) => assigned_tx.send(()).expect("assigned signal"),
             other => panic!("expected assignment, got {other:?}"),
         }

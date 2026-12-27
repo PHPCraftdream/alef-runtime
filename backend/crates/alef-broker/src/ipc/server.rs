@@ -60,6 +60,26 @@ pub trait Handler: Send + Sync {
             "frame is not a client message",
         ))
     }
+
+    /// Whether the connection `conn_id` stays open however long it is silent (a waiting warm spare).
+    fn keeps(&self, conn_id: u64) -> bool {
+        let _ = conn_id;
+        false
+    }
+
+    /// The connection `conn_id` is over.
+    fn closed(&self, conn_id: u64) {
+        let _ = conn_id;
+    }
+}
+
+/// Tells the handler that a connection is over, however its loop ends.
+struct Closing<'a>(&'a dyn Handler, u64);
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.0.closed(self.1);
+    }
 }
 
 /// Identity the broker expects from the client's `Hello`. `None` on `bind`
@@ -82,6 +102,7 @@ struct ServerInner {
 /// shut it down from another thread.
 pub struct Server {
     inner: Arc<ServerInner>,
+    idle: Duration,
 }
 
 impl Server {
@@ -97,6 +118,7 @@ impl Server {
             &crate::ipc::windows::current_user_sid()?,
         )?);
         Ok(Server {
+            idle: IDLE_TIMEOUT,
             inner: Arc::new(ServerInner {
                 stopping: AtomicBool::new(false),
                 listener,
@@ -104,6 +126,12 @@ impl Server {
                 threads: Mutex::new(Vec::new()),
             }),
         })
+    }
+
+    /// Another idle timeout than [`IDLE_TIMEOUT`] (tests).
+    pub fn with_idle_timeout(mut self, idle: Duration) -> Server {
+        self.idle = idle;
+        self
     }
 
     /// Run the accept loop until [`Server::stop`]. Token is shared with the
@@ -126,6 +154,7 @@ impl Server {
                     let token = Arc::clone(&token);
                     let expected = expected.clone();
                     let handler = Arc::clone(&handler);
+                    let idle = self.idle;
                     if let Ok(handle) =
                         std::thread::Builder::new()
                             .name("ipc-conn".into())
@@ -138,6 +167,7 @@ impl Server {
                                     &*handler,
                                     &inner.stopping,
                                     over_budget,
+                                    idle,
                                 );
                                 // Errors just close the connection: nothing sent
                                 // before the ack can be misread as acceptance.
@@ -266,6 +296,7 @@ fn serve_conn(
     handler: &dyn Handler,
     stopping: &AtomicBool,
     over_budget: bool,
+    idle: Duration,
 ) -> io::Result<()> {
     conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     conn.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -312,7 +343,7 @@ fn serve_conn(
     write_frame(&mut conn, &server_finish_mac(token, &nonce_c, &nonce_s))?;
 
     // 4. Hello exchange: first framed message after the MAC.
-    conn.set_read_timeout(Some(IDLE_TIMEOUT))?;
+    conn.set_read_timeout(Some(idle))?;
     let body = frames.read_frame(&mut conn)?;
     let hello = match decode_client_msg(&body) {
         Ok(ClientMsg::Hello(h)) => h,
@@ -356,6 +387,7 @@ fn serve_conn(
 
     // Message loop: limits per real elapsed milliseconds, fail-closed closes.
     let conn_id = next_conn_id();
+    let _closing = Closing(handler, conn_id);
     let limits = Limits::default();
     let mut bucket = TokenBucket::new(limits.frames_per_second, limits.frames_per_second);
     let start = Instant::now();
@@ -377,7 +409,11 @@ fn serve_conn(
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     drop(guard);
                     reply.let_writers_in();
-                    if last_activity.elapsed() > IDLE_TIMEOUT {
+                    if last_activity.elapsed() > idle {
+                        if handler.keeps(conn_id) {
+                            last_activity = Instant::now();
+                            continue;
+                        }
                         return Err(io::Error::new(
                             ErrorKind::TimedOut,
                             "idle timeout on shared connection",

@@ -222,30 +222,12 @@ impl<S: Spawner + Send + Sync, C: Clock + Send, J: Jitter + Send> Broker<S, C, J
             }
         }
         for (rid, id, late) in lost {
-            let Some(mut p) = inner.pending.remove(&rid) else {
-                continue;
-            };
-            p.process.kill(); // no-op if already dead
             let reason = if late {
                 DeclineReason::ValidationFailed
             } else {
                 DeclineReason::NoSpare
             };
-            // The slot already belongs to the replacement that `take` started: its view stays.
-            let _ = inner.pool.on_exited(id, now);
-            inner.log.decide(
-                &rid,
-                Decision::Declined(reason.clone()),
-                now.as_millis() as u64,
-            );
-            let msg = BrokerMsg::Declined(Declined {
-                request_id: rid,
-                reason,
-            });
-            let _ = p.writer.send(&msg);
-            for mut w in p.extra.drain(..) {
-                let _ = w.send(&msg);
-            }
+            inner.decline_pending(rid, id, reason, now);
         }
 
         // Granted launches whose process exited (their finisher thread relayed
@@ -332,6 +314,41 @@ impl<S: Spawner + Send + Sync, C: Clock + Send, J: Jitter + Send> Broker<S, C, J
 }
 
 impl<S: Spawner + Send + Sync, C: Clock + Send, J: Jitter + Send> Handler for Broker<S, C, J> {
+    /// A spare waits for its assignment as long as the broker lives.
+    fn keeps(&self, conn_id: u64) -> bool {
+        let inner = self.lock();
+        inner.spare_conns.get(&conn_id).is_some_and(|id| {
+            inner.spares.contains_key(id) || inner.pending.values().any(|p| p.spare_id == *id)
+        })
+    }
+
+    /// The connection of a spare that has not started an application is over: the spare is gone.
+    /// Its slot refills and the launch assigned to it is declined.
+    fn closed(&self, conn_id: u64) {
+        let mut inner = self.lock();
+        let Some(id) = inner.spare_conns.remove(&conn_id) else {
+            return;
+        };
+        let now = inner.pool.clock().now();
+        if let Some(mut rec) = inner.spares.remove(&id) {
+            if let Some(p) = rec.process.as_mut() {
+                p.kill();
+            }
+            inner.note(format!("spare {} disconnected", id.0));
+            inner.slot_view[rec.kind.index()] = "backoff".into();
+            let _ = inner.pool.on_exited(id, now);
+            return;
+        }
+        let assigned = inner
+            .pending
+            .iter()
+            .find(|(_, p)| p.spare_id == id)
+            .map(|(rid, _)| rid.clone());
+        if let Some(rid) = assigned {
+            inner.decline_pending(rid, id, DeclineReason::NoSpare, now);
+        }
+    }
+
     fn on_message(&self, conn: &mut dyn ReplyTo, msg: ClientMsg) {
         match msg {
             ClientMsg::Launch(launch) => self.handle_launch(conn, launch),
@@ -790,9 +807,12 @@ fn relay_stream(
     stdout: bool,
 ) {
     let mut buf = vec![0u8; MAX_OUTPUT_CHUNK];
+    // A client that went away must not stall the application on a full pipe: keep draining.
+    let mut gone = false;
     loop {
         match r.read(&mut buf) {
             Ok(0) => break, // EOF
+            Ok(_) if gone => {}
             Ok(n) => {
                 let msg = Output {
                     request_id: rid.clone(),
@@ -808,7 +828,7 @@ fn relay_stream(
                     .and_then(|body| w.send_raw(&body))
                 {
                     Ok(()) => {}
-                    Err(_) => break, // client gone: stop relaying
+                    Err(_) => gone = true,
                 }
             }
             Err(_) => break,
@@ -819,6 +839,35 @@ fn relay_stream(
 // -- Action execution --------------------------------------------------
 
 impl<S: Spawner, C: Clock, J: Jitter> Inner<S, C, J> {
+    /// Gives up a launch whose spare never started it: the client runs cold.
+    fn decline_pending(
+        &mut self,
+        rid: RequestId,
+        id: SpareId,
+        reason: DeclineReason,
+        now: Duration,
+    ) {
+        let Some(mut p) = self.pending.remove(&rid) else {
+            return;
+        };
+        p.process.kill(); // no-op if already dead
+                          // The slot already belongs to the replacement that `take` started: its view stays.
+        let _ = self.pool.on_exited(id, now);
+        self.log.decide(
+            &rid,
+            Decision::Declined(reason.clone()),
+            now.as_millis() as u64,
+        );
+        let msg = BrokerMsg::Declined(Declined {
+            request_id: rid,
+            reason,
+        });
+        let _ = p.writer.send(&msg);
+        for mut w in p.extra.drain(..) {
+            let _ = w.send(&msg);
+        }
+    }
+
     /// Execute pool actions. Spawn: create the process, register the record
     /// (exit detection happens in `pump`'s poll). Kill: terminate.
     fn note(&self, text: String) {

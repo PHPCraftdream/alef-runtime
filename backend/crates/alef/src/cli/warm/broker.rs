@@ -28,9 +28,9 @@ use super::control::spawn_detached;
 use super::endpoint::endpoint;
 use crate::cli::failure::Failure;
 
-/// The pump loop sleeps on the pool's wake; the channel is the real wakeup
-/// for shutdown, this is only a backstop.
-const NO_WAKE: Duration = Duration::from_secs(3600);
+/// How often the pool is looked after: a spare that died before it connected is noticed, and a slot
+/// whose pause is over is refilled.
+const PUMP_INTERVAL: Duration = Duration::from_millis(500);
 
 type AppBroker = Broker<ProcessSpawner, SystemClock, NoJitter>;
 
@@ -66,6 +66,14 @@ impl Handler for BrokerHandler {
             self.quit.store(true, Ordering::SeqCst);
         }
         self.broker.on_raw_frame(conn, conn_id, body)
+    }
+
+    fn keeps(&self, conn_id: u64) -> bool {
+        self.broker.keeps(conn_id)
+    }
+
+    fn closed(&self, conn_id: u64) {
+        self.broker.closed(conn_id)
     }
 }
 
@@ -129,10 +137,10 @@ pub(crate) fn run_broker(no_tray: bool) -> Result<u8, Failure> {
         NoJitter,
         version,
     ));
-    // `ALEF_WARM_LOG=<file>`: one line per spawn and per exit of a spare (with what it wrote), and
-    // exits are polled twice a second, so a spare that died at once shows up in the file.
+    // `ALEF_WARM_LOG=<file>`: one line per spawn and per exit of a spare (with what it wrote), so
+    // a spare that died at once shows up in the file with its exit.
     let log_path = std::env::var_os("ALEF_WARM_LOG").map(std::path::PathBuf::from);
-    if let Some(path) = log_path.clone() {
+    if let Some(path) = log_path {
         broker.set_debug(Arc::new(move |line: &str| {
             use std::io::Write;
             if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -144,7 +152,6 @@ pub(crate) fn run_broker(no_tray: bool) -> Result<u8, Failure> {
             }
         }));
     }
-    let poll_cap = log_path.map(|_| Duration::from_millis(500));
     let (stop_tx, stop_rx) = channel::<()>();
     let (done_tx, done_rx) = channel::<()>();
     let quit = Arc::new(AtomicBool::new(false));
@@ -225,7 +232,7 @@ pub(crate) fn run_broker(no_tray: bool) -> Result<u8, Failure> {
             });
     }
 
-    // The pump loop: pool wakeups only, no timers of its own. After the
+    // The pump loop looks after the pool every `PUMP_INTERVAL`. After the
     // stop: the pool shutdown (running applications are untouched), then
     // the server, and the tray goes away with it.
     let worker = {
@@ -236,9 +243,8 @@ pub(crate) fn run_broker(no_tray: bool) -> Result<u8, Failure> {
             .name("broker-pump".into())
             .spawn(move || {
                 loop {
-                    let wake = broker.pump();
-                    let wait = wake.unwrap_or(NO_WAKE).min(poll_cap.unwrap_or(NO_WAKE));
-                    match stop_rx.recv_timeout(wait) {
+                    broker.pump();
+                    match stop_rx.recv_timeout(PUMP_INTERVAL) {
                         Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
                         Err(RecvTimeoutError::Timeout) => {}
                     }
