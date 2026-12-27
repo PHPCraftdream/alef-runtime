@@ -367,15 +367,19 @@ pub(crate) fn run_with(
         let mut select = Select::new();
         let _wake = select.recv(&wake_recv);
         let _click = select.recv(&received);
-        // Poll, never block forever: exit() and the watcher check stay live.
-        let _ = select.select_timeout(POLL);
-        // Drain whatever arrived; `select_timeout` may return a ready index we
-        // did not keep, so both channels are read opportunistically.
-        while let Ok(item) = received.try_recv() {
-            if let Some(command) = pure::command_item(item) {
-                let _ = prepared.commands.send(command);
+        // Poll, never block forever: exit() and the watcher check stay live. Readiness only:
+        // a selected operation dropped uncompleted panics.
+        let _ = select.ready_timeout(POLL);
+        let closed = loop {
+            match received.try_recv() {
+                Ok(item) => {
+                    if let Some(command) = pure::command_item(item) {
+                        let _ = prepared.commands.send(command);
+                    }
+                }
+                Err(error) => break error == TryRecvError::Disconnected,
             }
-        }
+        };
         if shutdown.requested() {
             break Ok(());
         }
@@ -385,7 +389,7 @@ pub(crate) fn run_with(
             }
             next_check = Instant::now() + POLL;
         }
-        if let Err(TryRecvError::Disconnected) = received.try_recv() {
+        if closed {
             break Err(to_io("menu event channel closed"));
         }
     };
