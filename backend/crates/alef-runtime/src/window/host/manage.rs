@@ -23,6 +23,7 @@ use super::events;
 use super::ops::io_error;
 use crate::ui::{event_json, UiRequest};
 use crate::window::delegate::Delegate;
+use crate::window::input::clipboard::ClipboardKeys;
 use crate::window::platform;
 use crate::window::state::{capture_info, PendingClose, Pretended, State};
 use crate::window::App;
@@ -278,6 +279,7 @@ impl App {
         let frame_ready = Rc::new(Cell::new(false));
         let content_frame = Rc::new(Cell::new(false));
         let window_id = self.ids.allocate();
+        let clipboard_keys = ClipboardKeys::default();
         let delegate = Rc::new(Delegate {
             window: Rc::downgrade(&window),
             entry_url: self.url.clone(),
@@ -286,6 +288,7 @@ impl App {
             page_ready: page_ready.clone(),
             frame_ready: frame_ready.clone(),
             content_frame: content_frame.clone(),
+            clipboard_keys: clipboard_keys.clone(),
         });
         // Per-document WebCrypto policy: substitution or RSA timing mitigation.
         let manager = UserContentManager::new(&servo);
@@ -340,6 +343,7 @@ impl App {
             resize_hover: None,
             frame_ready,
             content_frame,
+            clipboard_keys,
             revealed: false,
             // Asked at creation, but a window manager of X11 hears of it only when the window is mapped.
             maximize_when_shown: (start_maximized && !self.quiet).then_some(true),

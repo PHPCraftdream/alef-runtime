@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use super::host::events;
+use super::input::clipboard::ClipboardKeys;
 use crate::ui::{event_json, WINDOW_STATE_EVENT};
 use alef_core::{registry::window::WindowInfo, SessionId};
 use resize_wait::WakeGeneration;
@@ -63,6 +64,8 @@ pub(super) struct State {
     pub(super) resize_hover: Option<ResizeDirection>,
     pub(super) frame_ready: Rc<Cell<bool>>,
     pub(super) content_frame: Rc<Cell<bool>>,
+    /// Shared with the delegate, which does the clipboard action once the page has seen the key.
+    pub(super) clipboard_keys: ClipboardKeys,
     /// The window has been shown (it starts hidden, see `try_reveal`).
     pub(super) revealed: bool,
     /// Maximizing or restoring that was asked before the window was shown: an X11 window manager
