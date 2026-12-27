@@ -142,12 +142,18 @@ class StreamReadable implements Readable {
 /** Opens the outgoing stream `id` (the `{ stream }` reply of a command) for reading. */
 export async function openReadable(id: number, options: { signal?: AbortSignal } = {}): Promise<Readable> {
   const { token } = await session();
-  options.signal?.throwIfAborted();
+  if (options.signal?.aborted) {
+    // Nobody will read it: without this its source would work until the document goes away.
+    await call('runtime.stream.close', { id }).catch(() => undefined);
+    options.signal.throwIfAborted();
+  }
   const controller = new AbortController();
   const response = await send(`native://stream/${id}`, { headers: bearer(token), signal: controller.signal });
   if (!response.ok) throw await errorFromResponse(response);
   if (!response.body) throw new AlefError('TRANSPORT', 'The stream has no body.');
   const readable = new StreamReadable(id, new FrameDecoder(response.body.getReader()), controller);
+  if (options.signal?.aborted) await readable.close();
+  options.signal?.throwIfAborted();
   options.signal?.addEventListener('abort', () => void readable.close(), { once: true });
   return readable;
 }

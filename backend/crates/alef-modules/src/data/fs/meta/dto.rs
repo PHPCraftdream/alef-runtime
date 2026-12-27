@@ -45,6 +45,29 @@ pub struct DirEntry {
     pub kind: FileKind,
     #[ts(type = "number")]
     pub size: u64,
+    /// Milliseconds since the Unix epoch; absent where the file system keeps no such time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub modified: Option<f64>,
+    /// The desktop hides it: the attribute of Windows and macOS, the leading dot outside Windows.
+    pub hidden: bool,
+    pub readonly: bool,
+}
+
+/// How far `fs.copy` or `fs.rename` to another disk is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "modules.ts")]
+pub struct TransferProgress {
+    #[ts(type = "number")]
+    pub bytes: u64,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+    /// Files and links; folders are not counted.
+    #[ts(type = "number")]
+    pub files: u64,
+    #[ts(type = "number")]
+    pub total_files: u64,
 }
 
 /// What happened to a path `fs.watch` watches.

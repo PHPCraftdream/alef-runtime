@@ -48,7 +48,10 @@ pub use media::{
 pub use system::os::power::{MissingPower, PowerBackend, PowerEvent, PretendPower};
 pub use system::os::SystemPower;
 pub use system::{
-    clipboard::{ClipboardBackend, Image, MemoryClipboard, SystemClipboard},
+    clipboard::{
+        ClipboardBackend, FileList, FileOperation, Image, MemoryClipboard, SystemClipboard,
+        MAX_GRANTED,
+    },
     notification::{Notification, NotificationBackend, PretendNotifications, SystemNotifications},
 };
 

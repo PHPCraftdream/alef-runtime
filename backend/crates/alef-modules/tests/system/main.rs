@@ -5,5 +5,6 @@ mod common;
 
 mod cli;
 mod clipboard;
+mod clipboard_files;
 mod consent;
 mod notification;

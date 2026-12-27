@@ -8,7 +8,11 @@ on:
   workflow_dispatch:
     inputs:
       full:
-        description: 'Run the full matrix'
+        description: 'Run the full plan (Windows and Linux)'
+        type: boolean
+        default: false
+      macos:
+        description: 'Before a release: the full plan on macOS too'
         type: boolean
         default: false
       crates:
@@ -69,6 +73,7 @@ jobs:
             --before "${{ github.event.before || github.event.pull_request.base.sha }}" \
             --after "${{ github.sha }}" \
             --full "${{ inputs.full == true }}" \
+            --macos "${{ inputs.macos == true }}" \
             --crates "${{ inputs.crates }}" \
             --e2e "${{ inputs.e2e }}"
 
@@ -79,7 +84,7 @@ jobs:
     needs: plan
     strategy:
       fail-fast: false
-      # Матрица целиком приходит из плана (affected.json: platforms): полный прогон — 4 ОС, затронутый — ubuntu-24.04. Свой include здесь добавил бы все ОС снова.
+      # Матрица целиком приходит из плана (affected.json: platforms): полный прогон — Windows и Linux, перед релизом (release-check/**, тег v*, macos=true) ещё macOS; затронутый — ubuntu-24.04. Свой include здесь добавил бы все ОС снова.
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -139,9 +144,11 @@ jobs:
         if: runner.os == 'Windows' && (needs.plan.outputs.crates_all == 'true' || needs.plan.outputs.crates != '' || needs.plan.outputs.e2e != 'none')
         shell: bash
         run: |
+          # The image ships LLVM 20, the headers of MSVC 14.52 refuse a libclang older than 22.
           # The Chocolatey community feed fails now and then: try again before giving up.
           for attempt in 1 2 3 4; do
-            choco install --no-progress -y llvm cmake ninja && break
+            choco upgrade --no-progress -y llvm --version=22.1.8 &&
+              choco install --no-progress -y cmake ninja && break
             [ "$attempt" = 4 ] && exit 1
             sleep $((attempt * 20))
           done

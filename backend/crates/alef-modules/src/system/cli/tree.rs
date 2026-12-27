@@ -494,7 +494,16 @@ mod tests {
         let other = tempfile::tempdir_in(&runtime).unwrap();
         let name = if cfg!(windows) { "node.exe" } else { "node" };
         let source = resolve(name, std::env::var_os("PATH").as_deref(), None).unwrap();
+        #[cfg(windows)]
         std::fs::copy(&source, dir.path().join(name)).unwrap();
+        // By a child: a test that forks while this process writes the file would keep it busy.
+        #[cfg(unix)]
+        assert!(std::process::Command::new("cp")
+            .arg(&source)
+            .arg(dir.path().join(name))
+            .status()
+            .unwrap()
+            .success());
         let relative = dir.path().strip_prefix(&runtime).unwrap();
         let found = resolve(name, Some(relative.as_os_str()), None).unwrap();
         assert!(found.is_absolute());

@@ -64,7 +64,6 @@ pub enum AssetInput {
         selected_root: String,
     },
 }
-
 /// A built and audited asset source whose entry and initial window documents were already
 /// checked through the same lookup that serves requests; build it with [`prepare_assets`]
 /// before any trust or consent decision and hand it to [`Bridge::with_options`].
@@ -240,6 +239,7 @@ fn closed_permissions() -> io::Result<Arc<PermissionSet>> {
         },
         shell: ShellPermissions {
             open_external: Vec::new(),
+            launch: false,
             context_menu: false,
             context_menu_runas: false,
         },

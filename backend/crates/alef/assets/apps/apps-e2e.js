@@ -5,6 +5,8 @@ const need = (node, name) => { if (!node) throw new Error(`missing UI control: $
 // Native dialogs are answered from ALEF_E2E_DIALOGS by the runtime host: a JSON array like
 // [{"save":"C:/tmp/out.zip"},{"open":["C:/tmp/in.zip"]}] — exactly one answer per dialog
 // call, consumed in order (Save for export, Open for import).
+// The archive (tens of MiB) is packed, hashed and unpacked by a debug build: over 10 s on a slow runner.
+const DATA_MS = 60000;
 const waitFor = async (probe, ms = 10000) => {
   const deadline = Date.now() + ms;
   for (;;) {
@@ -42,7 +44,7 @@ try {
       if (selected && !(selected.id.includes(step.export) || (selected.name ?? '').includes(step.export))) throw new Error(`selected ${selected.id} is not ${step.export}`);
       const button = [...document.querySelectorAll('button')].find(node => node.textContent === 'Export data');
       need(button, `export ${step.export}`).click();
-      await waitFor(() => { if (statusError()) throw new Error(`export failed: ${statusError()}`); return /Exported: \d+/.test(visibleStatus() ?? '') ? visibleStatus() : null; });
+      await waitFor(() => { if (statusError()) throw new Error(`export failed: ${statusError()}`); return /Exported: \d+/.test(visibleStatus() ?? '') ? visibleStatus() : null; }, DATA_MS);
       await emit({ type: 'check', name: 'export-ok', ok: true, text: visibleStatus() });
     }
     if (step.import !== undefined) {
@@ -50,7 +52,7 @@ try {
       if (selected && !(selected.id.includes(step.import) || (selected.name ?? '').includes(step.import))) throw new Error(`selected ${selected.id} is not ${step.import}`);
       const button = [...document.querySelectorAll('button')].find(node => node.textContent === 'Import data');
       need(button, `import ${step.import}`).click();
-      await waitFor(visibleConfirm);
+      await waitFor(visibleConfirm, DATA_MS);
       if (!step.confirm) {
         await emit({ type: 'check', name: 'import-confirmation-required', ok: true, text: visibleConfirm()?.textContent ?? '' });
       } else {
@@ -58,7 +60,7 @@ try {
         check.checked = true; check.dispatchEvent(new Event('change', { bubbles: true }));
         const replace = [...document.querySelectorAll('button')].find(node => node.textContent === 'Replace data');
         need(replace, 'replace data').click();
-        await waitFor(() => { if (statusError()) throw new Error(`import failed: ${statusError()}`); return /Data replaced: \d+/.test(visibleStatus() ?? '') ? visibleStatus() : null; });
+        await waitFor(() => { if (statusError()) throw new Error(`import failed: ${statusError()}`); return /Data replaced: \d+/.test(visibleStatus() ?? '') ? visibleStatus() : null; }, DATA_MS);
         await emit({ type: 'check', name: 'import-ok', ok: true, text: visibleStatus() });
       }
     }

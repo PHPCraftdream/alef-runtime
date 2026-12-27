@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { busStallProblems, onlyUnexpectedBusStalls } from '../../tests/e2e/lib.mjs';
-import { affectedJs, applyOverrides, computePlan, e2eFor, isDocsOnly, matchGlob, matchesAny, resolveBase, dispatchOnlyPlan, dispatchOverridesGiven, matrixFor } from './plan.mjs';
+import { affectedJs, applyOverrides, computePlan, e2eFor, isDocsOnly, matchGlob, matchesAny, resolveBase, dispatchOnlyPlan, dispatchOverridesGiven, macosWanted, matrixFor } from './plan.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const data = JSON.parse(readFileSync(path.join(root, 'scripts', 'ci', 'affected.json'), 'utf8'));
@@ -426,13 +426,20 @@ test('the_matrix_of_a_linux_plan_has_only_the_linux_platform', () => {
   assert.deepEqual(matrix.include.map(row => row.name), ['linux-x64']);
 });
 
-test('the_matrix_of_a_full_plan_has_the_four_platforms_in_the_table_order', () => {
-  const matrix = matrixFor(data.runners_all, data.platforms);
-  assert.deepEqual(matrix.include.map(row => row.name), ['windows-x64', 'macos-arm64', 'macos-x64', 'linux-x64']);
+test('the_matrix_of_a_full_plan_leaves_macos_out_and_a_release_one_has_the_four_platforms', () => {
+  const names = os => matrixFor(os, data.platforms).include.map(row => row.name);
+  assert.deepEqual(names(data.runners_all), ['windows-x64', 'linux-x64']);
+  assert.deepEqual(names([...data.runners_all, ...data.runners_macos]), ['windows-x64', 'macos-arm64', 'macos-x64', 'linux-x64']);
 });
 
-test('every_platform_runner_is_a_runner_of_the_full_plan_and_the_other_way_round', () => {
-  assert.deepEqual(data.platforms.map(row => row.os).sort(), [...data.runners_all].sort());
+test('every_platform_runner_is_a_runner_of_the_release_plan_and_the_other_way_round', () => {
+  assert.deepEqual(data.platforms.map(row => row.os).sort(), [...data.runners_all, ...data.runners_macos].sort());
+});
+
+test('macos_is_wanted_by_a_release_ref_or_by_hand_only', () => {
+  for (const ref of ['refs/heads/release-check/1.0', 'refs/tags/v1.0.0']) assert.equal(macosWanted(ref, false), true);
+  for (const ref of ['refs/heads/main', 'refs/heads/fix/release-check/x', 'refs/tags/draft', '']) assert.equal(macosWanted(ref, false), false);
+  assert.equal(macosWanted('refs/heads/main', true), true);
 });
 
 test('the_workflow_takes_its_matrix_from_the_plan_and_has_no_include_of_its_own', () => {

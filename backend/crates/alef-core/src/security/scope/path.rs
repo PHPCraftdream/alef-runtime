@@ -118,6 +118,19 @@ pub(crate) struct PathPattern {
 }
 
 impl PathPattern {
+    /// `$DISKS/**`: every absolute canonical path. The only pattern with an empty base.
+    pub(crate) fn all_disks() -> Self {
+        Self {
+            base: Vec::new(),
+            rest: vec!["**".to_owned()],
+        }
+    }
+
+    /// For `$DISKS`: the Windows drive or share `candidate` lies on, lower case; `None` elsewhere.
+    pub(crate) fn volume(&self, candidate: &[String]) -> Option<String> {
+        (self.base.is_empty() && root_at(candidate)? > 0).then(|| candidate[0].to_lowercase())
+    }
+
     /// Parses `pattern`; with `root` (an expanded `$VAR`) the pattern is relative to it and the
     /// root is taken literally, so glob characters in a variable's value never widen the scope.
     pub(crate) fn parse(root: Option<&Path>, pattern: &str) -> Result<Self, AlefError> {
@@ -165,11 +178,15 @@ impl PathPattern {
     }
 
     /// The components of a path this scope matches that come after its literal base: where the
-    /// path lies inside the scope.
+    /// path lies inside the scope. Always relative: for `$DISKS` the drive is left to
+    /// [`Self::volume`], as a `C:` joined to a folder would replace the folder.
     pub(crate) fn inside(&self, candidate: &[String]) -> std::path::PathBuf {
-        candidate[self.base.len().min(candidate.len())..]
-            .iter()
-            .collect()
+        let skip = if self.base.is_empty() {
+            root_at(candidate).map_or(0, |root| root + 1)
+        } else {
+            self.base.len().min(candidate.len())
+        };
+        candidate[skip..].iter().collect()
     }
 
     /// Tests already canonical components.
@@ -178,6 +195,14 @@ impl PathPattern {
             && self.base.iter().zip(candidate).all(|(a, b)| same(a, b))
             && match_rest(&self.rest, &candidate[self.base.len()..])
     }
+}
+
+/// Where the root separator of absolute components stands: first on Unix, after the prefix on Windows.
+fn root_at(components: &[String]) -> Option<usize> {
+    components
+        .iter()
+        .take(2)
+        .position(|part| part == "/" || part == "\\")
 }
 
 fn match_rest(pattern: &[String], candidate: &[String]) -> bool {
@@ -223,4 +248,36 @@ fn glob(pattern: &str, name: &str) -> bool {
         }
     }
     p[pi..].iter().all(|c| *c == '*')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    #[test]
+    fn all_disks_keeps_drives_apart_and_the_place_inside_relative() {
+        let disks = PathPattern::all_disks();
+        let stand_in = Path::new("stand-in");
+        for (path, volume) in [
+            (words(&["C:", "\\", "dir", "a"]), Some("c:")),
+            (words(&["d:", "\\", "dir", "a"]), Some("d:")),
+            (
+                words(&[r"\\Server\Share", "\\", "dir", "a"]),
+                Some(r"\\server\share"),
+            ),
+            (words(&["/", "dir", "a"]), None),
+        ] {
+            assert!(disks.matches_canonical(&path), "{path:?}");
+            assert_eq!(disks.volume(&path).as_deref(), volume, "{path:?}");
+            let inside = disks.inside(&path);
+            assert_eq!(inside, Path::new("dir").join("a"), "{path:?}");
+            assert!(inside.is_relative());
+            assert!(stand_in.join(&inside).starts_with(stand_in));
+        }
+        assert_eq!(disks.inside(&words(&["C:", "\\"])), PathBuf::new());
+    }
 }

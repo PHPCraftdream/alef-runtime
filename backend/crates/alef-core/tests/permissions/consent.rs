@@ -20,7 +20,7 @@ use alef_core::{
 };
 use serde_json::{json, Value};
 
-fn vars(root: &Path) -> PathVars {
+pub(crate) fn vars(root: &Path) -> PathVars {
     let at = |name: &str| root.join(name);
     PathVars {
         app_data: at("data"),
@@ -35,7 +35,7 @@ fn vars(root: &Path) -> PathVars {
     }
 }
 
-fn policy(extra: Value) -> Permissions {
+pub(crate) fn policy(extra: Value) -> Permissions {
     let mut base = json!({
         "fs": {"read": [], "write": []}, "cli": {"exec": []},
         "net": {"http": [], "socket": []}, "shell": {"openExternal": []},
@@ -48,11 +48,11 @@ fn policy(extra: Value) -> Permissions {
     serde_json::from_value(base).expect("permissions")
 }
 
-fn set(root: &Path, extra: Value) -> PermissionSet {
+pub(crate) fn set(root: &Path, extra: Value) -> PermissionSet {
     PermissionSet::from_manifest(&policy(extra), &vars(root)).expect("permission set")
 }
 
-fn consent(decisions: &[(Right, Decision)]) -> Consent {
+pub(crate) fn consent(decisions: &[(Right, Decision)]) -> Consent {
     let mut consent = Consent::undecided();
     for (right, decision) in decisions {
         consent.set(right.clone(), *decision);

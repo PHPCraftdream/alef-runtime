@@ -100,7 +100,7 @@ async function main() {
     await denied('clipboard.readText after a write', api.clipboard.readText());
     await denied('shell.openExternal', api.shell.openExternal('https://example.com/'));
     const file = await api.path.join(await api.path.temp(), 'anything.txt');
-    for (const command of ['openPath', 'showInFolder', 'trash']) await denied(`shell.${command}`, api.shell[command](file));
+    for (const command of ['openPath', 'launch', 'showInFolder', 'trash']) await denied(`shell.${command}`, api.shell[command](file));
   });
 
   await verdict(failed());

@@ -55,6 +55,11 @@ async function real(t, check) {
     if (JSON.stringify(names) !== JSON.stringify(['note.txt:file', 'x:dir', 'x2:dir'])) throw new Error(JSON.stringify(names));
     const entry = (await fs.readDir(dir))[0];
     if (entry.path !== join(dir, 'note.txt')) throw new Error(`the path of an entry: ${entry.path}`);
+    if (entry.modified !== (await fs.stat(entry.path)).modified || entry.hidden || entry.readonly) throw new Error(JSON.stringify(entry));
+    await expectCode('copy over a file', fs.copy(join(dir, 'x', 'b.bin'), entry.path), 'ALREADY_EXISTS');
+    await expectCode('rename over a file', fs.rename(join(dir, 'x', 'b.bin'), entry.path), 'ALREADY_EXISTS');
+    await expectCode('copy onto itself', fs.copy(entry.path, entry.path, { overwrite: true }), 'INVALID_ARGUMENT');
+    if (await fs.readText(entry.path) !== 'héllo — мир 🌍!') throw new Error('a refused copy changed the file');
     await expectCode('a folder that is not empty', fs.remove(join(dir, 'x')), 'DIRECTORY_NOT_EMPTY');
     await fs.remove(join(dir, 'x'), { recursive: true });
     await expectCode('a missing file', fs.readText(join(dir, 'x', 'b.bin')), 'NOT_FOUND');
@@ -277,6 +282,8 @@ async function real(t, check) {
       await wait(() => events.some(event => event.type === 'mount' && event.volume?.root === t.mountRoot), 'mount event', t.mountStatus);
       await fs.writeText(t.unmountReady, 'ready');
       await wait(() => events.some(event => event.type === 'unmount' && event.volume?.root === t.mountRoot), 'unmount event', unmountStatus);
+      // The event may come before umount has returned and its status is written.
+      await wait(() => fs.exists(unmountStatus), 'unmount status', unmountStatus);
       const status = await fs.readText(unmountStatus);
       if (!JSON.parse(status).ok) throw new Error(`unmount failed: ${JSON.parse(status).error}`);
       return `observed mount and unmount for ${t.mountRoot}`;

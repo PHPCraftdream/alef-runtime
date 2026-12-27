@@ -70,6 +70,36 @@ async fn nothing_outside_the_scopes_is_reached_and_every_refusal_is_the_same_ref
 }
 
 #[tokio::test]
+async fn a_folder_that_holds_a_protected_one_is_not_copied_moved_or_removed() {
+    let scope = tempfile::tempdir().unwrap();
+    let holder = scope.path().join("holder");
+    let kept = holder.join("deep").join("protected");
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join("key"), "k").unwrap();
+    let plain = scope.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    let app = fixture_in(scope.path(), Decision::Allow)
+        .await
+        .with_protected_folder(&kept);
+    let to = scope.path().join("to");
+    let both = |from: &Path| json!({ "from": from.to_string_lossy(), "to": to.to_string_lossy() });
+    for folder in [&holder, &holder.join("deep"), &kept] {
+        denied(&app, "fs.copy", both(folder)).await;
+        denied(&app, "fs.rename", both(folder)).await;
+        denied(
+            &app,
+            "fs.remove",
+            json!({ "path": folder.to_string_lossy(), "recursive": true }),
+        )
+        .await;
+        denied(&app, "shell.trash", at(folder)).await;
+    }
+    assert!(kept.join("key").exists() && !to.exists());
+    app.call("fs.rename", both(&plain)).await.unwrap();
+    assert!(to.exists());
+}
+
+#[tokio::test]
 async fn a_link_inside_the_scope_does_not_lead_out_of_it_and_removing_it_removes_the_link() {
     let outside = tempfile::tempdir().unwrap();
     let scope = tempfile::tempdir().unwrap();

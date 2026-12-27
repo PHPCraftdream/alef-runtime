@@ -68,7 +68,7 @@ const DESKTOP_CHECKS = [
   'dialog-answer-of-the-wrong-kind-is-an-error', 'a-dialog-without-a-scripted-answer-fails-instead-of-waiting',
   'shell-open-external-inside-the-scope-is-opened', 'shell-open-external-outside-the-scope-is-denied',
   'shell-paths-in-the-scope-are-opened-shown-and-trashed', 'shell-paths-outside-the-scope-are-denied',
-  'shell-open-path-does-not-start-a-program', 'shell-a-path-that-is-not-there-is-not-found',
+  'shell-open-path-does-not-start-a-program', 'shell-launch-hands-a-program-to-the-desktop', 'shell-a-path-that-is-not-there-is-not-found',
   'clipboard-text-passes-whatever-its-size', 'clipboard-html-passes-and-text-replaces-it',
   'clipboard-image-passes-as-png-and-text-replaces-it', 'clipboard-refuses-what-is-not-an-image-or-not-text',
   'shell-file-icon-targets-return-valid-png-and-dimensions', 'shell-file-icon-invalid-size-is-rejected',
@@ -807,6 +807,7 @@ export function moduleScenarios({ drive, exe, verbose }) {
             const expected = [
               ['openExternal', 'https://example.com/docs/guide?page=2'],
               ['openPath', real(at('note.txt'))], ['showInFolder', real(at('note.txt'))], ['trash', real(at('old.txt'))],
+              ['launch', real(at('setup.exe'))],
             ];
             const seen = asked.map(({ operation, target }) => [operation, operation === 'openExternal' ? target : real(target)]);
             const problems = JSON.stringify(seen) === JSON.stringify(expected)

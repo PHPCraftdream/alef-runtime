@@ -132,6 +132,7 @@ test('a refusal of a dialog is an AlefError and the signal reaches fetch', async
 test('shell commands carry the address or the path', async () => {
   assert.deepEqual((await sent('shell.openExternal', () => shell.openExternal('https://example.com/docs/a'))).args, { url: 'https://example.com/docs/a' });
   assert.deepEqual((await sent('shell.openPath', () => shell.openPath('/home/a.txt'))).args, { path: '/home/a.txt' });
+  assert.deepEqual((await sent('shell.launch', () => shell.launch('/home/a.exe'))).args, { path: '/home/a.exe' });
   assert.deepEqual((await sent('shell.showInFolder', () => shell.showInFolder('/home/a.txt'))).args, { path: '/home/a.txt' });
   const trashed = await sent('shell.trash', () => shell.trash('/home/a.txt'));
   assert.deepEqual(trashed.args, { path: '/home/a.txt' });
@@ -167,6 +168,25 @@ test('images travel as PNG bytes, and no image is null', async () => {
   const read = await sent('clipboard.readImage', () => clipboard.readImage(), { bytes: png });
   assert.deepEqual(read.result, png);
   assert.equal((await sent('clipboard.readImage', () => clipboard.readImage(), { json: null })).result, null);
+});
+
+test('files are read as they are and written as a body of paths with the operation', async () => {
+  const held = { paths: ['/home/a', '/home/тест'], operation: 'cut' };
+  const read = await sent('clipboard.readFiles', () => clipboard.readFiles(), { json: held });
+  assert.deepEqual(read.result, held);
+  assert.equal(read.args, null);
+
+  const paths = ['/home/a b'];
+  const copied = await sent('clipboard.writeFiles', () => clipboard.writeFiles(paths));
+  assert.deepEqual(copied.args, { operation: 'copy' });
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(copied.request.body)), paths);
+  const cut = await sent('clipboard.writeFiles', () => clipboard.writeFiles(paths, { operation: 'cut' }));
+  assert.deepEqual(cut.args, { operation: 'cut' });
+
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(clipboard.writeFiles(paths, { signal: controller.signal }), { name: 'AbortError' });
+  await assert.rejects(clipboard.readFiles({ signal: controller.signal }), { name: 'AbortError' });
 });
 
 test('reading without the permission rejects, and the signal reaches fetch', async () => {

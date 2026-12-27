@@ -21,6 +21,8 @@ use super::{
 };
 
 pub(super) mod scratch;
+pub(super) mod transfer;
+pub(super) mod tree;
 
 /// Opens without truncation; the open-step seam also drives deterministic race tests.
 /// `authorized` is the frozen authorization result, never canonicalized again here.
@@ -297,16 +299,48 @@ pub(super) fn stat(place: &Place, follow: bool) -> Result<FileStat, AlefError> {
     Ok(file_stat(&meta))
 }
 
-fn entry_of(place: &Place, entry: std::io::Result<fs::DirEntry>) -> Result<DirEntry, AlefError> {
+/// Whether the desktop hides the entry: by its attribute, elsewhere also by the dot of its name.
+fn hidden(name: &str, meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        let _ = name;
+        meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        name.starts_with('.') || meta.st_flags() & libc::UF_HIDDEN != 0
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = meta;
+        name.starts_with('.')
+    }
+}
+
+/// `None` for an entry that went away while the folder was read: it is not there.
+fn entry_of(
+    place: &Place,
+    entry: std::io::Result<fs::DirEntry>,
+) -> Result<Option<DirEntry>, AlefError> {
     let entry = entry.map_err(fault)?;
-    let meta = entry.metadata().map_err(fault)?;
+    let meta = match entry.metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(fault(error)),
+    };
     let name = entry.file_name().to_string_lossy().into_owned();
-    Ok(DirEntry {
+    Ok(Some(DirEntry {
         path: place.shown_entry(&name).to_string_lossy().into_owned(),
-        name,
         kind: kind_of(&meta),
         size: size_of(&meta),
-    })
+        modified: millis(meta.modified()),
+        hidden: hidden(&name, &meta),
+        readonly: meta.permissions().readonly(),
+        name,
+    }))
 }
 
 pub(super) fn read_dir(place: &Place) -> Result<Vec<DirEntry>, AlefError> {
@@ -317,7 +351,7 @@ pub(super) fn read_dir(place: &Place) -> Result<Vec<DirEntry>, AlefError> {
                 "more than {MAX_ENTRIES} entries: read the folder with fs.readDirStream"
             )));
         }
-        entries.push(entry_of(place, entry)?);
+        entries.extend(entry_of(place, entry)?);
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
@@ -341,7 +375,7 @@ pub(super) fn send_batches(
 ) -> Result<(), AlefError> {
     let mut batch = Vec::with_capacity(BATCH);
     for entry in entries {
-        batch.push(entry_of(place, entry)?);
+        batch.extend(entry_of(place, entry)?);
         if batch.len() == BATCH && !send(std::mem::take(&mut batch)) {
             return Ok(());
         }
@@ -362,79 +396,9 @@ pub(super) fn mkdir(place: &Place, recursive: bool) -> Result<(), AlefError> {
     .map_err(fault)
 }
 
-pub(super) fn remove(place: &Place, recursive: bool) -> Result<(), AlefError> {
-    place.prepare().map_err(fault)?;
-    let meta = fs::symlink_metadata(&place.real).map_err(fault)?;
-    if meta.is_dir() {
-        if recursive {
-            fs::remove_dir_all(&place.real)
-        } else {
-            fs::remove_dir(&place.real)
-        }
-    } else if meta.file_type().is_symlink() {
-        // A link to a folder is removed like a folder on Windows.
-        fs::remove_file(&place.real).or_else(|_| fs::remove_dir(&place.real))
-    } else {
-        fs::remove_file(&place.real)
-    }
-    .map_err(fault)
-}
-
 pub(super) fn exists(place: &Place) -> Result<bool, AlefError> {
     place.prepare().map_err(fault)?;
     fs::exists(&place.real).map_err(fault)
-}
-
-pub(super) fn rename(from: &Place, to: &Place) -> Result<(), AlefError> {
-    from.prepare().map_err(fault)?;
-    to.prepare().map_err(fault)?;
-    match fs::rename(&from.real, &to.real) {
-        Ok(()) => Ok(()),
-        // Another disk, or a stand-in on another disk: copy, then remove.
-        Err(error) if error.kind() == ErrorKind::CrossesDevices => {
-            copy_tree(from, to)?;
-            remove(from, true)
-        }
-        Err(error) => Err(fault(error)),
-    }
-}
-
-pub(super) fn copy(from: &Place, to: &Place) -> Result<(), AlefError> {
-    from.prepare().map_err(fault)?;
-    to.prepare().map_err(fault)?;
-    copy_tree(from, to)
-}
-
-fn copy_tree(from: &Place, to: &Place) -> Result<(), AlefError> {
-    let meta = fs::metadata(&from.real).map_err(fault)?;
-    if meta.is_dir() {
-        if to.real.starts_with(&from.real) {
-            return Err(invalid("a folder cannot be copied into itself"));
-        }
-        copy_folder(&from.real, &to.real)
-    } else {
-        if is_folder(to) {
-            return Err(coded(ErrorCode::IsADirectory));
-        }
-        fs::copy(&from.real, &to.real).map(drop).map_err(fault)
-    }
-}
-
-fn copy_folder(from: &std::path::Path, to: &std::path::Path) -> Result<(), AlefError> {
-    fs::create_dir(to).map_err(fault)?;
-    for entry in fs::read_dir(from).map_err(fault)? {
-        let entry = entry.map_err(fault)?;
-        let kind = entry.file_type().map_err(fault)?;
-        let target = to.join(entry.file_name());
-        if kind.is_symlink() {
-            return Err(invalid("a link inside the folder: links are not copied"));
-        } else if kind.is_dir() {
-            copy_folder(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), &target).map_err(fault)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(all(test, any(windows, unix)))]

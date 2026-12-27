@@ -270,23 +270,24 @@ pub(crate) fn register(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     /// A stand-in for `notify-send` that writes the arguments it was given, one per line.
     fn shim(directory: &Path, exit: i32) -> (PathBuf, PathBuf) {
         let record = directory.join("arguments.txt");
         let program = directory.join("notify-send");
-        fs::write(
-            &program,
-            format!(
+        // Written by a child: a test that forks while this process has the file open for writing
+        // would keep it busy, and it could not be run.
+        let written = std::process::Command::new("sh")
+            .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&program)
+            .arg(format!(
                 "#!/bin/sh\nfor argument in \"$@\"; do printf '%s\\n' \"$argument\" >> '{}'; done\nexit {exit}\n",
                 record.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            ))
+            .status()
+            .unwrap();
+        assert!(written.success());
         (program, record)
     }
 

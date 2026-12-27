@@ -22,6 +22,9 @@ pub(super) fn parse(
                 .map(move |scope| (&builtin.name, scope))
         })
         .map(|(name, raw)| {
+            if raw.starts_with("$DISKS") {
+                return Err(invalid("$DISKS is not given to AI builtins"));
+            }
             Ok(BuiltinScope {
                 name: name.clone(),
                 raw: raw.clone(),
@@ -94,7 +97,7 @@ pub(super) fn authorize_path(
     let permission = format!("ai.builtin.{name}");
     let resolved = canonical(Path::new(target)).ok_or_else(|| refusal_builtin(name))?;
     let components = parts(&resolved);
-    if set.is_protected(&components) {
+    if set.is_protected(&resolved, &components) {
         return Err(refusal_builtin(name));
     }
     let mut matches = set

@@ -19,7 +19,7 @@
 | Пакет/шаг | Кто требует | Статус |
 |---|---|---|
 | Win: `ilammy/msvc-dev-cmd@v1` | MSVC/SDK: link.exe для всех нативных сборок (mozjs_sys, aws-lc-sys, freetype-sys …) | требуется |
-| Win: choco `llvm` | bindgen 0.72.1 (крейт mozjs) ищет libclang | требуется |
+| Win: choco `llvm` 22.1.8 (в образе 20, заголовкам MSVC 14.52 нужен Clang 22+) | bindgen 0.72.1 (крейт mozjs) ищет libclang | требуется |
 | Win: choco `cmake` / `ninja` | aws-lc-sys 0.45.0 (build-dep cmake); ninja — из README репозитория | cmake — требуется; ninja — precaution |
 | macOS: `xcode-select -p` + brew `cmake ninja` | Xcode CLT (clang/libclang, тулчейн); surfman macOS — системные фреймворки (objc2, CGL) | CLT — требуется; cmake/ninja — precaution (обычно в образе) |
 | Linux: `clang libclang-dev` | bindgen 0.72.1 (clang-sys) | требуется |
@@ -167,6 +167,7 @@ const jobs = process.env.ALEF_CARGO_JOBS ?? '1';
 События и входы. `push`, `pull_request`, `workflow_dispatch`, `schedule` — `cron: '37 2 * * *'` (ежедневно, полный прогон). Входы dispatch: `full` (boolean), `crates` (строка — список крейтов через запятую, переопределяет план), `e2e` (строка — список сценариев через запятую, переопределяет план; `none` выключает e2e). Overrides применяются только к неполному плану. Примеры:
 
 - полный прогон ветки: `gh workflow run ci.yml --ref <branch> -f full=true`;
+- прогон перед релизом, вместе с macOS: `gh workflow run ci.yml --ref <branch> -f macos=true`. С 25.12.2026 macOS не входит в обычный полный прогон (ветки, `main`, ночной): машин arm64 приходится ждать часами. Она идёт на ветках `release-check/**`, тегах `v*` и по этому входу; замеры и правила ниже про «четыре ОС» относятся к такому прогону;
 - только свои тесты: `gh workflow run ci.yml --ref <branch> -f crates=alef-modules -f e2e=fs,fs-substitute`.
 
 Concurrency: `group: ci-${{ github.ref }}`, `cancel-in-progress` — только у прогонов не-main (`${{ github.ref != 'refs/heads/main' }}`).

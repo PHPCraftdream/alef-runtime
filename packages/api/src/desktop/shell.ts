@@ -124,6 +124,13 @@ export const shell = {
   openPath: (path: string, options: Cancelable = {}): Promise<void> =>
     call<void>('shell.openPath', { path }, options),
 
+  /**
+   * Does what a double click does: starts a program, a script or a shortcut, opens any other file
+   * with its program. Needs `permissions.shell.launch`; the path must be readable and exist.
+   */
+  launch: (path: string, options: Cancelable = {}): Promise<void> =>
+    call<void>('shell.launch', { path }, options),
+
   /** Shows the file in the file manager (selected where the file manager can do it); the path must be readable. */
   showInFolder: (path: string, options: Cancelable = {}): Promise<void> =>
     call<void>('shell.showInFolder', { path }, options),

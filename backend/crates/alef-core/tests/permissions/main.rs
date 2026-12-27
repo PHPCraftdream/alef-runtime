@@ -2,6 +2,7 @@
 //! Permission gating: closed-by-default booleans, environment names, window creation and error hygiene.
 mod commands;
 mod consent;
+mod disks;
 mod slots;
 
 use alef_core::{
@@ -14,7 +15,7 @@ use alef_core::{
 };
 use std::path::PathBuf;
 
-const ALL: [Permission; 17] = [
+const ALL: [Permission; 18] = [
     Permission::None,
     Permission::FsRead,
     Permission::FsWrite,
@@ -23,6 +24,7 @@ const ALL: [Permission; 17] = [
     Permission::NetHttp,
     Permission::NetSocket,
     Permission::ShellOpenExternal,
+    Permission::ShellLaunch,
     Permission::ClipboardRead,
     Permission::ShortcutGlobal,
     Permission::Tray,
@@ -216,6 +218,7 @@ fn denial_names_the_permission_but_never_the_target() {
         (Permission::FsRead, "fs.read"),
         (Permission::NetHttp, "net.http"),
         (Permission::ShellOpenExternal, "shell.openExternal"),
+        (Permission::ShellLaunch, "shell.launch"),
         (Permission::AppEnv, "app.env"),
         (Permission::AppDeepLinks, "app.deepLinks"),
         (Permission::AppAutostart, "app.autostart"),

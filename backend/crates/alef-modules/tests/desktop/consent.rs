@@ -111,7 +111,7 @@ async fn shell_fixture(directory: &Path, decision: Decision) -> Fixture {
         .replace('\r', "")
         .replace(
             "        openExternal: []",
-            "        openExternal: [ https://example.com/docs/* ]",
+            "        openExternal: [ https://example.com/docs/* ]\n        launch: true",
         )
         .replace(
             "        read: []\n        write: []",
@@ -124,6 +124,7 @@ async fn shell_fixture(directory: &Path, decision: Decision) -> Fixture {
         ),
         (Right::scoped("fs.read", &scope), decision),
         (Right::scoped("fs.write", &scope), decision),
+        (Right::plain("shell.launch"), decision),
     ]))
 }
 
@@ -173,6 +174,10 @@ async fn a_stand_in_for_the_shell_does_nothing_and_answers_like_the_real_thing()
         .call("shell.trash", json!({ "path": file.to_string_lossy() }))
         .await
         .unwrap();
+    stand_in
+        .call("shell.launch", json!({ "path": file.to_string_lossy() }))
+        .await
+        .unwrap();
     assert!(
         stand_in.shell.asked().is_empty(),
         "substituted: the desktop of the user was not asked"
@@ -194,6 +199,7 @@ async fn a_stand_in_for_the_shell_does_nothing_and_answers_like_the_real_thing()
         ("shell.openExternal", json!({ "url": url })),
         ("shell.openPath", json!({ "path": file.to_string_lossy() })),
         ("shell.trash", json!({ "path": file.to_string_lossy() })),
+        ("shell.launch", json!({ "path": file.to_string_lossy() })),
     ] {
         assert_eq!(
             denied.call(command, body).await.unwrap_err().code,

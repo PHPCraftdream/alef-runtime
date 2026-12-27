@@ -21,7 +21,7 @@ pub(super) fn reaches_everything(scope: &str) -> bool {
     let literal = if drive { &literal[1..] } else { literal };
     let rooted = drive || scope.starts_with('/');
     match literal {
-        [] | ["$HOME"] => true,
+        [] | ["$HOME" | "$DISKS"] => true,
         [_] => rooted && wildcard.is_some(),
         _ => false,
     }
