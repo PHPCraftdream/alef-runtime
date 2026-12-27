@@ -99,8 +99,6 @@ struct Inner<S: Spawner, C: Clock, J: Jitter> {
     own_alef_home: Option<OsBytes>,
     own_alef_app_home: Option<OsBytes>,
     /// Cheap mirror of pool slot states for `AdminStatusReply` (the pool
-    /// itself exposes no state getter).
-    slot_view: [String; 2],
     /// Optional event sink for diagnostics (`ALEF_WARM_LOG`): spawns, exits of spares and what they wrote.
     debug: Option<DebugSink>,
     granted_total: u64,
@@ -143,7 +141,6 @@ impl<S: Spawner + Send + Sync, C: Clock + Send, J: Jitter + Send> Broker<S, C, J
                 log: RequestLog::new(1024, 3_600_000),
                 own_alef_home,
                 own_alef_app_home,
-                slot_view: ["empty".into(), "empty".into()],
                 debug: None,
                 granted_total: 0,
                 shutting_down: false,
@@ -206,7 +203,6 @@ impl<S: Spawner + Send + Sync, C: Clock + Send, J: Jitter + Send> Broker<S, C, J
                 inner.spare_conns.remove(&cid);
             }
             let _ = inner.pool.on_exited(id, now);
-            inner.slot_view[kind.index()] = "backoff".into();
         }
 
         // Pending launches whose spare died or went silent past the assign
@@ -281,7 +277,6 @@ impl<S: Spawner + Send + Sync, C: Clock + Send, J: Jitter + Send> Broker<S, C, J
         for cid in conns {
             inner.spare_conns.remove(&cid);
         }
-        inner.slot_view = ["empty".into(), "empty".into()];
     }
 
     /// Test hook: shrink the pending-launch deadline.
@@ -296,7 +291,7 @@ impl<S: Spawner + Send + Sync, C: Clock + Send, J: Jitter + Send> Broker<S, C, J
             .iter()
             .map(|&k| SlotStateEntry {
                 kind: wire_kind(k),
-                state: inner.slot_view[k.index()].clone(),
+                state: slot_name(inner.pool.state(k)).into(),
             })
             .collect();
         AdminStatusReply {
@@ -335,7 +330,6 @@ impl<S: Spawner + Send + Sync, C: Clock + Send, J: Jitter + Send> Handler for Br
                 p.kill();
             }
             inner.note(format!("spare {} disconnected", id.0));
-            inner.slot_view[rec.kind.index()] = "backoff".into();
             let _ = inner.pool.on_exited(id, now);
             return;
         }
@@ -582,8 +576,6 @@ impl<S: Spawner + Send + Sync, C: Clock + Send, J: Jitter + Send> Broker<S, C, J
                         inner.pool.on_ready(id, now);
                         if let Some(rec) = inner.spares.get_mut(&id) {
                             rec.ready = true;
-                            let index = rec.kind.index();
-                            inner.slot_view[index] = "ready".into();
                         }
                     }
                 }
@@ -619,7 +611,6 @@ impl<S: Spawner + Send + Sync, C: Clock + Send, J: Jitter + Send> Broker<S, C, J
                 }
                 inner.granted_total += 1;
                 inner.live_launches += 1;
-                inner.slot_view[REQUEST_KIND.index()] = "initializing".into();
                 start_relay(&inner, rid, p.process, p.writer, p.writer_out, p.writer_err);
             }
             SpareToBroker::Declined(declined) => {
@@ -667,7 +658,6 @@ impl<S: Spawner + Send + Sync, C: Clock + Send, J: Jitter + Send> Broker<S, C, J
                     if let Some(p) = rec.process.as_mut() {
                         p.kill();
                     }
-                    inner.slot_view[rec.kind.index()] = "backoff".into();
                 }
                 inner.spare_conns.remove(&conn_id);
                 let failed_at = inner.pool.clock().now();
@@ -897,13 +887,11 @@ impl<S: Spawner, C: Clock, J: Jitter> Inner<S, C, J> {
                                 control: None,
                             },
                         );
-                        self.slot_view[kind.index()] = "initializing".into();
                     }
                     Err(error) => {
                         self.note(format!("spawn spare {} failed: {error}", id.0));
                         let now = self.pool.clock().now();
                         let _ = self.pool.on_failed(id, now);
-                        self.slot_view[kind.index()] = "backoff".into();
                     }
                 },
                 Action::Kill { id } => {
@@ -915,6 +903,16 @@ impl<S: Spawner, C: Clock, J: Jitter> Inner<S, C, J> {
                 }
             }
         }
+    }
+}
+
+/// The name of a slot's state in the status reply.
+fn slot_name(state: pool::SlotState) -> &'static str {
+    match state {
+        pool::SlotState::Empty => "empty",
+        pool::SlotState::Initializing { .. } => "initializing",
+        pool::SlotState::Ready { .. } => "ready",
+        pool::SlotState::Backoff { .. } => "backoff",
     }
 }
 

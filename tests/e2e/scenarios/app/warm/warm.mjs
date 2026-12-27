@@ -86,7 +86,8 @@ const PROBE_PAGE = [
   'const main = async () => {',
   '  await api.app.info();',
   "  console.log('WARM-PROBE info-ok');",
-  "  api.call('e2e.report', { line: 'WARM-PROBE info-ok' }).catch(() => {});",
+  // Awaited: a quit right after a report that is still on its way can win the race.
+  "  await api.call('e2e.report', { line: 'WARM-PROBE info-ok' }).catch(() => {});",
   '  await api.app.quit(0);',
   '};',
   'main();',

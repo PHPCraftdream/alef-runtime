@@ -50,3 +50,26 @@ fn a_spare_that_goes_away_is_replaced() {
     assert_ne!(replacement[0], win);
     h.stop();
 }
+
+/// The replacement may be ready before the taken spare reports `Started`: it stays ready.
+#[test]
+fn a_ready_replacement_stays_ready_when_the_taken_spare_starts() {
+    let (spawner, h) = harness("spare-replacement-first", pool_cfg());
+    h.broker.pump();
+    let ids = wait_ids(&h.rx, 2);
+    let win = ids[0];
+    let mut spare = connect_spare(&h.ep, WireKind::Windowed, win, spawner.proc_of(win).pid);
+    spare_ready(&h, &mut spare);
+
+    let mut client = connect(&h.ep);
+    client.send(&ClientMsg::Launch(launch("r1"))).unwrap();
+    assert!(matches!(recv_spare(&mut spare), BrokerToSpare::Assign(_)));
+    let next = wait_ids(&h.rx, 1)[0];
+    let mut replacement = connect_spare(&h.ep, WireKind::Windowed, next, spawner.proc_of(next).pid);
+    spare_ready(&h, &mut replacement);
+    spare_started(&mut spare);
+    assert!(matches!(recv_broker(&mut client), BrokerMsg::Accepted(_)));
+    assert_eq!(ready_slots(&h), 1);
+    spawner.proc_of(win).exit_with(0);
+    h.stop();
+}

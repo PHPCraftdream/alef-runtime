@@ -55,6 +55,11 @@ impl<C: Clock, J: Jitter> Pool<C, J> {
         }
     }
 
+    /// Where the slot of `kind` stands now.
+    pub fn state(&self, kind: SlotKind) -> SlotState {
+        self.slots[kind.index()].state
+    }
+
     /// Access to the injected clock (the pool itself only stores it; every
     /// event carries its own `now`).
     pub fn clock(&self) -> &C {
