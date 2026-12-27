@@ -6,7 +6,7 @@ use alef_core::{
     session::{Resource, Session},
     AlefError, ErrorCode,
 };
-#[cfg(test)]
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 use std::time::Instant;
 use std::{
     sync::{
@@ -18,6 +18,21 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 const POLL: Duration = Duration::from_secs(1);
+/// The longest a blocking wait of the worker may last: a process that ends waits for the thread.
+const STEP: Duration = Duration::from_millis(25);
+
+/// Waits out a poll period, or less when the watch is stopped.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn pause(stop: &AtomicBool) {
+    let until = Instant::now() + POLL;
+    while !stop.load(Ordering::Acquire) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(STEP));
+    }
+}
 struct Lease(Arc<AtomicBool>);
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -228,7 +243,7 @@ impl Source {
                 revents: 0,
             };
             // SAFETY: descriptor points to one initialized pollfd for the duration of poll.
-            let result = unsafe { libc::poll(&mut descriptor, 1, POLL.as_millis() as i32) };
+            let result = unsafe { libc::poll(&mut descriptor, 1, STEP.as_millis() as i32) };
             if result == 0 {
                 return Ok(false);
             }
@@ -253,7 +268,7 @@ impl Source {
         }
         #[cfg(target_os = "macos")]
         {
-            match self.events.recv_timeout(POLL) {
+            match self.events.recv_timeout(STEP) {
                 Ok(()) => Ok(true),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(false),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -263,12 +278,12 @@ impl Source {
         }
         #[cfg(windows)]
         {
-            std::thread::sleep(POLL);
+            pause(stop);
             return Ok(!stop.load(Ordering::Acquire));
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            std::thread::sleep(POLL);
+            pause(stop);
             Ok(false)
         }
     }
@@ -288,6 +303,18 @@ mod tests {
         SessionManager::new(Arc::new(|| "test-token".into()), limits)
             .begin_document(1)
             .await
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn a_stopped_watch_does_not_sit_out_its_poll_period() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let began = Instant::now();
+        let worker = std::thread::spawn(move || pause(&worker_stop));
+        stop.store(true, Ordering::Release);
+        worker.join().expect("worker");
+        assert!(began.elapsed() < POLL / 2, "{:?}", began.elapsed());
     }
 
     #[tokio::test]
