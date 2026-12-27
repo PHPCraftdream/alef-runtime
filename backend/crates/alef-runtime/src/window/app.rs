@@ -146,6 +146,10 @@ impl App {
     }
 
     fn detach(&mut self) {
+        // Off the screen first, as in `close`: the teardown below takes a while.
+        for state in &self.windows {
+            state.window.set_visible(false);
+        }
         self.trays.shutdown();
         self.menus.shutdown();
         self.shortcuts.shutdown();
