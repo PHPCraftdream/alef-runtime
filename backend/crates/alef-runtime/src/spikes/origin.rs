@@ -94,7 +94,7 @@ pub(crate) fn web_resource(load: WebResourceLoad) {
         return; // Dropping the load means DoNotIntercept.
     }
     let request = load.request.clone();
-    let url = request.url.clone();
+    let url = request.url.clone().into_url();
     eprintln!(
         "origin-spike: {} {} main_frame={} destination={:?} thread={}",
         request.method,

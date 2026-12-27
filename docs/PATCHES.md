@@ -2,53 +2,53 @@
 
 ## Область и воспроизводимая база
 
-Опись проверена 2026-10-11 против **архивов опубликованных крейтов**, а не Git-тегов. Подключение четырёх копий: `[patch.crates-io]` в `backend/Cargo.toml`. Этот документ не меняет Rust, зависимости или CI. Проверка реализована в `scripts/supply/check-patches.mjs`, offline fixtures — в `scripts/supply/check-patches.test.mjs`.
+Опись обновлена 2026-12-27 (Servo 0.9.0) против **архивов опубликованных крейтов**, а не Git-тегов. Подключение трёх копий: `[patch.crates-io]` в `backend/Cargo.toml`. Этот документ не меняет Rust, зависимости или CI. Проверка реализована в `scripts/supply/check-patches.mjs`, offline fixtures — в `scripts/supply/check-patches.test.mjs`.
 
 Все файлы архивов и локальных каталогов просмотрены рекурсивно, включая скрытые, бинарные, добавленные и удалённые файлы. Нормализация сравнения: только замена байтов CRLF на LF; остальные байты, BOM, пробелы и финальный перевод строки сохраняются. Нельзя декодировать произвольные бинарные файлы как UTF-8. Режимы доступа, времена и каталоги не входят в файловую опись; символические ссылки и специальные файлы проверка отклоняет, а не молча пропускать.
 
 Источник реестра взят из registry-записей `backend/Cargo.lock`: `registry+https://github.com/rust-lang/crates.io-index`. `https://index.crates.io/` — официальный sparse endpoint того же crates.io, не отдельный источник зависимостей. Для каждого имени прочитана запись **точной версии**; SHA-256 скачанного `.crate` совпал с её `cksum`. Адрес загрузки получен из `https://index.crates.io/config.json` (`dl`), результат — `https://static.crates.io/crates/<name>/<version>/download`. SHA-256 считается по сжатому архиву **до распаковки**, без нормализации.
 
-**В основном lock-файле `backend/Cargo.lock` все четыре patched package имеют имя и версию, но НЕ имеют `source` и `checksum`.** Это path-пакеты. Нельзя приписывать этому lock-файлу контрольные суммы архивов. Основной lock фиксирует версии: winit **0.30.13** (не `.30.13`), surfman **0.13.0**, servo-paint и servo-paint-api **0.6.0**.
+**В основном lock-файле `backend/Cargo.lock` все три patched package имеют имя и версию, но НЕ имеют `source` и `checksum`.** Это path-пакеты. Нельзя приписывать этому lock-файлу контрольные суммы архивов. Основной lock фиксирует версии: winit **0.30.13** (не `.30.13`), surfman **0.14.0**, servo-paint **0.9.0**.
 
-Для servo-paint-api и surfman дополнительный источник checksum — registry-записи `backend/patches/servo-paint/Cargo.lock`; они совпадают с индексом и архивами. Для winit и servo-paint соответствующих registry-checksum в этом вложенном lock нет: пины получены из exact-version записей индекса. Сам servo-paint во вложенном lock — корневой пакет без checksum. `Cargo.lock` из скачанного архива не является независимым доказательством собственной checksum крейта.
+Для surfman дополнительный источник checksum — registry-запись `backend/patches/servo-paint/Cargo.lock`; она совпадает с индексом и архивом. Для winit и servo-paint соответствующих registry-checksum в этом вложенном lock нет: пины получены из exact-version записей индекса. Сам servo-paint во вложенном lock — корневой пакет без checksum. `Cargo.lock` из скачанного архива не является независимым доказательством собственной checksum крейта.
 
 | Крейт | Версия | SHA-256 архива | Источник checksum кроме индекса |
 |---|---|---|---|
 | winit | 0.30.13 | `a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d` | нет в основном и указанном вложенном lock |
-| surfman | 0.13.0 | `6ef7ecad967262d0b8bf1cbe753fe9b13ddf068606d30ceb370b87c73c5964b5` | `backend/patches/servo-paint/Cargo.lock`, registry package surfman 0.13.0 |
-| servo-paint | 0.6.0 | `5a657f7253becd768e52c6724860a2f131c1e69e9d4e8076d8fb0d4927b0e054` | нет в основном и указанном вложенном lock |
-| servo-paint-api | 0.6.0 | `58345d95996801b228e30fb76228ba9f6b4378961b802519f3e3ef0533ab1d10` | `backend/patches/servo-paint/Cargo.lock`, registry package servo-paint-api 0.6.0 |
+| surfman | 0.14.0 | `7fe194717def845ecb64e7aeda3e2108c4b3b1584a01aa6e545e702cedca2a00` | `backend/patches/servo-paint/Cargo.lock`, registry package surfman 0.14.0 |
+| servo-paint | 0.9.0 | `3064ec11d6b5f140d12acfc96b5eee186ec23a1c59b8b3c13a23df59354c11d8` | нет в основном и указанном вложенном lock |
 
 ## История, причины и подозрительные отличия
 
-- `ef343c2`: введён servo-paint-api. В `rendering_context.rs` контекст становится current **до** загрузки GL-функций; это подтверждают diff, комментарий и README. В `display_list.rs`, `lib.rs`, `tests/compositor.rs` также заменены `ref`/`ref mut` на сопоставление с явной ссылкой. Преобразования похожи на адаптацию match ergonomics, но отдельное обоснование не найдено: **причина не восстановлена**. Удаление опубликованного servo-paint-api `Cargo.lock` тоже не объяснено историей.
+- `ef343c2` ввёл патч servo-paint-api; **патч снят при переходе на 0.9.0**: upstream 0.9.0 сам делает GL-контекст current до загрузки функций (`rendering_context.rs`, с уничтожением контекста при ошибке). Остальные отличия старой копии (замена `ref`/`ref mut`, удаление `Cargo.lock`) исправлениями не были, причина их не восстановлена, они не перенесены.
 - `e95520b`: Windows-патч winit — packed signed coordinates для `WM_NCLBUTTONDOWN`, тест отрицательных координат; maximized state из HWND; синхронизация cached flags; `dragging` устанавливается при `WM_ENTERSIZEMOVE`, а не по намерению начать drag. Сброс в `WM_EXITSIZEMOVE` уже был в оригинале: это не дополнительный изменённый участок. Источники: diff, README и `RESIZE-INVESTIGATION.md`.
 - `0d308f4`: servo-paint ждёт display list корневого pipeline для нового viewport и не принимает старые WebRender-кадры за готовый resize. Состояние принадлежит конкретному Painter; допуск размера ±1 px, таймаут 250 мс, добавлен модуль с тестами. `[workspace]` в его `Cargo.toml` изолирует path-крейт от workspace хоста. Источники: diff, комментарий манифеста, `RESIZE-INVESTIGATION.md`, `docs/stages/m0-results/multiwindow.md`. Это происхождение патча, **не новое подтверждение плавности resize**; расследование отмечает необходимость визуальной проверки.
 - `c103929`: surfman WGL helper `SurfmanFalseWindow` больше не имеет `WS_VISIBLE`, чтобы не мигать при запуске. Но копия одновременно не содержит 44 опубликованных файла (включая metadata): workflow, gitignore и Android-пример с Gradle wrapper, ресурсами и тестами. История введения копии фиксирует их отсутствие, но не объясняет удаление: **причина не восстановлена**. Это не «только двухстрочный патч» на уровне всего архива.
-- `652f95c`: surfman X11 считает пользователей общего EGLDisplay и вызывает Terminate лишь для последнего. По сообщению коммита закрытие одного окна ломало контексты остальных (`BadDisplay` в Linux CI).
-- `17d14c5`: в оба Servo-крейта добавлен текст `LICENSE-MPL`; оригинальные архивы этих файлов не содержат. Лицензия крейтов уже была MPL-2.0; это добавление текста, а не смена лицензии.
-- servo-paint `.cargo-ok` — tracked добавление, отсутствующее в оригинальном `.crate`; содержимое ровно `{"v":1}`. Похоже на маркер распаковки Cargo, но происхождение именно этой копии не доказано: **причина не восстановлена**. Не исключать его общим правилом «служебные файлы».
+- `652f95c`: surfman X11 считал пользователей общего EGLDisplay (закрытие одного окна ломало контексты остальных, `BadDisplay` в Linux CI). **Снято при переходе на surfman 0.14.0**: соединение, созданное из чужого X11 display (`from_display_handle`, так подключаются окна), больше не владеет EGLDisplay и не вызывает Terminate (upstream-тест `test_from_x11_display`). Соединение `Connection::new` владеет собственным X11 display и своим EGLDisplay.
+- `17d14c5`: в Servo-крейт добавлен текст `LICENSE-MPL`; оригинальные архивы этих файлов не содержат. Лицензия крейтов уже была MPL-2.0; это добавление текста, а не смена лицензии.
+- servo-paint `.cargo-ok` (маркер распаковки Cargo, в архиве отсутствует) при переходе на 0.9.0 не перенесён.
+- Servo 0.9.0: патч servo-paint перенесён трёхсторонним слиянием без конфликтов; собственного ожидания resize в upstream нет. Новая причина перерисовки `FrameStart` во время ожидания не подавляется: она ставится только после `render`, вызванного embedder.
+- surfman 0.14.0: WGL helper window в upstream по-прежнему `WS_VISIBLE`, патч перенесён; 43 опубликованных файла (workflow, gitignore, Android-пример) по-прежнему не копируются.
 
 ### Диск и Git: особый случай winit Cargo.lock
 
 В текущем worktree файл **существует на диске**, отличается от опубликованного: lock format 4 → 3, множество версий и checksum транзитивных зависимостей изменено (например ab_glyph 0.2.28 → 0.2.32). Он **не tracked**; точное правило `.gitignore` `/backend/patches/winit/Cargo.lock` добавлено в `e95520b`. История `RESIZE-INVESTIGATION.md` упоминает отдельный запуск regression test winit, но не доказывает, каким запуском создан этот lock: **причина не восстановлена**.
 
-Решение: каноническая опись — содержимое **tracked-копии**, сравниваемое с архивом. Поэтому её `Cargo.lock` имеет статус `removed`; в `diskObservations` отдельно записан фактический статус `changed`. Чистый checkout без этого локального файла должен проходить. Checker терпит только этот точный ignored/untracked путь, отмечая его в кратком успешном выводе, но не считать его частью патча, не использовать как pin оригинального winit и не требовать текущего локального содержимого. Если файл станет tracked, это переход `removed` → `changed`/`unchanged` и проверка обязана упасть. Другие ignored/untracked файлы внутри четырёх копий не разрешены автоматически.
+Решение: каноническая опись — содержимое **tracked-копии**, сравниваемое с архивом. Поэтому её `Cargo.lock` имеет статус `removed`; в `diskObservations` отдельно записан фактический статус `changed`. Чистый checkout без этого локального файла должен проходить. Checker терпит только этот точный ignored/untracked путь, отмечая его в кратком успешном выводе, но не считать его частью патча, не использовать как pin оригинального winit и не требовать текущего локального содержимого. Если файл станет tracked, это переход `removed` → `changed`/`unchanged` и проверка обязана упасть. Другие ignored/untracked файлы внутри трёх копий не разрешены автоматически.
 
 | Крейт | Файлов в архиве | На диске | Tracked | Отличий диска / tracked от архива |
 |---|---:|---:|---:|---:|
 | winit | 217 | 216 | 215 | 5 / 5 (Cargo.lock имеет разные статусы) |
-| surfman | 135 | 91 | 91 | 46 / 46 |
-| servo-paint | 17 | 20 | 20 | 6 / 6 |
-| servo-paint-api | 10 | 9 | 9 | 7 / 7 |
+| surfman | 135 | 91 | 91 | 45 / 45 |
+| servo-paint | 17 | 19 | 19 | 5 / 5 |
 
-Итого 64 отличия до разрешённого исключения metadata; после исключения — 61. Неизменённых файлов в JSON нет, но проверка сравнивает **все** файлы, чтобы новые отличия не исчезали за allowlist.
+Итого 55 отличий до разрешённого исключения metadata; после исключения — 53. Неизменённых файлов в JSON нет, но проверка сравнивает **все** файлы, чтобы новые отличия не исчезали за allowlist.
 
 ## Точные исключения и JSON-опись
 
-Единственное игнорируемое publication metadata: файл `.cargo_vcs_info.json` **в корне каждого из четырёх крейтов**, без wildcard и рекурсивного исключения. Он описывает upstream Git SHA и путь публикации, не участвует в сборке; удалён у winit, surfman, servo-paint-api, сохранён без изменений у servo-paint. Ниже эти три удаления всё равно записаны как наблюдения с `ignored: true`. Upstream SHA из архивов: winit `e9809ef54b18499bb4f2cac945719ecc2a61061b`, surfman `205778f497327c573929c7b471194390e15f331d`, оба Servo `c78d2c206f80a1c8b67eefa97f773bba513205d3` (соответственно `components/paint`, `components/shared/paint`). Это provenance публикации, не коммиты локальных патчей.
+Единственное игнорируемое publication metadata: файл `.cargo_vcs_info.json` **в корне каждого из трёх крейтов**, без wildcard и рекурсивного исключения. Он описывает upstream Git SHA и путь публикации, не участвует в сборке; удалён у winit и surfman, сохранён без изменений у servo-paint. Ниже эти два удаления всё равно записаны как наблюдения с `ignored: true`. Upstream SHA из архивов: winit `e9809ef54b18499bb4f2cac945719ecc2a61061b`, surfman `ca64434fb50cab45d9eda38a00f01fa0ddc43fe4`, servo-paint `d3c09dcb1e33f1106af961a2bb2e9db953b1edf8` (`components/paint`). Это provenance публикации, не коммиты локальных патчей.
 
-`Cargo.toml.orig` **не исключается**: у всех четырёх копий он совпал с архивом после CRLF-нормализации; оснований скрывать будущие изменения нет. Нормализованный `Cargo.toml` тоже проверяется. Не исключаются `.cargo-ok`, `Cargo.lock` (кроме отдельно описанной disk-only обработки winit), `.github`, `.gitignore`, примеры, лицензии, бинарные ресурсы.
+`Cargo.toml.orig` **не исключается**: у всех трёх копий он совпал с архивом после CRLF-нормализации; оснований скрывать будущие изменения нет. Нормализованный `Cargo.toml` тоже проверяется. Не исключаются `.cargo-ok`, `Cargo.lock` (кроме отдельно описанной disk-only обработки winit), `.github`, `.gitignore`, примеры, лицензии, бинарные ресурсы.
 
 Пути JSON относительны `root` соответствующего крейта; это переносимые идентификаторы, не локальные абсолютные пути. `status` — отличие tracked-копии от архива; `tracked` — наличие в Git index на момент аудита. `source` фиксирует источник вывода; `reason` не выдумывает мотивацию. `normalizedSha256` у changed/added — SHA-256 локальных байтов после CRLF → LF, дополнительный pin содержимого разрешённого патча. У removed его нет.
 
@@ -125,32 +125,32 @@
     },
     {
       "name": "surfman",
-      "version": "0.13.0",
+      "version": "0.14.0",
       "root": "backend/patches/surfman",
-      "sha256": "6ef7ecad967262d0b8bf1cbe753fe9b13ddf068606d30ceb370b87c73c5964b5",
+      "sha256": "7fe194717def845ecb64e7aeda3e2108c4b3b1584a01aa6e545e702cedca2a00",
       "checksumSources": [
         {
           "kind": "registry-exact-version",
           "url": "https://index.crates.io/su/rf/surfman",
-          "version": "0.13.0",
+          "version": "0.14.0",
           "field": "cksum"
         },
         {
           "kind": "lock",
           "path": "backend/patches/servo-paint/Cargo.lock",
           "name": "surfman",
-          "version": "0.13.0",
+          "version": "0.14.0",
           "source": "registry+https://github.com/rust-lang/crates.io-index",
           "field": "checksum"
         }
       ],
       "primaryLock": {
         "path": "backend/Cargo.lock",
-        "version": "0.13.0",
+        "version": "0.14.0",
         "checksum": null,
         "source": null
       },
-      "archiveUrl": "https://static.crates.io/crates/surfman/0.13.0/download",
+      "archiveUrl": "https://static.crates.io/crates/surfman/0.14.0/download",
       "files": [
         {
           "path": ".cargo_vcs_info.json",
@@ -467,54 +467,38 @@
           "tracked": true,
           "source": "diff; git c103929",
           "reason": "Убрать WS_VISIBLE у служебного WGL окна, предотвращая мигание.",
-          "normalizedSha256": "4b3ae077692cace3fef3d9761108d60083b3ec1b8405c0fc1dd39a9a6828fb0b"
-        },
-        {
-          "path": "src/x11/connection.rs",
-          "status": "changed",
-          "tracked": true,
-          "source": "diff; git 652f95c",
-          "reason": "Terminate общего EGLDisplay только после последнего пользователя, предотвращая BadDisplay остальных окон.",
-          "normalizedSha256": "171f58f5ddba085d17b634e99b334a1cfb1e3691fc75aca09554aa12fa0cad69"
+          "normalizedSha256": "8eacc6ce55b586a0c0081b9bfa808773d7bc36215f5deec73a5fb8e7a1d8e8d9"
         }
       ]
     },
     {
       "name": "servo-paint",
-      "version": "0.6.0",
+      "version": "0.9.0",
       "root": "backend/patches/servo-paint",
-      "sha256": "5a657f7253becd768e52c6724860a2f131c1e69e9d4e8076d8fb0d4927b0e054",
+      "sha256": "3064ec11d6b5f140d12acfc96b5eee186ec23a1c59b8b3c13a23df59354c11d8",
       "checksumSources": [
         {
           "kind": "registry-exact-version",
           "url": "https://index.crates.io/se/rv/servo-paint",
-          "version": "0.6.0",
+          "version": "0.9.0",
           "field": "cksum"
         }
       ],
       "primaryLock": {
         "path": "backend/Cargo.lock",
-        "version": "0.6.0",
+        "version": "0.9.0",
         "checksum": null,
         "source": null
       },
-      "archiveUrl": "https://static.crates.io/crates/servo-paint/0.6.0/download",
+      "archiveUrl": "https://static.crates.io/crates/servo-paint/0.9.0/download",
       "files": [
-        {
-          "path": ".cargo-ok",
-          "status": "added",
-          "tracked": true,
-          "source": "сравнение verified crates.io archive с tracked-копией; git 0d308f4 (первое внесение копии, не доказательство мотивации)",
-          "reason": "причина не восстановлена",
-          "normalizedSha256": "afbf9d0f3560b0fd7795e81c42a0a79ee6b6fc67e064f77826aee642cad28d91"
-        },
         {
           "path": "Cargo.toml",
           "status": "changed",
           "tracked": true,
           "source": "diff; комментарий Cargo.toml; git 0d308f4",
           "reason": "Изолировать path-крейт от workspace хоста через [workspace].",
-          "normalizedSha256": "e3924065192f90d13fa18001a3f4515767664c89043c58c542e336290ab011b2"
+          "normalizedSha256": "0eff706718bd48c2fa4487e914c2283aca83c8168b3b6871da31f61daeab94c4"
         },
         {
           "path": "LICENSE-MPL",
@@ -530,7 +514,7 @@
           "tracked": true,
           "source": "diff; git 0d308f4; RESIZE-INVESTIGATION.md",
           "reason": "Подключить модуль resize_wait.",
-          "normalizedSha256": "2fa852d1d233a03d7281735103b4da54158f059b398b9eac1330c9a7d76f8e02"
+          "normalizedSha256": "0383aa855132f90b492da8fbafff43444553e140d2397f78d9e99016b9b4e11c"
         },
         {
           "path": "painter.rs",
@@ -538,7 +522,7 @@
           "tracked": true,
           "source": "diff; git 0d308f4; RESIZE-INVESTIGATION.md",
           "reason": "Ожидать root display list нового размера и не уведомлять готовность старых resize-кадров; состояние per Painter.",
-          "normalizedSha256": "ac9635121ac9201da8e2cca4e0f5ab82904e3dbf4b95f201919e05dfe266a74f"
+          "normalizedSha256": "0c91f851d494207d1a08fd1d89ec7716ccab45c6858385e2bea75cd5479d4683"
         },
         {
           "path": "resize_wait.rs",
@@ -547,92 +531,6 @@
           "source": "добавленный файл; git 0d308f4; RESIZE-INVESTIGATION.md",
           "reason": "Хелперы согласования viewport, pending frames, timeout 250 мс и шесть unit-тестов.",
           "normalizedSha256": "bbb30bc0704d710887016070f72f3198e7e49dc3f5819f4eb48e1c16569adce9"
-        }
-      ]
-    },
-    {
-      "name": "servo-paint-api",
-      "version": "0.6.0",
-      "root": "backend/patches/servo-paint-api",
-      "sha256": "58345d95996801b228e30fb76228ba9f6b4378961b802519f3e3ef0533ab1d10",
-      "checksumSources": [
-        {
-          "kind": "registry-exact-version",
-          "url": "https://index.crates.io/se/rv/servo-paint-api",
-          "version": "0.6.0",
-          "field": "cksum"
-        },
-        {
-          "kind": "lock",
-          "path": "backend/patches/servo-paint/Cargo.lock",
-          "name": "servo-paint-api",
-          "version": "0.6.0",
-          "source": "registry+https://github.com/rust-lang/crates.io-index",
-          "field": "checksum"
-        }
-      ],
-      "primaryLock": {
-        "path": "backend/Cargo.lock",
-        "version": "0.6.0",
-        "checksum": null,
-        "source": null
-      },
-      "archiveUrl": "https://static.crates.io/crates/servo-paint-api/0.6.0/download",
-      "files": [
-        {
-          "path": ".cargo_vcs_info.json",
-          "status": "removed",
-          "tracked": false,
-          "source": "verified archive metadata; сравнение файлов",
-          "reason": "Разрешённое исключение publication metadata; мотивация отсутствия в копии не восстановлена.",
-          "ignored": true
-        },
-        {
-          "path": "Cargo.lock",
-          "status": "removed",
-          "tracked": false,
-          "source": "сравнение verified crates.io archive с tracked-копией; git ef343c2 (первое внесение копии, не доказательство мотивации)",
-          "reason": "причина не восстановлена"
-        },
-        {
-          "path": "LICENSE-MPL",
-          "status": "added",
-          "tracked": true,
-          "source": "отсутствует в архиве; git 17d14c5",
-          "reason": "Поставлять текст исходной лицензии MPL-2.0 рядом с patched Servo sources.",
-          "normalizedSha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5"
-        },
-        {
-          "path": "display_list.rs",
-          "status": "changed",
-          "tracked": true,
-          "source": "сравнение verified crates.io archive с tracked-копией; git ef343c2 (первое внесение копии, не доказательство мотивации)",
-          "reason": "причина не восстановлена",
-          "normalizedSha256": "5313207a75c27e26f6a63aa5384a7730a866f46ae8720984c631b8d0988fcaef"
-        },
-        {
-          "path": "lib.rs",
-          "status": "changed",
-          "tracked": true,
-          "source": "сравнение verified crates.io archive с tracked-копией; git ef343c2 (первое внесение копии, не доказательство мотивации)",
-          "reason": "причина не восстановлена",
-          "normalizedSha256": "7d24ae4d6376836a78efb55c0aef6d45c8c122cdae85f24a7dc7f59920b048b5"
-        },
-        {
-          "path": "rendering_context.rs",
-          "status": "changed",
-          "tracked": true,
-          "source": "diff; комментарий rendering_context.rs; git ef343c2; README.md",
-          "reason": "Сделать GL context current до загрузки GL-функций.",
-          "normalizedSha256": "101231cca9b675478d3806d63bff4cd0746a553bd7277dae3c4d635af8a75272"
-        },
-        {
-          "path": "tests/compositor.rs",
-          "status": "changed",
-          "tracked": true,
-          "source": "сравнение verified crates.io archive с tracked-копией; git ef343c2 (первое внесение копии, не доказательство мотивации)",
-          "reason": "причина не восстановлена",
-          "normalizedSha256": "826c322d8a40d025911792c5b1eb80ed40debebd0b274e804ad044a06c996bd4"
         }
       ]
     }
@@ -664,8 +562,8 @@ node --test scripts/supply/check-patches.test.mjs
 ```
 
 1. Прочитать единственный JSON-блок описи, проверить схему, уникальность имён и путей, допустимые статусы, точные версии и SHA-256; reject абсолютные пути и `..`. Проверить `[patch.crates-io]` и `package.name`/`package.version` локальных манифестов, отсутствие пропущенных/лишних patched crate.
-2. **Обязательно** сверить все четыре версии с основным `backend/Cargo.lock`, даже когда `checksum` отсутствует. Отсутствие package или несовпадение версии — ошибка; отсутствие checksum в этих четырёх path-записях — документированное состояние, не разрешение пропустить проверку версии.
-3. Найти доступные checksum точного `(name, version, registry source)` в основном и вложенных tracked lock-файлах четырёх копий. Сейчас независимые lock-пины surfman и servo-paint-api доступны в `backend/patches/servo-paint/Cargo.lock`. Любая найденная checksum должна совпасть с **пином документа**, exact-version записью индекса и скачанным архивом; нельзя выбрать удобный источник и проигнорировать конфликт. Без checksum у winit/servo-paint использовать pin документа + индекс; отсутствие lock-checksum описано выше. Не извлекать «собственную checksum» из path-package и не доверять disk-only lock winit.
+2. **Обязательно** сверить все три версии с основным `backend/Cargo.lock`, даже когда `checksum` отсутствует. Отсутствие package или несовпадение версии — ошибка; отсутствие checksum в этих трёх path-записях — документированное состояние, не разрешение пропустить проверку версии.
+3. Найти доступные checksum точного `(name, version, registry source)` в основном и вложенных tracked lock-файлах трёх копий. Сейчас независимые lock-пин surfman доступен в `backend/patches/servo-paint/Cargo.lock`. Любая найденная checksum должна совпасть с **пином документа**, exact-version записью индекса и скачанным архивом; нельзя выбрать удобный источник и проигнорировать конфликт. Без checksum у winit/servo-paint использовать pin документа + индекс; отсутствие lock-checksum описано выше. Не извлекать «собственную checksum» из path-package и не доверять disk-only lock winit.
 4. Получить архив точной версии, проверить SHA-256 **до распаковки**. Проверить также кэш, не доверять имени файла. Распаковать в новую временную директорию с проверкой tar entries: единственный ожидаемый префикс `<name>-<version>/`, отсутствие traversal, абсолютных имён, ссылок, специальных файлов и дубликатов. Не распаковывать в репозиторий.
 5. Сравнить объединение всех путей оригинала и tracked-копии, читая текущие bytes tracked-файлов с диска (не старые blobs HEAD). Tracked, но отсутствующий на диске файл — ошибка. Отдельно проверить дерево диска на непредусмотренные untracked/ignored добавления; listed changed/added передать сравнению статуса, равенства Git tracking полю `tracked` и content pin, чтобы корректные bytes без Git tracking дали именованный `tracking mismatch`. Применить только точные исключения выше.
 6. Проверять равенство множеств **`(crate, path, status)`**, не только имён. `changed` требует наличия обоих файлов и различия; `added` — отсутствия в архиве и наличия локально; `removed` — наличия в архиве и отсутствия в tracked-копии. Удаление listed changed, восстановление removed, удаление added, возврат changed к оригиналу и любой переход статуса обязаны завершаться ошибкой. Сверить `normalizedSha256` changed/added: allowlist путей не разрешает произвольную новую правку в уже изменённом файле.
@@ -685,15 +583,11 @@ Summary: Windows signed drag coordinates, native maximized flags и lifecycle dr
 
 ### surfman
 
-Summary: невидимое WGL helper window и last-user EGLDisplay termination; upstream 0.13.0. Rebase: проверить наличие upstream fixes отдельно для WGL/X11, перенести отсутствующие fixes; пересмотреть все удалённые Android/workflow файлы, не считать их автоматически необходимыми удалениями; сверить nested lock pin.
+Summary: невидимое WGL helper window; upstream 0.14.0. Rebase: проверить, появился ли fix в upstream, и перенести, если нет; пересмотреть удалённые Android/workflow файлы, не считать их автоматически необходимыми удалениями; сверить nested lock pin. При обновлении перепроверить, что X11-соединения из display handle не терминируют общий EGLDisplay.
 
 ### servo-paint
 
-Summary: per-Painter resize wait, root display list, timeout 250 мс, workspace isolation и текст MPL; upstream 0.6.0. Rebase: согласовать Painter API с upstream, перенести resize_wait и подключения, отдельно проверить resize визуально; пересмотреть .cargo-ok, workspace и лицензионные добавления, обновить nested lock pins.
-
-### servo-paint-api
-
-Summary: current GL context до загрузки функций, reference patterns и текст MPL; upstream 0.6.0. Rebase: проверить upstream порядок GL initialization, перенести только недостающий fix; отдельно оценить patterns и удаление Cargo.lock, обновить nested lock pin.
+Summary: per-Painter resize wait, root display list, timeout 250 мс, workspace isolation и текст MPL; upstream 0.9.0. Rebase: согласовать Painter API с upstream, перенести resize_wait и подключения, отдельно проверить resize визуально; пересмотреть workspace и лицензионные добавления, обновить nested lock pins.
 
 ### Общий порядок обновления
 

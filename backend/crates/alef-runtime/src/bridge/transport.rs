@@ -285,14 +285,11 @@ impl<T> Drop for OwnedTask<T> {
 struct BodySession {
     body: RequestBody,
     sender: ipc::IpcSender<BodyChunkRequest>,
-    complete: bool,
 }
 
 impl Drop for BodySession {
     fn drop(&mut self) {
-        if !self.complete {
-            let _ = self.sender.send(BodyChunkRequest::Error);
-        }
+        // Dropping both senders is the only abort script knows.
         self.body.close_stream();
     }
 }
@@ -311,11 +308,7 @@ pub(super) async fn read_body(body: RequestBody, limit: usize) -> io::Result<Vec
         .lock()
         .clone()
         .ok_or_else(|| io::Error::other("Body stream closed"))?;
-    let mut session = BodySession {
-        body,
-        sender,
-        complete: false,
-    };
+    let session = BodySession { body, sender };
     let (sender, receiver) = ipc::channel::<BodyChunkResponse>().map_err(io::Error::other)?;
     session
         .sender
@@ -339,7 +332,6 @@ pub(super) async fn read_body(body: RequestBody, limit: usize) -> io::Result<Vec
                 bytes.extend_from_slice(&chunk);
             }
             Some(Ok(BodyChunkResponse::Done)) => {
-                session.complete = true;
                 return Ok(bytes);
             }
             _ => {

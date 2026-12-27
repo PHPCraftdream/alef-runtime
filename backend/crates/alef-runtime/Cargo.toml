@@ -10,7 +10,7 @@ publish = false
 alef-core = { path = "../alef-core" }
 alef-package = { path = "../alef-package" }
 bytes = "=1.12.1"
-servo = { version = "=0.6.0", features = ["webcrypto"] }
+servo = { version = "=0.9.0", features = ["subtlecrypto"] }
 winit = "=0.30.13"
 euclid = "=0.22.14"
 url = "=2.5.9"
@@ -23,11 +23,11 @@ fjall = "=3.1.10"
 mime_guess = "=2.0.5"
 http = "=1.5.0"
 futures-util = "=0.3.34"
-ipc-channel = { version = "=0.22.0", features = ["async", "force-inprocess"] }
-servo-net-traits = "=0.6.0"
-servo-net = "=0.6.0"
-servo-embedder-traits = "=0.6.0"
-servo-base = "=0.6.0"
+ipc-channel = { version = "=0.23.2", features = ["async", "force-inprocess"] }
+servo-net-traits = "=0.9.0"
+servo-net = "=0.9.0"
+servo-embedder-traits = "=0.9.0"
+servo-base = "=0.9.0"
 rfd = "=0.17.2"
 
 # M0.3 spike (docs/stages/m0-spikes.md): off by default, enabled with --features spike-integration.
@@ -48,7 +48,7 @@ async-io = "=2.6.0"
 # Opt-in backend selection leaves default Windows builds on WGL.
 [target.'cfg(windows)'.dependencies]
 mozangle = { version = "=0.5.1", optional = true }
-surfman = { version = "=0.13.0", optional = true, features = ["sm-angle-default", "sm-angle-builtin"] }
+surfman = { version = "=0.14.0", optional = true, features = ["sm-angle-default", "sm-angle-builtin"] }
 
 [features]
 e2e = ["alef-core/e2e"]

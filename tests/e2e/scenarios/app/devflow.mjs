@@ -381,7 +381,7 @@ export function devtoolsScenarios({ exe, verbose, timeoutMs }) {
         const site = prepareSite('devtools', 'dev');
         const port = await freePort();
         // Sub-check A: the flag starts the server, the stderr line carries port and token, and a
-        // correct token gets the length-prefixed greeting from root. servo-devtools 0.6.0 compares
+        // correct token gets the length-prefixed greeting from root. servo-devtools (0.9.0) compares
         // the first 28 bytes of the stream with a packet whose length prefix is the constant 25,
         // which is right only for an 8-digit token; its token is the hex of a random u32, so one
         // run in sixteen cannot be authenticated by anybody. Such a run is not a failure of the

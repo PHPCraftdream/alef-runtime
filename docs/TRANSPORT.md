@@ -4,10 +4,10 @@
 
 ## Что установлено в исходниках Servo 0.6
 
-- `ProtocolHandler::load` получает `&mut DoneChannel` (`servo-net-0.6.0/fetch/methods.rs:177`, `= Option<(TokioSender<Data>, TokioReceiver<Data>)>`). Если handler выставит канал и `ResponseBody::Receiving`, `main_fetch` → `wait_for_response` (`methods.rs:894`) передаёт каждый `Data::Payload` в `target.process_response_chunk`.
-- В script это `Response::stream_chunk` (`servo-script-0.6.0/fetch/fetch.rs:749-751`) — чанки попадают в `response.body` (ReadableStream) по мере поступления. Значит, **потоковый ответ native → JS возможен через обычный `fetch`**.
+- `ProtocolHandler::load` получает `&mut DoneChannel` (`servo-net-0.9.0/fetch/methods.rs:177`, `= Option<(TokioSender<Data>, TokioReceiver<Data>)>`). Если handler выставит канал и `ResponseBody::Receiving`, `main_fetch` → `wait_for_response` (`methods.rs:894`) передаёт каждый `Data::Payload` в `target.process_response_chunk`.
+- В script это `Response::stream_chunk` (`servo-script-0.9.0/fetch/fetch.rs:704`) — чанки попадают в `response.body` (ReadableStream) по мере поступления. Значит, **потоковый ответ native → JS возможен через обычный `fetch`**.
 - Ограничение: если отправитель канала уничтожен без `Data::Done`/`Error`/`Cancelled`, fetch-воркер паникует (`methods.rs:931-932`). Runtime обязан всегда завершать поток явно (guard с `Drop`).
-- `Data` не реэкспортируется из `servo::protocol_handler` — нужна прямая зависимость `servo-net = "=0.6.0"` (та же версия, что уже в `Cargo.lock`).
+- `Data` не реэкспортируется из `servo::protocol_handler` — нужна прямая зависимость `servo-net = "=0.9.0"` (та же версия, что уже в `Cargo.lock`).
 - Тело запроса уже читается чанками (`BodyChunkRequest`, `bridge.rs`) — бинарные тела JS → native работают; потоковые тела запроса (`ReadableStream` + `duplex`) в Servo не рассчитываем.
 
 ## Каналы

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Event-loop integration follows Servo 0.6's MPL-2.0 winit example.
+// Event-loop integration follows Servo's MPL-2.0 winit example.
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
@@ -280,11 +280,7 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::ThemeChanged(theme) => self.handle.theme_changed(theme),
             WindowEvent::Focused(focused) => {
-                if focused {
-                    state.webview.focus();
-                } else {
-                    state.webview.blur();
-                }
+                state.webview.set_focused(focused);
             }
             WindowEvent::CursorMoved { position, .. } => {
                 state.cursor = DevicePoint::new(position.x as f32, position.y as f32);
@@ -373,6 +369,7 @@ impl ApplicationHandler<Wake> for App {
                         .notify_input_event(InputEvent::Wheel(WheelEvent::new(
                             delta,
                             state.cursor.into(),
+                            state.modifiers,
                         )));
                 }
             }

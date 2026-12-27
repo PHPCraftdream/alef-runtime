@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Event-loop integration follows Servo 0.6's MPL-2.0 winit example.
+// Event-loop integration follows Servo's MPL-2.0 winit example.
 //! The windowed warm spare: the event loop, a hidden window and a GL context exist before the
 //! application is known (`window::run_warm`); when the assignment arrives, the same event loop
 //! continues as a normal application whose first window adopts the prepared one. Lives under

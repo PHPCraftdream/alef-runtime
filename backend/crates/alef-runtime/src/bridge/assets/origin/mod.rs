@@ -15,7 +15,7 @@ use alef_core::security::permissions::{Grants, Permission, PermissionSet};
 const CHUNK_BYTES: usize = 256 * 1024;
 
 /// One pipeline command for [`ServoChannel`]: the intercepted handle is not nameable
-/// (`InterceptedWebResourceLoad` is not re-exported by servo 0.6.0), so it lives inside
+/// (`InterceptedWebResourceLoad` is not re-exported by servo 0.9.0), so it lives inside
 /// a closure driven by this command.
 enum Pipeline {
     Body(Vec<u8>),
@@ -340,7 +340,7 @@ pub(crate) fn web_resource(load: WebResourceLoad) {
         return;
     };
     let request = load.request.clone();
-    let url = request.url.clone();
+    let url = request.url.clone().into_url();
     eprintln!("origin: {} {}", request.method, redact(&url));
     match classify(
         &site.origin,
