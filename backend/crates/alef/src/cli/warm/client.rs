@@ -70,6 +70,8 @@ fn should_try(launch: &Launch, warm_var: Option<&str>) -> bool {
         && launch.devtools_port.is_none()
         && launch.dev_url.is_none()
         && warm_var != Some("0")
+        // A spare's window already exists as one that takes the focus.
+        && std::env::var_os("ALEF_BACKGROUND").is_none_or(|value| value != "1")
 }
 
 /// The original argv without the `run` subcommand: exactly what the spare

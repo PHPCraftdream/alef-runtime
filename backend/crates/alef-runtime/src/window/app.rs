@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::io;
 use std::time::Instant;
 
+use super::input::clipboard::clipboard_action;
 use super::App;
 use crate::ui::Wake;
 use euclid::Scale;
@@ -412,7 +413,10 @@ impl ApplicationHandler<Wake> for App {
                 } else {
                     KeyState::Up
                 };
-                state.webview.notify_input_event(InputEvent::Keyboard(
+                let action = (pressed == KeyState::Down)
+                    .then(|| clipboard_action(&key, code, state.modifiers))
+                    .flatten();
+                let id = state.webview.notify_input_event(InputEvent::Keyboard(
                     KeyboardEvent::new_without_event(
                         pressed,
                         key,
@@ -423,6 +427,9 @@ impl ApplicationHandler<Wake> for App {
                         state.composing,
                     ),
                 ));
+                if let Some(action) = action {
+                    state.clipboard_keys.wait(id, action);
+                }
             }
             WindowEvent::Ime(Ime::Preedit(data, _)) => {
                 if !state.composing {

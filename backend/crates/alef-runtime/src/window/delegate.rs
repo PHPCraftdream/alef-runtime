@@ -3,11 +3,12 @@
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 
+use super::input::clipboard::ClipboardKeys;
 use super::state::resize_wait::{self, WakeGeneration};
 use crate::ui::Wake;
 use servo::{
-    ConsoleLogLevel, EventLoopWaker, LoadStatus, NavigationRequest, WebResourceLoad, WebView,
-    WebViewDelegate,
+    ConsoleLogLevel, EventLoopWaker, InputEventId, InputEventResult, LoadStatus, NavigationRequest,
+    WebResourceLoad, WebView, WebViewDelegate,
 };
 use url::Url;
 use winit::event_loop::EventLoopProxy;
@@ -35,9 +36,19 @@ pub(super) struct Delegate {
     pub(super) frame_ready: Rc<Cell<bool>>,
     /// A frame was announced after the page finished loading: the window has something to show.
     pub(super) content_frame: Rc<Cell<bool>>,
+    pub(super) clipboard_keys: ClipboardKeys,
 }
 
 impl WebViewDelegate for Delegate {
+    fn notify_input_event_handled(
+        &self,
+        webview: WebView,
+        id: InputEventId,
+        result: InputEventResult,
+    ) {
+        self.clipboard_keys.handled(&webview, id, result);
+    }
+
     fn notify_new_frame_ready(&self, _: WebView) {
         self.frame_ready.set(true);
         if self.page_ready.get() {
