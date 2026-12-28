@@ -25,7 +25,7 @@ use alef_core::{
 };
 use alef_modules::{
     desktop::args, register_all, AppInfo, Backends, Console, FakeProvider, MemoryAutostart,
-    MemoryClipboard, MemoryDeepLinks, MemorySecrets, MissingAudio, MissingCamera,
+    MemoryClipboard, MemoryDeepLinks, MemoryFileTypes, MemorySecrets, MissingAudio, MissingCamera,
     MissingMicrophone, MissingPower, ModuleContext, PretendNotifications, PretendShell,
     Termination,
 };
@@ -86,6 +86,7 @@ impl Host for FakeHost {
 
 pub struct Fixture {
     pub deep_links: Arc<MemoryDeepLinks>,
+    pub file_types: Arc<MemoryFileTypes>,
     pub autostart: Arc<MemoryAutostart>,
     pub registry: Registry,
     pub host: Arc<FakeHost>,
@@ -276,10 +277,13 @@ impl Fixture {
             PermissionSet::from_manifest(&manifest.permissions, &vars)
                 .expect("permissions")
                 .with_deep_links(&manifest.deep_links)
-                .expect("deep links"),
+                .expect("deep links")
+                .with_file_types(&manifest.file_types)
+                .expect("file types"),
         );
         let raw: Vec<OsString> = options.command_line.iter().map(OsString::from).collect();
         let deep_links = Arc::new(MemoryDeepLinks::default());
+        let file_types = Arc::new(MemoryFileTypes::default());
         let autostart = Arc::new(MemoryAutostart::default());
         let clipboard = Arc::new(MemoryClipboard::default());
         let shell = Arc::new(PretendShell::default());
@@ -326,10 +330,13 @@ impl Fixture {
             paths: vars,
             args,
             deep_link_schemes: manifest.deep_links.clone(),
+            file_types: manifest.file_types.clone(),
+            source: Some(alef_modules::Source::Path(root.to_path_buf())),
             startup_urls,
             process_args: raw,
             backends: Backends {
                 deep_links: deep_links.clone(),
+                file_types: file_types.clone(),
                 autostart: autostart.clone(),
                 clipboard: clipboard.clone(),
                 shell: shell.clone(),
@@ -380,6 +387,7 @@ impl Fixture {
         let session = manager.begin_document(1).await;
         Self {
             deep_links,
+            file_types,
             autostart,
             registry,
             host,

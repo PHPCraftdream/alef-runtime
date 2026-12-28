@@ -8,7 +8,7 @@ use windows_sys::Win32::{
     System::Registry::*,
 };
 
-struct Key(HKEY);
+pub(super) struct Key(HKEY);
 impl Drop for Key {
     fn drop(&mut self) {
         // SAFETY: this handle was opened successfully, is owned solely here, and is closed once.
@@ -17,7 +17,7 @@ impl Drop for Key {
         }
     }
 }
-fn wide(text: &str) -> Vec<u16> {
+pub(super) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 fn check(code: u32) -> Result<(), AlefError> {
@@ -244,18 +244,8 @@ fn deep_links_in(
             key.remove_if("AlefOwner", &marker)?;
             drop(key);
             for suffix in ["\\shell\\open\\command", "\\shell\\open", "\\shell", ""] {
-                let child = format!("{path}{suffix}");
-                if let Some(key) = Key::at(&child, false)? {
-                    if !key.names(false)?.is_empty() || !key.names(true)?.is_empty() {
-                        break;
-                    }
-                    drop(key);
-                    let child = wide(&child);
-                    // SAFETY: predefined HKCU and terminated path; no pointers retained.
-                    let code = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, child.as_ptr()) };
-                    if code != ERROR_FILE_NOT_FOUND {
-                        check(code)?;
-                    }
+                if !delete_if_empty(&format!("{path}{suffix}"))? {
+                    break;
                 }
             }
         }
@@ -263,7 +253,38 @@ fn deep_links_in(
     Ok(())
 }
 
-fn encoded(value: &str) -> Vec<u8> {
+/// Deletes the key of the user when it holds neither values nor keys; `false` when it stays.
+pub(super) fn delete_if_empty(path: &str) -> Result<bool, AlefError> {
+    let Some(key) = Key::at(path, false)? else {
+        return Ok(true);
+    };
+    if !key.names(false)?.is_empty() || !key.names(true)?.is_empty() {
+        return Ok(false);
+    }
+    drop(key);
+    let child = wide(path);
+    // SAFETY: predefined HKCU and terminated path; no pointers retained.
+    let code = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, child.as_ptr()) };
+    if code != ERROR_FILE_NOT_FOUND {
+        check(code)?;
+    }
+    Ok(true)
+}
+
+/// The default value of a key under `root`; `None` without the key or the value.
+pub(super) fn default_of(root: HKEY, path: &str) -> Result<Option<Vec<u8>>, AlefError> {
+    let path = wide(path);
+    let mut handle = ptr::null_mut();
+    // SAFETY: a predefined or owned root, terminated path and writable output live through the call.
+    let code = unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_QUERY_VALUE, &mut handle) };
+    if code == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    check(code)?;
+    Key(handle).read_default()
+}
+
+pub(super) fn encoded(value: &str) -> Vec<u8> {
     wide(value).into_iter().flat_map(u16::to_le_bytes).collect()
 }
 impl Key {
@@ -307,7 +328,7 @@ impl Key {
         }
         Err(unavailable("scheme enumeration limit exceeded"))
     }
-    fn at(path: &str, create: bool) -> Result<Option<Self>, AlefError> {
+    pub(super) fn at(path: &str, create: bool) -> Result<Option<Self>, AlefError> {
         let path = wide(path);
         let mut handle = ptr::null_mut();
         // SAFETY: HKCU is predefined; terminated path and writable output live through the call.
@@ -341,14 +362,29 @@ impl Key {
         check(code)?;
         Ok(Some(Self(handle)))
     }
-    fn set(&self, name: &str, value: &str) -> Result<(), AlefError> {
+    pub(super) fn set(&self, name: &str, value: &str) -> Result<(), AlefError> {
         let name = wide(name);
         let bytes = encoded(value);
         let size = u32::try_from(bytes.len()).map_err(unavailable)?;
         // SAFETY: owned live writable key, terminated name and exact byte buffer length.
         check(unsafe { RegSetValueExW(self.0, name.as_ptr(), 0, REG_SZ, bytes.as_ptr(), size) })
     }
-    fn remove_if(&self, name: &str, expected: &str) -> Result<(), AlefError> {
+    /// The default value of the key.
+    pub(super) fn read_default(&self) -> Result<Option<Vec<u8>>, AlefError> {
+        self.read(&wide(""))
+    }
+    /// Deletes the value whatever it holds.
+    pub(super) fn remove(&self, name: &str) -> Result<(), AlefError> {
+        let name = wide(name);
+        // SAFETY: owned live writable key and terminated value name; no pointers retained.
+        let code = unsafe { RegDeleteValueW(self.0, name.as_ptr()) };
+        if code == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            check(code)
+        }
+    }
+    pub(super) fn remove_if(&self, name: &str, expected: &str) -> Result<(), AlefError> {
         let name = wide(name);
         match self.read(&name)? {
             None => return Ok(()),

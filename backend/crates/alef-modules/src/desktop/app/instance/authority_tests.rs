@@ -27,6 +27,8 @@ fn authority_endpoint_uses_full_package_tokens_and_pins_directory_names() {
         },
         args: ParsedArgs::default(),
         deep_link_schemes: Vec::new(),
+        file_types: Vec::new(),
+        source: None,
         startup_urls: Vec::new(),
         process_args: Vec::new(),
         backends: Backends::pretending(None, None),

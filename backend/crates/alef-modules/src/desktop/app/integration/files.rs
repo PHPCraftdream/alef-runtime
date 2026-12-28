@@ -59,9 +59,88 @@ pub(in crate::desktop::app) fn change(
     }
 }
 
+/// Writes a file whose name belongs to the application, replacing what an earlier start wrote.
+#[cfg(target_os = "linux")]
+pub(in crate::desktop::app) fn put(path: &Path, content: &str) -> Result<(), AlefError> {
+    if contents(path)?.is_some_and(|bytes| bytes == content.as_bytes()) {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| unavailable("entry has no parent"))?;
+    fs::create_dir_all(parent).map_err(unavailable)?;
+    let mut pending = tempfile::NamedTempFile::new_in(parent).map_err(unavailable)?;
+    pending.write_all(content.as_bytes()).map_err(unavailable)?;
+    pending.as_file().sync_all().map_err(unavailable)?;
+    pending.persist(path).map_err(unavailable)?;
+    Ok(())
+}
+
+/// Removes a file whose name belongs to the application; whether there was one.
+#[cfg(target_os = "linux")]
+pub(in crate::desktop::app) fn forget(path: &Path) -> Result<bool, AlefError> {
+    if contents(path)?.is_none() {
+        return Ok(false);
+    }
+    fs::remove_file(path).map_err(unavailable)?;
+    Ok(true)
+}
+
+/// Runs a tool of the desktop and gives its short answer; the wait is bounded.
+#[cfg(target_os = "linux")]
+pub(in crate::desktop::app) fn command(program: &str, args: &[&str]) -> Result<String, AlefError> {
+    use std::{
+        io::{Read, Seek},
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    // Redirect stdout to a file rather than a pipe: a noisy child cannot deadlock the wait.
+    // Only this owned child handle is killed. Every wait, including post-kill reaping, is bounded.
+    let output = tempfile::tempfile().map_err(unavailable)?;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(output.try_clone().map_err(unavailable)?)
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(unavailable)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().map_err(unavailable)? {
+            if !status.success() {
+                return Err(unavailable(format!("{program} failed")));
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let reap = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < reap {
+                if child.try_wait().map_err(unavailable)?.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return Err(unavailable(format!("{program} timed out")));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if output.metadata().map_err(unavailable)?.len() > 8192 {
+        return Err(unavailable(format!("{program} output too large")));
+    }
+    let mut output = output;
+    output.rewind().map_err(unavailable)?;
+    let mut result = String::new();
+    output
+        .take(8193)
+        .read_to_string(&mut result)
+        .map_err(unavailable)?;
+    Ok(result.trim().to_owned())
+}
+
 /// Desktop Entry string escaping is applied after Exec argument escaping (two parsing layers).
 #[cfg(any(target_os = "linux", test))]
-fn desktop_argument(value: &str) -> Result<String, AlefError> {
+pub(in crate::desktop::app) fn desktop_argument(value: &str) -> Result<String, AlefError> {
     text(value)?;
     let mut exec = String::from("\"");
     for ch in value.chars() {

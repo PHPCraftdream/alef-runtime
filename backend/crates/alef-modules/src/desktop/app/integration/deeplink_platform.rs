@@ -96,54 +96,10 @@ mod linux {
     use std::{
         fs,
         path::{Path, PathBuf},
-        process::{Command, Stdio},
-        time::{Duration, Instant},
     };
 
-    // Redirect stdout to a file rather than a pipe: a noisy child cannot deadlock the wait.
-    // Only this owned child handle is killed. Every wait, including post-kill reaping, is bounded.
     fn xdg(args: &[&str]) -> Result<String, AlefError> {
-        let output = tempfile::tempfile().map_err(unavailable)?;
-        let mut child = Command::new("xdg-mime")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(output.try_clone().map_err(unavailable)?)
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(unavailable)?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(status) = child.try_wait().map_err(unavailable)? {
-                if !status.success() {
-                    return Err(unavailable("xdg-mime failed"));
-                }
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let reap = Instant::now() + Duration::from_secs(1);
-                while Instant::now() < reap {
-                    if child.try_wait().map_err(unavailable)?.is_some() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                return Err(unavailable("xdg-mime timed out"));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        use std::io::{Read, Seek};
-        if output.metadata().map_err(unavailable)?.len() > 8192 {
-            return Err(unavailable("xdg-mime output too large"));
-        }
-        let mut output = output;
-        output.rewind().map_err(unavailable)?;
-        let mut result = String::new();
-        output
-            .take(8193)
-            .read_to_string(&mut result)
-            .map_err(unavailable)?;
-        Ok(result.trim().to_owned())
+        integration::files::command("xdg-mime", args)
     }
 
     /// The files of the user where `xdg-mime default` may have written an association: which one

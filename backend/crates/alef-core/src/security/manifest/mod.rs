@@ -363,6 +363,10 @@ pub struct Manifest {
     #[serde(default, rename = "deepLinks", skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<Vec<String>>")]
     pub deep_links: Vec<String>,
+    /// File types the application may make its own (`app.fileTypes`); at most eight.
+    #[serde(default, rename = "fileTypes", skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<FileType>>")]
+    pub file_types: Vec<FileType>,
     /// Optional signed-update feed configuration.
     #[serde(
         default,
@@ -473,6 +477,7 @@ impl Manifest {
             }
         }
         validate_deep_links(&manifest.deep_links)?;
+        validate_file_types(&manifest.file_types, manifest.arguments.as_ref())?;
         if let Some(updater) = &manifest.updater {
             validate_updater(updater, &manifest.permissions.net.http)?;
         }
@@ -485,6 +490,121 @@ impl Manifest {
         }
         Ok(manifest)
     }
+}
+
+/// A type of files the application may open on a double click: the opened file comes as the
+/// value of one of its own options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export, export_to = "manifest.ts")]
+pub struct FileType {
+    /// Extension without the dot: lowercase letters, digits and hyphens, 1–32 bytes.
+    pub extension: String,
+    /// What the system calls files of this type, 1–64 characters.
+    pub description: String,
+    /// The option of `arguments`, of type `string`, that receives the opened file.
+    pub argument: String,
+}
+
+/// Extensions the system runs or reads as its own: no application takes them over.
+const FORBIDDEN_EXTENSIONS: [&str; 36] = [
+    "alef",
+    "app",
+    "appref-ms",
+    "bat",
+    "bin",
+    "cmd",
+    "com",
+    "cpl",
+    "desktop",
+    "dll",
+    "exe",
+    "gadget",
+    "hta",
+    "inf",
+    "jar",
+    "js",
+    "jse",
+    "lnk",
+    "msi",
+    "msp",
+    "mst",
+    "pif",
+    "ps1",
+    "psm1",
+    "reg",
+    "run",
+    "scf",
+    "scr",
+    "sh",
+    "sys",
+    "url",
+    "vbe",
+    "vbs",
+    "wsf",
+    "wsh",
+    "msc",
+];
+
+/// Shared validation for manifest loading and runtime permission builders.
+pub(super) fn validate_file_types(
+    types: &[FileType],
+    arguments: Option<&Arguments>,
+) -> Result<(), AlefError> {
+    let invalid = |path: &str, reason: &str| {
+        AlefError::new(ErrorCode::ManifestInvalid, format!("{path}: {reason}"))
+            .with_details(json!({"path": path}))
+    };
+    if types.len() > 8 {
+        return Err(invalid("fileTypes", "must contain at most eight types"));
+    }
+    for (index, one) in types.iter().enumerate() {
+        let path = |field: &str| format!("fileTypes[{index}].{field}");
+        validate_extension(&one.extension).map_err(|reason| invalid(&path("extension"), reason))?;
+        if types[..index]
+            .iter()
+            .any(|other| other.extension == one.extension)
+        {
+            return Err(invalid(&path("extension"), "duplicate extension"));
+        }
+        let length = one.description.chars().count();
+        if length == 0 || length > 64 || one.description.chars().any(char::is_control) {
+            return Err(invalid(
+                &path("description"),
+                "must be 1–64 characters without control characters",
+            ));
+        }
+        let taken = arguments.is_some_and(|arguments| {
+            arguments
+                .options
+                .iter()
+                .any(|option| option.name == one.argument && option.kind == ArgKind::String)
+        });
+        if !taken {
+            return Err(invalid(
+                &path("argument"),
+                "must name an option of arguments of type string",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The form of an extension that may be declared.
+pub(super) fn validate_extension(extension: &str) -> Result<(), &'static str> {
+    let formed = !extension.is_empty()
+        && extension.len() <= 32
+        && !extension.starts_with('-')
+        && extension
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !formed {
+        return Err("must be 1–32 lowercase ASCII letters, digits or hyphens");
+    }
+    if FORBIDDEN_EXTENSIONS.contains(&extension) {
+        return Err("belongs to the system");
+    }
+    Ok(())
 }
 
 /// Shared validation for manifest loading and runtime permission builders.

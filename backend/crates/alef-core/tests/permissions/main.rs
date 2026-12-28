@@ -15,7 +15,7 @@ use alef_core::{
 };
 use std::path::PathBuf;
 
-const ALL: [Permission; 18] = [
+const ALL: [Permission; 19] = [
     Permission::None,
     Permission::FsRead,
     Permission::FsWrite,
@@ -32,6 +32,7 @@ const ALL: [Permission; 18] = [
     Permission::WebCrypto,
     Permission::AppEnv,
     Permission::AppDeepLinks,
+    Permission::AppFileTypes,
     Permission::AppAutostart,
     Permission::WindowCreate,
 ];
@@ -221,6 +222,7 @@ fn denial_names_the_permission_but_never_the_target() {
         (Permission::ShellLaunch, "shell.launch"),
         (Permission::AppEnv, "app.env"),
         (Permission::AppDeepLinks, "app.deepLinks"),
+        (Permission::AppFileTypes, "app.fileTypes"),
         (Permission::AppAutostart, "app.autostart"),
     ] {
         let target = "https://super-secret-token-123.example.com/path";
@@ -319,6 +321,34 @@ fn deep_links_declarations_gate_consent_and_narrow_every_holder() {
             ErrorCode::ManifestInvalid
         );
     }
+}
+
+#[test]
+fn declared_file_types_are_rights_of_their_own_one_per_extension() {
+    use alef_core::security::consent::{Consent, Decision, Right};
+    let manifest = Manifest::from_ktav_str(&format!(
+        "{}\narguments: {{\n    options: [\n        {{\n            name: project\n            type: string\n        }}\n    ]\n}}\nfileTypes: [\n    {{\n        extension: alefproject\n        description: A project\n        argument: project\n    }}\n]\n",
+        include_str!("../fixtures/minimal.ktav")
+    ))
+    .unwrap();
+    let set = build(&manifest.permissions)
+        .with_file_types(&manifest.file_types)
+        .unwrap();
+    assert_eq!(
+        set.rights(),
+        [Right::scoped("app.fileTypes", "alefproject")]
+    );
+    let check =
+        |set: &PermissionSet, target| set.check(Permission::AppFileTypes, target, &Grants::new());
+    assert_eq!(check(&set, Some("alefproject")).unwrap(), Decision::Allow);
+    assert!(check(&set, Some("other")).is_err());
+    assert!(check(&set, None).is_err());
+    let mut consent = Consent::allow_all();
+    consent.set(
+        Right::scoped("app.fileTypes", "alefproject"),
+        Decision::Deny,
+    );
+    assert!(check(&set.with_consent(consent), Some("alefproject")).is_err());
 }
 
 #[test]

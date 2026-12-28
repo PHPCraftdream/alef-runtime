@@ -36,6 +36,9 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use self::instance::{Endpoint, Instance};
+pub use self::integration::file_types::{
+    FileTypeAction, FileTypeBackend, FileTypeCall, MemoryFileTypes, Source, SystemFileTypes,
+};
 pub use self::integration::launch::{LaunchState, LAUNCH_LIMIT};
 use crate::{json, ModuleContext};
 
@@ -268,6 +271,7 @@ pub(crate) fn register(
     integration::launch::register(registry, host.clone(), context)?;
     autostart::register(registry, context)?;
     deeplink::register(registry, context)?;
+    integration::file_types::register(registry, context)?;
     let info = Arc::new(context.app.clone());
     registry
         .command::<()>("app.info")?

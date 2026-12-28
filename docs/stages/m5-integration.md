@@ -92,6 +92,34 @@ packages/api/src/desktop/   menu.ts, tray.ts, shortcut.ts
 
 По правилу 7 элементов `desktop/` в Rust к этому этапу превышает лимит — разделение: `desktop/app/` (app, autostart, deeplink, single_instance), `desktop/shell/` (dialog, shell), `desktop/ui/` (window, menu, tray, shortcut).
 
+## Типы файлов приложения
+
+Приложение открывается двойным щелчком по своему файлу. Манифест объявляет типы, файл приходит значением одной из опций
+приложения:
+
+```
+fileTypes: [
+    {
+        extension: alefproject
+        description: Alef File Manager project
+        argument: project
+    }
+]
+```
+
+- До 8 типов. Расширение — 1–32 строчных латинских букв, цифр и дефисов; расширения системы (`exe`, `lnk`, `alef` и
+  другие запускаемые) не объявляются. `argument` называет опцию `arguments` типа `string`.
+- Право `app.fileTypes` по расширению, с подменой, как у `app.deepLinks`.
+- `app.registerFileTypes()`, `app.unregisterFileTypes()`, `app.fileTypesRegistered()`. Чужое расширение не
+  перехватывается: ни у пользователя, ни у всей машины (Windows), ни из базы MIME (Linux). Отказ по любому типу набора
+  отменяет весь набор до записи.
+- Регистрация указывает на то, чем запущено приложение: id установленного либо путь к пакету или каталогу. Перенесли
+  файл — зарегистрируйте заново. Права и доверие пакету в регистрацию не попадают: их спрашивают как обычно.
+- Команда: `alef --from-shell run <пакет|id> -- --<опция> <файл>`. `--from-shell` отпускает консоль, открытую системой
+  для этого процесса, и показывает ошибку запуска окном.
+- Windows: `HKCU\Software\Classes\.<расширение>` и класс `alef-<id>.<расширение>`. Linux: пакет shared-mime-info и
+  `.desktop` пользователя. macOS: `NOT_AVAILABLE` (нужен бандл).
+
 ## Приёмка
 
 | Проверка | Как |
