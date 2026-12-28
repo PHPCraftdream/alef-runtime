@@ -182,7 +182,8 @@ fn assemble(
 ) -> Result<Plan, AlefError> {
     let permissions = Arc::new(
         PermissionSet::from_manifest(&manifest.permissions, vars)?
-            .with_deep_links(&manifest.deep_links)?,
+            .with_deep_links(&manifest.deep_links)?
+            .with_file_types(&manifest.file_types)?,
     );
     let csp = build_csp(&manifest.external, CSP_APP_ORIGIN)?;
     Ok(Plan {

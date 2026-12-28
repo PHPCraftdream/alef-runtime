@@ -54,6 +54,8 @@ pub(crate) struct Run {
     trust: Option<(Option<(String, String)>, String, TrustInputs)>,
     /// Set only when the package came from the user store of `alef install`.
     installed: Option<alef_modules::net::updater::InstalledApp>,
+    /// What `alef run` starts this application by: file types are registered for it.
+    source: alef_modules::Source,
 }
 
 /// A resolved launch, or an exit the relaunch decision already produced.
@@ -170,6 +172,7 @@ pub(crate) async fn run_directory(
         icon,
         trust: None,
         installed: None,
+        source: alef_modules::Source::Path(dir),
     }))
 }
 
@@ -226,6 +229,11 @@ pub(crate) async fn run_package(
         &manifest.id,
         &authority,
     );
+    // An installed application keeps its id across updates; a file is found by its path.
+    let source = match &installed {
+        Some(_) => alef_modules::Source::Installed(manifest.id.clone()),
+        None => alef_modules::Source::Path(path),
+    };
     let plan = make_package_plan(package, &selected_root, manifest, &vars)?;
     Ok(ResolvedRun::Run(Run {
         process_args,
@@ -251,6 +259,7 @@ pub(crate) async fn run_package(
             },
         )),
         installed,
+        source,
     }))
 }
 
@@ -273,6 +282,7 @@ pub(crate) async fn prepare_app(run: Run) -> Result<Result<PreparedApp, u8>, Fai
         icon,
         trust,
         installed,
+        source,
     } = run;
     // A restart into an update waits for the process it replaces to release its single-instance
     // claim, so the new instance is never told "you are the second one" by the dying old one.
@@ -424,6 +434,8 @@ pub(crate) async fn prepare_app(run: Run) -> Result<Result<PreparedApp, u8>, Fai
         paths: vars,
         args,
         deep_link_schemes: plan.manifest.deep_links.clone(),
+        file_types: plan.manifest.file_types.clone(),
+        source: Some(source),
         startup_urls,
         process_args: process_args.clone(),
         backends: Backends::from_environment(&plan.manifest.name),

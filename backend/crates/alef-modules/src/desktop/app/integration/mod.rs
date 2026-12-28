@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Shared native integration identity and launch command. Never captures process arguments or grants.
 pub(super) mod deeplink_platform;
+pub(super) mod file_types;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(super) mod files;
 pub(super) mod launch;

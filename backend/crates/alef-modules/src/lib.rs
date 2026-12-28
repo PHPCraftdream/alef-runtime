@@ -36,7 +36,8 @@ pub use desktop::{
         autostart::{AutostartBackend, AutostartOperation, MemoryAutostart, SystemAutostart},
         console::Console,
         deeplink::{DeepLinkBackend, MemoryDeepLinks, SystemDeepLinks},
-        LaunchState, Termination, LAUNCH_LIMIT,
+        FileTypeAction, FileTypeBackend, FileTypeCall, LaunchState, MemoryFileTypes, Source,
+        SystemFileTypes, Termination, LAUNCH_LIMIT,
     },
     args::{ArgValue, ParsedArgs},
     shell::{PretendShell, ShellBackend, ShellRequest, SystemShell},
@@ -60,6 +61,7 @@ pub use system::{
 #[derive(Debug, Clone)]
 pub struct Backends {
     pub deep_links: Arc<dyn DeepLinkBackend>,
+    pub file_types: Arc<dyn FileTypeBackend>,
     pub autostart: Arc<dyn AutostartBackend>,
     pub clipboard: Arc<dyn ClipboardBackend>,
     pub shell: Arc<dyn ShellBackend>,
@@ -83,6 +85,7 @@ impl Backends {
     pub fn system(application: &str) -> Self {
         Self {
             deep_links: Arc::new(SystemDeepLinks::default()),
+            file_types: Arc::new(SystemFileTypes::default()),
             autostart: Arc::new(SystemAutostart::default()),
             clipboard: Arc::new(SystemClipboard::default()),
             shell: Arc::new(SystemShell),
@@ -113,6 +116,7 @@ impl Backends {
     pub fn pretending(shell_log: Option<PathBuf>, notification_log: Option<PathBuf>) -> Self {
         Self {
             deep_links: Arc::new(MemoryDeepLinks::default()),
+            file_types: Arc::new(MemoryFileTypes::default()),
             autostart: Arc::new(MemoryAutostart::default()),
             clipboard: Arc::new(MemoryClipboard::default()),
             shell: Arc::new(match shell_log {
@@ -169,6 +173,7 @@ impl Backends {
         if app_integration {
             backends.autostart = Arc::new(SystemAutostart::default());
             backends.deep_links = Arc::new(SystemDeepLinks::default());
+            backends.file_types = Arc::new(SystemFileTypes::default());
         }
         // An end-to-end run chats with the deterministic fake; nothing reaches a real model.
         backends.ai = Arc::new(FakeProvider::default());
@@ -307,6 +312,10 @@ pub struct ModuleContext {
     pub args: ParsedArgs,
     /// Validated manifest declarations, separate from registration permissions.
     pub deep_link_schemes: Vec<String>,
+    /// The file types of the manifest.
+    pub file_types: Vec<alef_core::security::manifest::FileType>,
+    /// What `alef run` starts this application by; `None` when nothing does.
+    pub source: Option<Source>,
     /// Validated launch URLs, removed before application argument parsing.
     pub startup_urls: Vec<String>,
     /// Arguments of this process after the program name; `app.relaunch` starts it again with them.

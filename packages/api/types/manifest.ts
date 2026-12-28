@@ -201,6 +201,24 @@ export type ExternalLoad = {
   frames: Array<string>, };
 
 /**
+ * A type of files the application may open on a double click: the opened file comes as the
+ * value of one of its own options.
+ */
+export type FileType = {
+  /**
+   * Extension without the dot: lowercase letters, digits and hyphens, 1–32 bytes.
+   */
+  extension: string,
+  /**
+   * What the system calls files of this type, 1–64 characters.
+   */
+  description: string,
+  /**
+   * The option of `arguments`, of type `string`, that receives the opened file.
+   */
+  argument: string, };
+
+/**
  * Filesystem permissions.
  */
 export type FsPermissions = {
@@ -277,6 +295,10 @@ export type Manifest = {
    * Declared deep-link schemes; at most eight unique lowercase schemes of 1–64 bytes.
    */
   deepLinks?: Array<string>,
+  /**
+   * File types the application may make its own (`app.fileTypes`); at most eight.
+   */
+  fileTypes?: Array<FileType>,
   /**
    * Optional signed-update feed configuration.
    */

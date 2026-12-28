@@ -204,6 +204,15 @@ export const app = {
    */
   registerDeepLinks: (options: Cancelable = {}): Promise<void> => call<void>('app.registerDeepLinks', null, options),
   unregisterDeepLinks: (options: Cancelable = {}): Promise<void> => call<void>('app.unregisterDeepLinks', null, options),
+  /**
+   * Makes the file types of the manifest open this application on a double click, the file coming as the value of the
+   * declared option. Each type needs its right `app.fileTypes`; an extension another program handles is refused.
+   * The registration names the file or folder the application runs from: register again when it moves.
+   */
+  registerFileTypes: (options: Cancelable = {}): Promise<void> => call<void>('app.registerFileTypes', null, options),
+  unregisterFileTypes: (options: Cancelable = {}): Promise<void> => call<void>('app.unregisterFileTypes', null, options),
+  /** Whether every declared file type opens this application, started as it runs now. */
+  fileTypesRegistered: (options: Cancelable = {}): Promise<boolean> => call<boolean>('app.fileTypesRegistered', null, options),
   /** User-level login startup; requires `permissions.app.autostart`. Never saves grants or environment. */
   autostart: {
     enable: (options: Cancelable = {}): Promise<void> => call<void>('app.autostart.enable', null, options),

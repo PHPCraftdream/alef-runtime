@@ -709,3 +709,30 @@ fn a_window_section_without_its_flag_or_with_another_field_is_rejected() {
         error(&source);
     }
 }
+
+/// A manifest with an option `project` and one declared file type made of the three values.
+fn with_file_type(extension: &str, description: &str, argument: &str) -> String {
+    format!(
+        "{MINIMAL}\narguments: {{\n    options: [\n        {{\n            name: project\n            type: string\n        }}\n        {{\n            name: quiet\n            type: boolean\n        }}\n    ]\n}}\nfileTypes: [\n    {{\n        extension: {extension}\n        description: {description}\n        argument: {argument}\n    }}\n]\n"
+    )
+}
+
+#[test]
+fn a_file_type_names_a_free_extension_and_a_string_option() {
+    let manifest =
+        Manifest::from_ktav_str(&with_file_type("alef-project", "A project", "project")).unwrap();
+    assert_eq!(manifest.file_types[0].extension, "alef-project");
+    let json = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(json["fileTypes"][0]["argument"], "project");
+    assert!(json.get("file_types").is_none());
+    let long = "a".repeat(33);
+    for extension in ["Project", "a.b", "-a", "exe", "lnk", "alef", long.as_str()] {
+        error(&with_file_type(extension, "A project", "project"));
+    }
+    error(&with_file_type("alefproject", &"d".repeat(65), "project"));
+    for argument in ["missing", "quiet"] {
+        error(&with_file_type("alefproject", "A project", argument));
+    }
+    let types = include_str!("../../../../packages/api/types/manifest.ts");
+    assert!(types.contains("fileTypes?: Array<FileType>"));
+}

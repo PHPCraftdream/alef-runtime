@@ -683,3 +683,66 @@ async fn autostart_invalid_arguments_do_not_call_backend() {
     }
     assert!(fixture.autostart.calls().is_empty());
 }
+
+async fn file_types_fixture(decision: alef_core::security::consent::Decision) -> Fixture {
+    use alef_core::security::consent::{Consent, Right};
+    let option =
+        "    options: [\n        {\n            name: project\n            type: string\n        }\n";
+    let manifest = format!(
+        "{}\nfileTypes: [\n    {{\n        extension: alefproject\n        description: A project\n        argument: project\n    }}\n]\n",
+        MANIFEST.replace('\r', "").replace("    options: [\n", option)
+    );
+    let mut consent = Consent::undecided();
+    consent.set(Right::scoped("app.fileTypes", "alefproject"), decision);
+    Fixture::new(Some(&manifest), &[])
+        .await
+        .with_consent(consent)
+}
+
+#[tokio::test]
+async fn file_types_are_registered_asked_and_removed_under_their_right() {
+    use alef_core::security::consent::Decision;
+    use alef_modules::FileTypeAction::{Query, Register, Unregister};
+    let fixture = file_types_fixture(Decision::Allow).await;
+    let ask = "app.fileTypesRegistered";
+    assert_eq!(fixture.call(ask, Value::Null).await.unwrap(), json!(false));
+    fixture
+        .call("app.registerFileTypes", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(fixture.call(ask, json!({})).await.unwrap(), json!(true));
+    fixture
+        .call("app.unregisterFileTypes", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(fixture.call(ask, Value::Null).await.unwrap(), json!(false));
+    let actions: Vec<_> = fixture
+        .file_types
+        .calls()
+        .into_iter()
+        .map(|c| c.0)
+        .collect();
+    assert_eq!(actions, [Query, Register, Query, Unregister, Query]);
+    let error = fixture
+        .call("app.registerFileTypes", json!({"extension": "exe"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
+async fn denied_and_substituted_file_types_never_reach_the_system() {
+    use alef_core::security::consent::Decision;
+    for (decision, allowed) in [(Decision::Deny, false), (Decision::Substitute, true)] {
+        let fixture = file_types_fixture(decision).await;
+        let result = fixture.call("app.registerFileTypes", Value::Null).await;
+        assert_eq!(result.is_ok(), allowed);
+        assert!(fixture.file_types.calls().is_empty());
+    }
+    let undeclared = Fixture::new(None, &[]).await;
+    let error = undeclared
+        .call("app.registerFileTypes", Value::Null)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::PermissionDenied);
+}

@@ -68,6 +68,9 @@ pub enum Permission {
     AppAutostart,
     /// Manage declared deep-link schemes (`app.deepLinks`); the target is a scheme.
     AppDeepLinks,
+    /// Make a declared file type the application's own (`app.fileTypes`); the target is an
+    /// extension.
+    AppFileTypes,
     /// Create windows at runtime (`permissions.window.create` in the manifest, or the embedder).
     WindowCreate,
     /// Use an AI role listed in `ai.roles` (`ai.role`); the target is its id.
@@ -103,6 +106,7 @@ impl Permission {
             Self::WebCrypto => "webcrypto",
             Self::AppEnv => "app.env",
             Self::AppDeepLinks => "app.deepLinks",
+            Self::AppFileTypes => "app.fileTypes",
             Self::AppAutostart => "app.autostart",
             Self::WindowCreate => "window.create",
             Self::AiRole => "ai.role",
@@ -220,6 +224,7 @@ pub struct PermissionSet {
     /// Open audio sinks (`audio`).
     audio: bool,
     deep_links: Vec<String>,
+    file_types: Vec<String>,
     autostart: bool,
     window: bool,
     /// The validated `ai` section of the manifest: the roles and tools that may be asked for.
@@ -373,6 +378,7 @@ impl PermissionSet {
             microphone: policy.media.as_ref().is_some_and(|media| media.microphone),
             audio: policy.audio,
             deep_links: Vec::new(),
+            file_types: Vec::new(),
             autostart: policy.app.autostart,
             window: policy.window.as_ref().is_some_and(|window| window.create),
             ai: policy.ai.clone(),
@@ -388,6 +394,20 @@ impl PermissionSet {
     pub fn with_deep_links(mut self, schemes: &[String]) -> Result<Self, AlefError> {
         super::manifest::validate_deep_links(schemes)?;
         self.deep_links = schemes.to_vec();
+        Ok(self)
+    }
+
+    /// Validates and attaches the file types of the manifest; only their extensions are rights.
+    pub fn with_file_types(
+        mut self,
+        types: &[super::manifest::FileType],
+    ) -> Result<Self, AlefError> {
+        for one in types {
+            super::manifest::validate_extension(&one.extension).map_err(|reason| {
+                AlefError::new(ErrorCode::ManifestInvalid, format!("fileTypes: {reason}"))
+            })?;
+        }
+        self.file_types = types.iter().map(|one| one.extension.clone()).collect();
         Ok(self)
     }
 
@@ -483,6 +503,11 @@ impl PermissionSet {
                 self.deep_links
                     .iter()
                     .map(|scheme| Right::scoped("app.deepLinks", scheme)),
+            )
+            .chain(
+                self.file_types
+                    .iter()
+                    .map(|extension| Right::scoped("app.fileTypes", extension)),
             )
             .chain(self.env.iter().map(|name| Right::scoped("app.env", name)))
             .chain(self.ai.iter().flat_map(|ai| {
@@ -648,6 +673,16 @@ impl PermissionSet {
                 .map(|scheme| {
                     self.decided_by_user()
                         .decision(&Right::scoped("app.deepLinks", scheme))
+                }),
+            Permission::AppFileTypes => target
+                .filter(|extension| {
+                    self.file_types
+                        .iter()
+                        .any(|declared| declared == *extension)
+                })
+                .map(|extension| {
+                    self.decided_by_user()
+                        .decision(&Right::scoped("app.fileTypes", extension))
                 }),
             Permission::AppAutostart => flag(self.autostart, "app.autostart"),
             Permission::WindowCreate => flag(self.window, "window.create"),
