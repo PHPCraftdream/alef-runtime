@@ -7,7 +7,7 @@
 // `alef --app <dir> --devtools[=PORT]`): a plain TCP client speaks the auth handshake, a wrong
 // token is refused, the default port stays closed without the flag, a busy port is refused with
 // exit 1, and a packaged application refuses the flag entirely.
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import net from 'node:net';
@@ -255,13 +255,14 @@ export function devflowScenarios({ exe, verbose, timeoutMs }) {
             server += `; scripts: ${served.join(', ') || 'none in the document'}`;
           }
           // The page itself: what it fetched and with what result, and whether it gets its scripts now.
-          const ask = script => {
-            const { stdout, stderr } = spawnSync(exeAbs, ['control', control, 'eval', script], { env: { ...process.env, ...devEnv }, encoding: 'utf8', timeout: 45000, windowsHide: true });
-            return (stdout || stderr || 'no answer').trim().slice(0, 3000);
-          };
-          ask(`window.refetched = []; for (const s of document.scripts) fetch(s.src).then(async r => refetched.push([s.src, r.status, (await r.text()).length]), e => refetched.push([s.src, String(e)]))`);
+          // Not `spawnSync`: with its log unread the application stops.
+          const ask = script => new Promise(done => {
+            execFile(exeAbs, ['control', control, 'eval', script], { env: { ...process.env, ...devEnv }, encoding: 'utf8', timeout: 45000, windowsHide: true },
+              (_, stdout, stderr) => done((stdout || stderr || 'no answer').trim().slice(0, 3000)));
+          });
+          await ask(`window.refetched = []; for (const s of document.scripts) fetch(s.src).then(async r => refetched.push([s.src, r.status, (await r.text()).length]), e => refetched.push([s.src, String(e)]))`);
           await new Promise(resolvePromise => { setTimeout(resolvePromise, 2000); });
-          server += `; the page: ${ask(`JSON.stringify({ state: document.readyState, at: performance.now(), scripts: [...document.scripts].map(s => [s.src, s.defer, s.type]),
+          server += `; the page: ${await ask(`JSON.stringify({ state: document.readyState, at: performance.now(), scripts: [...document.scripts].map(s => [s.src, s.defer, s.type]),
             resources: performance.getEntries().map(e => [e.entryType, e.name, e.startTime, e.responseEnd, e.responseStatus, e.transferSize]), refetched, body: document.body?.innerHTML.slice(0, 300) })`)}`;
           expect('alef-runtime dev serves the page through the runtime and shuts both down', false, `${error.message}; ${server}${tail}`);
         } finally {

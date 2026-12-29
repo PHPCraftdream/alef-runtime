@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // The `control` scenario: an application started with `--control <NAME>` is driven by the separate
 // `alef control <NAME> …` processes - input, scripts, pictures, the log - and nothing else answers.
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { join } from 'node:path';
@@ -38,49 +38,50 @@ export function controlScenarios({ exe, verbose, timeoutMs }) {
         ...(process.platform === 'win32' ? { APPDATA: join(dir, 'appdata'), LOCALAPPDATA: join(dir, 'appdata') } : {}),
       };
       const name = `e2e-${process.pid}`;
-      const control = (...args) => {
-        const { status, stdout, stderr } = spawnSync(exe, ['control', name, ...args], {
-          env: { ...process.env, ...env }, encoding: 'utf8', timeout: 60000, windowsHide: true,
-        });
-        return { ok: status === 0, out: (stdout ?? '').trim(), err: (stderr ?? '').trim() };
-      };
+      // Never `spawnSync`: while it waits nobody reads the log of the application, whose small writes
+      // fill a Unix socket after 5 KB, and the application stops in the middle of a line.
+      const run = (args, extra = {}) => new Promise(done => {
+        execFile(exe, args, { env: { ...process.env, ...extra, ...env }, encoding: 'utf8', timeout: 60000, windowsHide: true },
+          (error, stdout, stderr) => done({ ok: !error, out: stdout.trim(), err: stderr.trim() || (error?.killed ? 'no answer in 60 s' : '') }));
+      });
+      const control = (...args) => run(['control', name, ...args]);
       const site = prepareSite('control', 'dev', { replacements: { ID: 'org.alef.e2e.control' } });
       for (const [file, text] of [['index.html', PAGE], ['page.css', CSS], ['page.js', SCRIPT]]) writeFileSync(join(site, 'dist', file), text);
       const running = startApp({ exe, args: ['run', site, '--control', name], verbose, env });
       try {
-        const ready = control('wait', 'body[data-ready]', '--timeout', String(Math.min(timeoutMs, 50000)));
+        const ready = await control('wait', 'body[data-ready]', '--timeout', String(Math.min(timeoutMs, 50000)));
         expect('the page is waited for', ready.ok, ready.err);
 
-        const second = spawnSync(exe, ['run', site, '--control', name], { env: { ...process.env, ALEF_E2E: '1', ...env }, encoding: 'utf8', timeout: 60000, windowsHide: true });
-        expect('a second application cannot take the name', second.status !== 0 && second.stderr.includes('CONTROL_UNAVAILABLE'), `${second.status}: ${second.stderr}`);
+        const second = await run(['run', site, '--control', name], { ALEF_E2E: '1' });
+        expect('a second application cannot take the name', !second.ok && second.err.includes('CONTROL_UNAVAILABLE'), JSON.stringify(second));
 
         for (const target of ['#add', 'text=Add one']) {
-          const clicked = control('click', target);
+          const clicked = await control('click', target);
           expect(`a click finds ${target}`, clicked.ok, clicked.err);
         }
-        control('wait', 'text=2');
-        const count = control('eval', 'Number(document.getElementById("count").textContent)');
+        await control('wait', 'text=2');
+        const count = await control('eval', 'Number(document.getElementById("count").textContent)');
         expect('both clicks reached the button', count.out === '2', JSON.stringify(count));
 
-        control('click', '#field');
+        await control('click', '#field');
         // Letters of any script, whatever the keyboard layout of the machine is.
-        control('type', 'File 1 файл אב');
-        const typed = control('eval', 'document.getElementById("field").value');
+        await control('type', 'File 1 файл אב');
+        const typed = await control('eval', 'document.getElementById("field").value');
         expect('the text is typed as given', typed.out === 'File 1 файл אב', JSON.stringify(typed));
-        control('key', 'Ctrl+Shift+F');
-        const keys = control('eval', 'document.getElementById("keys").textContent');
+        await control('key', 'Ctrl+Shift+F');
+        const keys = await control('eval', 'document.getElementById("keys").textContent');
         expect('a chord carries its modifiers and its place', keys.out === 'KeyF shift', JSON.stringify(keys));
 
-        control('scroll', '#box', '120');
-        let scrolled = '0';
-        for (let i = 0; i < 50 && !(Number(scrolled) > 0); i++) scrolled = control('eval', 'document.getElementById("box").scrollTop').out;
-        expect('the wheel scrolls down', Number(scrolled) > 0, scrolled);
+        await control('scroll', '#box', '120');
+        let scrolled = { ok: true, out: '0' };
+        for (let i = 0; i < 50 && scrolled.ok && !(Number(scrolled.out) > 0); i++) scrolled = await control('eval', 'document.getElementById("box").scrollTop');
+        expect('the wheel scrolls down', Number(scrolled.out) > 0, JSON.stringify(scrolled));
 
-        const tree = control('tree');
+        const tree = await control('tree');
         expect('the tree names the controls', /button "Add one"/.test(tree.out) && /input "Field" = "File 1/.test(tree.out), tree.out);
 
         const picture = join(dir, 'window.png');
-        const shot = control('screenshot', picture);
+        const shot = await control('screenshot', picture);
         expect('a picture is taken', shot.ok, shot.err);
         if (shot.ok) {
           const png = readFileSync(picture);
@@ -89,21 +90,21 @@ export function controlScenarios({ exe, verbose, timeoutMs }) {
           expect('the picture is a PNG of the told size', png.toString('latin1', 1, 4) === 'PNG' && size[0] === told.width && size[1] === told.height && size[0] >= 700, `${size} ${shot.out}`);
         }
 
-        let log = { out: '' };
-        for (let i = 0; i < 50 && !log.out.includes('nobody caught this'); i++) log = control('log');
+        let log = { ok: true, out: '' };
+        for (let i = 0; i < 50 && log.ok && !log.out.includes('nobody caught this'); i++) log = await control('log');
         expect('the log has the application, the console and the uncaught error',
           /INFO +said by the application \{"step":1\}/.test(log.out) && /INFO +said on the console/.test(log.out) && /ERROR .*nobody caught this/.test(log.out), log.out);
-        const errors = control('log', '--level', 'error');
+        const errors = await control('log', '--level', 'error');
         expect('the log is filtered by level', errors.ok && errors.out.includes('nobody caught this') && !errors.out.includes('said by'), errors.out);
 
-        const missing = control('click', '#absent');
+        const missing = await control('click', '#absent');
         expect('a missing target is an error', !missing.ok && missing.err.includes('CONTROL_FAILED'), JSON.stringify(missing));
 
-        const closed = control('close');
+        const closed = await control('close');
         expect('the window is closed and the answer arrives', closed.ok, closed.err);
         const exit = await running.waitForExit(timeoutMs);
         expect('the application ends', exit?.code === 0, JSON.stringify(exit));
-        const after = control('tree');
+        const after = await control('tree');
         expect('nobody answers afterwards', !after.ok && after.err.includes('no application answers'), JSON.stringify(after));
       } finally {
         running.stop();
