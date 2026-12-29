@@ -17,7 +17,6 @@ use crate::{ContextAttributeFlags, ContextAttributes, Error, GLVersion, SurfaceI
 use euclid::default::Size2D;
 use glow::HasContext;
 use libc::c_uint;
-use log::warn;
 use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
 use std::mem;
@@ -133,21 +132,8 @@ impl Adapter {
             let amd_gpu_select_variable: *mut i32 =
                 libloaderapi::GetProcAddress(current_module, AMD_GPU_SELECT_SYMBOL.as_ptr())
                     as *mut i32;
+            // Alef exports neither (see `declare_surfman!`): then there is nothing to set.
             if nvidia_gpu_select_variable.is_null() || amd_gpu_select_variable.is_null() {
-                println!(
-                    "surfman: Could not find the NVIDIA and/or AMD GPU selection symbols. \
-                       Your application may end up using the wrong GPU (discrete vs. \
-                       integrated). To fix this issue, ensure that you are using the MSVC \
-                       version of Rust and invoke the `declare_surfman!()` macro at the root of \
-                       your crate."
-                );
-                warn!(
-                    "surfman: Could not find the NVIDIA and/or AMD GPU selection symbols. \
-                       Your application may end up using the wrong GPU (discrete vs. \
-                       integrated). To fix this issue, ensure that you are using the MSVC \
-                       version of Rust and invoke the `declare_surfman!()` macro at the root of \
-                       your crate."
-                );
                 return;
             }
             let value = match *self {

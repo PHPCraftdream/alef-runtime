@@ -24,6 +24,7 @@
 - `e95520b`: Windows-патч winit — packed signed coordinates для `WM_NCLBUTTONDOWN`, тест отрицательных координат; maximized state из HWND; синхронизация cached flags; `dragging` устанавливается при `WM_ENTERSIZEMOVE`, а не по намерению начать drag. Сброс в `WM_EXITSIZEMOVE` уже был в оригинале: это не дополнительный изменённый участок. Источники: diff, README и `RESIZE-INVESTIGATION.md`.
 - `0d308f4`: servo-paint ждёт display list корневого pipeline для нового viewport и не принимает старые WebRender-кадры за готовый resize. Состояние принадлежит конкретному Painter; допуск размера ±1 px, таймаут 250 мс, добавлен модуль с тестами. `[workspace]` в его `Cargo.toml` изолирует path-крейт от workspace хоста. Источники: diff, комментарий манифеста, `RESIZE-INVESTIGATION.md`, `docs/stages/m0-results/multiwindow.md`. Это происхождение патча, **не новое подтверждение плавности resize**; расследование отмечает необходимость визуальной проверки.
 - `c103929`: surfman WGL helper `SurfmanFalseWindow` больше не имеет `WS_VISIBLE`, чтобы не мигать при запуске. Но копия одновременно не содержит 44 опубликованных файла (включая metadata): workflow, gitignore и Android-пример с Gradle wrapper, ресурсами и тестами. История введения копии фиксирует их отсутствие, но не объясняет удаление: **причина не восстановлена**. Это не «только двухстрочный патч» на уровне всего архива.
+- surfman `declare_surfman!` ничего не экспортирует: экспорт `NvOptimusEnablement`/`AmdPowerXpressRequestHighPerformance` отдавал окну дискретную видеокарту ноутбука. Замер на ноутбуке с NVIDIA и Intel (холодный старт, release): контекст окна 452–531 мс с флагами и 119–125 мс без них. Выбор карты оставлен системе и настройкам пользователя.
 - `652f95c`: surfman X11 считал пользователей общего EGLDisplay (закрытие одного окна ломало контексты остальных, `BadDisplay` в Linux CI). **Снято при переходе на surfman 0.14.0**: соединение, созданное из чужого X11 display (`from_display_handle`, так подключаются окна), больше не владеет EGLDisplay и не вызывает Terminate (upstream-тест `test_from_x11_display`). Соединение `Connection::new` владеет собственным X11 display и своим EGLDisplay.
 - `17d14c5`: в Servo-крейт добавлен текст `LICENSE-MPL`; оригинальные архивы этих файлов не содержат. Лицензия крейтов уже была MPL-2.0; это добавление текста, а не смена лицензии.
 - servo-paint `.cargo-ok` (маркер распаковки Cargo, в архиве отсутствует) при переходе на 0.9.0 не перенесён.
@@ -460,6 +461,22 @@
           "tracked": false,
           "source": "сравнение verified crates.io archive с tracked-копией; git c103929 (первое внесение копии, не доказательство мотивации)",
           "reason": "причина не восстановлена"
+        },
+        {
+          "path": "src/macros.rs",
+          "status": "changed",
+          "tracked": true,
+          "source": "diff; замер ALEF_TIMING на ноутбуке с двумя видеокартами",
+          "reason": "Не экспортировать флаги выбора дискретной видеокарты: её пробуждение добавляет сотни миллисекунд к старту окна.",
+          "normalizedSha256": "fcde7da782aba6a603b76a199a21a0bf908d205f296018bf8dc6a0c21155f4e1"
+        },
+        {
+          "path": "src/wgl/device.rs",
+          "status": "changed",
+          "tracked": true,
+          "source": "diff; замер ALEF_TIMING на ноутбуке с двумя видеокартами",
+          "reason": "Молчать, когда флагов выбора видеокарты нет: Alef их не экспортирует.",
+          "normalizedSha256": "085375f84a1fab37790eb28b3f6752894b35f98b030a50fe926ef47bf399606b"
         },
         {
           "path": "src/wgl/context.rs",
