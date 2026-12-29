@@ -27,6 +27,21 @@ fn place(path: &Path) -> Place {
     Place::for_test(path.to_path_buf(), path.to_path_buf(), None)
 }
 
+/// Hides the entry as the desktop does: an attribute on Windows, elsewhere the dot of its name.
+fn hide(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is a NUL-terminated path that lives through the call.
+        let done = unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
+        assert_ne!(done, 0, "{}", std::io::Error::last_os_error());
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
 /// A tree with a few files, hidden and binary ones among them, and a folder `closed`.
 fn tree() -> tempfile::TempDir {
     let folder = tempfile::tempdir().unwrap();
@@ -44,6 +59,7 @@ fn tree() -> tempfile::TempDir {
     fs::write(root.join("notes/deep/blob.bin"), b"needle\0needle").unwrap();
     fs::write(root.join(".hidden/secret.txt"), "needle").unwrap();
     fs::write(root.join("closed/inside.txt"), "needle").unwrap();
+    hide(&root.join(".hidden"));
     folder
 }
 
@@ -53,7 +69,11 @@ fn run(root: &Path, query: Query) -> (Vec<(String, Option<u32>)>, Tally) {
     let tally = Tally::default();
     let stop = AtomicBool::new(false);
     let hits: Mutex<Vec<SearchHit>> = Mutex::new(Vec::new());
-    let gate = |path: &Path| (!path.ends_with("closed")).then(|| place(path));
+    // As the check of rights does, the gate gives the resolved path: opening a file verifies it.
+    let gate = |path: &Path| {
+        let real = fs::canonicalize(path).ok()?;
+        (!path.ends_with("closed")).then(|| Place::for_test(path.to_path_buf(), real, None))
+    };
     walk(place(root), &matcher, &gate, &tally, &stop, &|hit| {
         hits.lock().unwrap().push(hit);
         true
