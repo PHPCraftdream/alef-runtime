@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { join } from 'node:path';
+import { inflateSync } from 'node:zlib';
 
 import { prepareSite, startApp } from '../../../lib.mjs';
 
@@ -23,6 +24,42 @@ await api.call('log.info', { message: 'said by the application', fields: { step:
 document.body.dataset.ready = 'yes';
 setTimeout(() => { throw new Error('nobody caught this'); }, 0);
 `;
+
+/** The pixels of an 8-bit PNG without interlacing, the only kind the runtime writes. */
+function pixelsOf(png) {
+  const [width, height, channels] = [png.readUInt32BE(16), png.readUInt32BE(20), { 2: 3, 6: 4 }[png[25]]];
+  const parts = [];
+  for (let at = 8; at < png.length; at += 12 + png.readUInt32BE(at)) {
+    if (png.toString('latin1', at + 4, at + 8) === 'IDAT') parts.push(png.subarray(at + 8, at + 8 + png.readUInt32BE(at)));
+  }
+  const [raw, row] = [inflateSync(Buffer.concat(parts)), width * channels];
+  const out = Buffer.alloc(row * height);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (row + 1)];
+    for (let x = 0; x < row; x++) {
+      const [left, up, corner] = [x < channels ? 0 : out[y * row + x - channels], y ? out[(y - 1) * row + x] : 0, y && x >= channels ? out[(y - 1) * row + x - channels] : 0];
+      const [a, b, c] = [Math.abs(up - corner), Math.abs(left - corner), Math.abs(left + up - 2 * corner)];
+      out[y * row + x] = raw[y * (row + 1) + 1 + x] + [0, left, up, (left + up) >> 1, a <= b && a <= c ? left : b <= c ? up : corner][filter];
+    }
+  }
+  return { width, height, channels, out };
+}
+
+/** How far two pictures are from each other: how many pixels, where, and by how much at most. */
+export function pictureDifference(one, two) {
+  const [a, b] = [pixelsOf(one), pixelsOf(two)];
+  if (a.width !== b.width || a.height !== b.height || a.channels !== b.channels) return `sizes ${a.width}x${a.height}x${a.channels} and ${b.width}x${b.height}x${b.channels}`;
+  const found = new Map();
+  let most = 0;
+  a.out.forEach((value, at) => {
+    const by = Math.abs(value - b.out[at]);
+    if (by) found.set(Math.floor(at / a.channels), at);
+    most = Math.max(most, by);
+  });
+  const [xs, ys] = [[...found.keys()].map(at => at % a.width), [...found.keys()].map(at => Math.floor(at / a.width))];
+  const range = list => list.reduce(([low, high], value) => [Math.min(low, value), Math.max(high, value)], [Infinity, 0]).join('..');
+  return found.size ? `${found.size} pixels by up to ${most}, x ${range(xs)}, y ${range(ys)}` : 'none';
+}
 
 export function controlScenarios({ exe, verbose, timeoutMs }) {
   return {
@@ -119,13 +156,26 @@ export function controlScenarios({ exe, verbose, timeoutMs }) {
         const before = kept();
         // Mesa and macOS may offer no program binaries; ANGLE and the drivers of Windows do.
         if (process.platform === 'win32') expect('the linked shaders are saved', before.length === 1 && /^[0-9a-f]{16}\.bin,/.test(before[0]), before.join('; '));
-        running = startApp({ exe, args: ['run', site, '--control', name], verbose, env });
-        const again = await control('wait', 'body[data-ready]', '--timeout', String(Math.min(timeoutMs, 50000)));
-        const saved = await pictured('saved.png');
-        expect('saved shaders draw the same picture', again.ok && Buffer.isBuffer(fresh) && Buffer.isBuffer(saved) && fresh.equals(saved), `${again.err} ${String(fresh).slice(0, 80)} ${String(saved).slice(0, 80)}`);
-        await control('close');
-        await running.waitForExit(timeoutMs);
-        expect('saved shaders are not built again', kept().join('; ') === before.join('; '), `${before.join('; ')} -> ${kept().join('; ')}`);
+        const runAgain = async file => {
+          running = startApp({ exe, args: ['run', site, '--control', name], verbose, env });
+          const again = await control('wait', 'body[data-ready]', '--timeout', String(Math.min(timeoutMs, 50000)));
+          const picture = again.ok ? await pictured(file) : again.err;
+          await control('close');
+          await running.waitForExit(timeoutMs);
+          return picture;
+        };
+        const saved = await runAgain('saved.png');
+        const kept2 = kept();
+        const same = Buffer.isBuffer(fresh) && Buffer.isBuffer(saved) && fresh.equals(saved);
+        let detail = '';
+        if (!same && Buffer.isBuffer(fresh) && Buffer.isBuffer(saved)) {
+          // Is it the shaders, or do two runs never look the same here?
+          rmSync(shaders, { recursive: true, force: true });
+          const rebuilt = await runAgain('rebuilt.png');
+          detail = `built and saved: ${pictureDifference(fresh, saved)}; built and built again: ${Buffer.isBuffer(rebuilt) ? pictureDifference(fresh, rebuilt) : rebuilt}`;
+        } else if (!same) detail = `${String(fresh).slice(0, 200)} ${String(saved).slice(0, 200)}`;
+        expect('saved shaders draw the same picture', same, detail);
+        expect('saved shaders are not built again', kept2.join('; ') === before.join('; '), `${before.join('; ')} -> ${kept2.join('; ')}`);
       } finally {
         running.stop();
         await running.waitForExit(15000);
