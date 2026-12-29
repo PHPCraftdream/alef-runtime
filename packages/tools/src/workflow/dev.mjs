@@ -112,6 +112,7 @@ export async function dev(dir = process.cwd(), options = {}) {
     const executable = await findRuntime(project.root, options);
     const runtimeArgv = ['--app', project.root, '--dev-url', project.devUrl,
       ...devtoolsArg(options.devtools),
+      ...(options.control ? ['--control', options.control] : []),
       ...(options.appArgs?.length ? ['--', ...options.appArgs] : [])];
     runtime.child = own(runtimeSpawn(executable, runtimeArgv,
       { stdio: 'inherit', windowsHide: true }));

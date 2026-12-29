@@ -216,10 +216,13 @@ export function devflowScenarios({ exe, verbose, timeoutMs }) {
           await running.waitForExit(15000);
         }
 
+        // The page of a dev run is asked through this name when it never reports.
+        const control = `devflow-${process.pid}`;
+        const devEnv = { ALEF_BIN: exeAbs, ALEF_HOME: join(dir, 'home-dev'), ALEF_RUNTIME_HOME: keyHome, ALEF_E2E: '1', ALEF_E2E_CONSENT: '*=allow', ...(quiet ? { ALEF_E2E_QUIET: '1' } : {}), ...isolation() };
         // (e) alef-runtime dev: dev server + runtime, both bounded; the page tail exits the runtime,
         // the CLI stops the dev server and resolves with the runtime exit code.
-        dev = collect([toolsBin, 'dev', '--ready-timeout', '60000'],
-          { cwd: project, verbose, env: { ALEF_BIN: exeAbs, ALEF_HOME: join(dir, 'home-dev'), ALEF_RUNTIME_HOME: keyHome, ALEF_E2E: '1', ALEF_E2E_CONSENT: '*=allow', ...(quiet ? { ALEF_E2E_QUIET: '1' } : {}), ...isolation() } });
+        dev = collect([toolsBin, 'dev', '--ready-timeout', '60000', '--control', control],
+          { cwd: project, verbose, env: devEnv });
         try {
           await dev.waitFor(line => line.includes('ALEF_READY'), timeoutMs, 'the dev runtime to be ready');
           await dev.waitFor(line => line.includes('ALEF_E2E RESULT'), timeoutMs, 'the verdict of the dev page');
@@ -251,6 +254,15 @@ export function devflowScenarios({ exe, verbose, timeoutMs }) {
             }
             server += `; scripts: ${served.join(', ') || 'none in the document'}`;
           }
+          // The page itself: what it fetched and with what result, and whether it gets its scripts now.
+          const ask = script => {
+            const { stdout, stderr } = spawnSync(exeAbs, ['control', control, 'eval', script], { env: { ...process.env, ...devEnv }, encoding: 'utf8', timeout: 45000, windowsHide: true });
+            return (stdout || stderr || 'no answer').trim().slice(0, 3000);
+          };
+          ask(`window.refetched = []; for (const s of document.scripts) fetch(s.src).then(async r => refetched.push([s.src, r.status, (await r.text()).length]), e => refetched.push([s.src, String(e)]))`);
+          await new Promise(resolvePromise => { setTimeout(resolvePromise, 2000); });
+          server += `; the page: ${ask(`JSON.stringify({ state: document.readyState, at: performance.now(), scripts: [...document.scripts].map(s => [s.src, s.defer, s.type]),
+            resources: performance.getEntries().map(e => [e.entryType, e.name, e.startTime, e.responseEnd, e.responseStatus, e.transferSize]), refetched, body: document.body?.innerHTML.slice(0, 300) })`)}`;
           expect('alef-runtime dev serves the page through the runtime and shuts both down', false, `${error.message}; ${server}${tail}`);
         } finally {
           await dev.stop();
