@@ -28,6 +28,7 @@ servo-net-traits = "=0.9.0"
 servo-net = "=0.9.0"
 servo-embedder-traits = "=0.9.0"
 servo-base = "=0.9.0"
+servo-paint = "=0.9.0"
 rfd = "=0.17.2"
 
 # M0.3 spike (docs/stages/m0-spikes.md): off by default, enabled with --features spike-integration.

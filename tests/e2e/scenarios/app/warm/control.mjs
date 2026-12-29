@@ -2,7 +2,7 @@
 // The `control` scenario: an application started with `--control <NAME>` is driven by the separate
 // `alef control <NAME> …` processes - input, scripts, pictures, the log - and nothing else answers.
 import { execFile } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { join } from 'node:path';
 
@@ -47,10 +47,16 @@ export function controlScenarios({ exe, verbose, timeoutMs }) {
       const control = (...args) => run(['control', name, ...args]);
       const site = prepareSite('control', 'dev', { replacements: { ID: 'org.alef.e2e.control' } });
       for (const [file, text] of [['index.html', PAGE], ['page.css', CSS], ['page.js', SCRIPT]]) writeFileSync(join(site, 'dist', file), text);
-      const running = startApp({ exe, args: ['run', site, '--control', name], verbose, env });
+      let running = startApp({ exe, args: ['run', site, '--control', name], verbose, env });
       try {
         const ready = await control('wait', 'body[data-ready]', '--timeout', String(Math.min(timeoutMs, 50000)));
         expect('the page is waited for', ready.ok, ready.err);
+
+        const pictured = async file => {
+          const shot = await control('screenshot', join(dir, file));
+          return shot.ok ? readFileSync(join(dir, file)) : shot.err;
+        };
+        const fresh = await pictured('built.png');
 
         const second = await run(['run', site, '--control', name], { ALEF_E2E: '1' });
         expect('a second application cannot take the name', !second.ok && second.err.includes('CONTROL_UNAVAILABLE'), JSON.stringify(second));
@@ -106,6 +112,20 @@ export function controlScenarios({ exe, verbose, timeoutMs }) {
         expect('the application ends', exit?.code === 0, JSON.stringify(exit));
         const after = await control('tree');
         expect('nobody answers afterwards', !after.ok && after.err.includes('no application answers'), JSON.stringify(after));
+
+        // The shaders of the first run are kept: the next one builds none and draws the same.
+        const shaders = join(env.ALEF_HOME, 'cache', 'shaders');
+        const kept = () => (existsSync(shaders) ? readdirSync(shaders).map(file => [file, statSync(join(shaders, file)).size, statSync(join(shaders, file)).mtimeMs].join()) : []);
+        const before = kept();
+        // Mesa and macOS may offer no program binaries; ANGLE and the drivers of Windows do.
+        if (process.platform === 'win32') expect('the linked shaders are saved', before.length === 1 && /^[0-9a-f]{16}\.bin,/.test(before[0]), before.join('; '));
+        running = startApp({ exe, args: ['run', site, '--control', name], verbose, env });
+        const again = await control('wait', 'body[data-ready]', '--timeout', String(Math.min(timeoutMs, 50000)));
+        const saved = await pictured('saved.png');
+        expect('saved shaders draw the same picture', again.ok && Buffer.isBuffer(fresh) && Buffer.isBuffer(saved) && fresh.equals(saved), `${again.err} ${String(fresh).slice(0, 80)} ${String(saved).slice(0, 80)}`);
+        await control('close');
+        await running.waitForExit(timeoutMs);
+        expect('saved shaders are not built again', kept().join('; ') === before.join('; '), `${before.join('; ')} -> ${kept().join('; ')}`);
       } finally {
         running.stop();
         await running.waitForExit(15000);

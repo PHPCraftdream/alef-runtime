@@ -23,6 +23,7 @@
 - `ef343c2` ввёл патч servo-paint-api; **патч снят при переходе на 0.9.0**: upstream 0.9.0 сам делает GL-контекст current до загрузки функций (`rendering_context.rs`, с уничтожением контекста при ошибке). Остальные отличия старой копии (замена `ref`/`ref mut`, удаление `Cargo.lock`) исправлениями не были, причина их не восстановлена, они не перенесены.
 - `e95520b`: Windows-патч winit — packed signed coordinates для `WM_NCLBUTTONDOWN`, тест отрицательных координат; maximized state из HWND; синхронизация cached flags; `dragging` устанавливается при `WM_ENTERSIZEMOVE`, а не по намерению начать drag. Сброс в `WM_EXITSIZEMOVE` уже был в оригинале: это не дополнительный изменённый участок. Источники: diff, README и `RESIZE-INVESTIGATION.md`.
 - `0d308f4`: servo-paint ждёт display list корневого pipeline для нового viewport и не принимает старые WebRender-кадры за готовый resize. Состояние принадлежит конкретному Painter; допуск размера ±1 px, таймаут 250 мс, добавлен модуль с тестами. `[workspace]` в его `Cargo.toml` изолирует path-крейт от workspace хоста. Источники: diff, комментарий манифеста, `RESIZE-INVESTIGATION.md`, `docs/stages/m0-results/multiwindow.md`. Это происхождение патча, **не новое подтверждение плавности resize**; расследование отмечает необходимость визуальной проверки.
+- servo-paint `program_cache.rs`: программы шейдеров, собранные драйвером, хранятся в файле между запусками (`ProgramCache` WebRender, как в Firefox). Замер на Intel UHD Graphics с настоящими шейдерами первого кадра (9 штук): сборка 60 мс, при пустом кэше драйвера 417 мс, загрузка готовых 4 мс. Файл свой у каждого драйвера и его версии, с контрольной суммой; папку задаёт хост (`keep_programs_in`), без неё ничего не сохраняется. Папка должна быть недоступна страницам: её содержимое получает видеодрайвер.
 - `c103929`: surfman WGL helper `SurfmanFalseWindow` больше не имеет `WS_VISIBLE`, чтобы не мигать при запуске. Но копия одновременно не содержит 44 опубликованных файла (включая metadata): workflow, gitignore и Android-пример с Gradle wrapper, ресурсами и тестами. История введения копии фиксирует их отсутствие, но не объясняет удаление: **причина не восстановлена**. Это не «только двухстрочный патч» на уровне всего архива.
 - surfman `declare_surfman!` ничего не экспортирует: экспорт `NvOptimusEnablement`/`AmdPowerXpressRequestHighPerformance` отдавал окну дискретную видеокарту ноутбука. Замер на ноутбуке с NVIDIA и Intel (холодный старт, release): контекст окна 452–531 мс с флагами и 119–125 мс без них. Выбор карты оставлен системе и настройкам пользователя.
 - `652f95c`: surfman X11 считал пользователей общего EGLDisplay (закрытие одного окна ломало контексты остальных, `BadDisplay` в Linux CI). **Снято при переходе на surfman 0.14.0**: соединение, созданное из чужого X11 display (`from_display_handle`, так подключаются окна), больше не владеет EGLDisplay и не вызывает Terminate (upstream-тест `test_from_x11_display`). Соединение `Connection::new` владеет собственным X11 display и своим EGLDisplay.
@@ -514,8 +515,8 @@
           "status": "changed",
           "tracked": true,
           "source": "diff; комментарий Cargo.toml; git 0d308f4",
-          "reason": "Изолировать path-крейт от workspace хоста через [workspace].",
-          "normalizedSha256": "0eff706718bd48c2fa4487e914c2283aca83c8168b3b6871da31f61daeab94c4"
+          "reason": "Изолировать path-крейт от workspace хоста через [workspace]; postcard и возможность serialize_program крейта webrender для program_cache.",
+          "normalizedSha256": "8856b9afc2b1aeabb6ae6dddd717d9592775b93c9f632db2cf915a7e84e7c3ae"
         },
         {
           "path": "LICENSE-MPL",
@@ -530,16 +531,24 @@
           "status": "changed",
           "tracked": true,
           "source": "diff; git 0d308f4; RESIZE-INVESTIGATION.md",
-          "reason": "Подключить модуль resize_wait.",
-          "normalizedSha256": "0383aa855132f90b492da8fbafff43444553e140d2397f78d9e99016b9b4e11c"
+          "reason": "Подключить модули resize_wait и program_cache.",
+          "normalizedSha256": "5e0a6be3eea73c26430968b104af2c0a4a1404b784307fc75e8989e602dd212d"
         },
         {
           "path": "painter.rs",
           "status": "changed",
           "tracked": true,
           "source": "diff; git 0d308f4; RESIZE-INVESTIGATION.md",
-          "reason": "Ожидать root display list нового размера и не уведомлять готовность старых resize-кадров; состояние per Painter.",
-          "normalizedSha256": "0c91f851d494207d1a08fd1d89ec7716ccab45c6858385e2bea75cd5479d4683"
+          "reason": "Ожидать root display list нового размера и не уведомлять готовность старых resize-кадров; состояние per Painter; передать WebRender сохранённые программы шейдеров.",
+          "normalizedSha256": "e296f70a1acb9bd994b6f5d99b675b67b33f664182ec7fa07265eef8d192e5dd"
+        },
+        {
+          "path": "program_cache.rs",
+          "status": "added",
+          "tracked": true,
+          "source": "добавленный файл; замер сборки и загрузки шейдеров WebRender",
+          "reason": "Хранить собранные драйвером программы шейдеров между запусками: первый кадр не ждёт их сборки.",
+          "normalizedSha256": "1dc2d4bb840bc17ef91c31000edaafb41acec04b85c9cfa36962279922e4b223"
         },
         {
           "path": "resize_wait.rs",
@@ -604,7 +613,7 @@ Summary: невидимое WGL helper window; upstream 0.14.0. Rebase: пров
 
 ### servo-paint
 
-Summary: per-Painter resize wait, root display list, timeout 250 мс, workspace isolation и текст MPL; upstream 0.9.0. Rebase: согласовать Painter API с upstream, перенести resize_wait и подключения, отдельно проверить resize визуально; пересмотреть workspace и лицензионные добавления, обновить nested lock pins.
+Summary: per-Painter resize wait, root display list, timeout 250 мс, файл программ шейдеров, workspace isolation и текст MPL; upstream 0.9.0. Rebase: согласовать Painter API с upstream, перенести resize_wait, program_cache и подключения, отдельно проверить resize визуально; пересмотреть workspace и лицензионные добавления, обновить nested lock pins.
 
 ### Общий порядок обновления
 
