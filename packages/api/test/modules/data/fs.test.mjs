@@ -279,6 +279,19 @@ test('readDirStream yields the entries of every batch and watch yields the event
   assert.deepEqual(runtime.argsOf(runtime.calls('fs.watch').at(-1)), { path: '/d', recursive: true });
 });
 
+test('search sends the query and yields the frames of the stream', async () => {
+  replies.set('fs.search', { json: { stream: 47 } });
+  const frames = [
+    { hits: [{ entry: { name: 'a', path: '/d/a', kind: 'file', size: 1 }, line: 2, text: 'x' }], scanned: 3, skipped: 0, truncated: false },
+    { hits: [], scanned: 9, skipped: 1, truncated: false },
+  ];
+  streams.set(47, { chunks: [join(...frames.map(jsonFrame), endFrame())] });
+  const seen = [];
+  for await (const frame of fs.search('/d', { content: { text: 'x' }, hidden: true })) seen.push(frame);
+  assert.deepEqual(seen, frames);
+  assert.deepEqual(runtime.argsOf(runtime.calls('fs.search').at(-1)), { path: '/d', content: { text: 'x' }, hidden: true });
+});
+
 test('leaving a watch early closes its stream', async () => {
   replies.set('fs.watch', { json: { stream: 43 } });
   streams.set(43, { chunks: [join(jsonFrame({ kind: 'modify', path: '/d/x' }), jsonFrame({ kind: 'modify', path: '/d/y' }))] });

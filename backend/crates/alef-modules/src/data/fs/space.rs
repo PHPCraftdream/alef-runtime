@@ -121,6 +121,29 @@ impl Space {
 }
 
 impl Space {
+    /// The check of [`Space::place`] for reading the places a walk meets, made on the thread that
+    /// walks; `None` for what is refused.
+    pub(in crate::data) fn gate(
+        &self,
+        ctx: &CallContext,
+    ) -> impl Fn(&Path) -> Option<Place> + Send + Sync + 'static {
+        let permissions = ctx.permissions.clone();
+        let grants = ctx.grants();
+        let shadow = self.shadow.clone();
+        move |path| {
+            let (permission, reach) = (Permission::FsRead, Reach::Through);
+            Self::place_sync(
+                &shadow,
+                &permissions,
+                &grants,
+                permission,
+                path.to_str()?,
+                reach,
+            )
+            .ok()
+        }
+    }
+
     /// The synchronous core of [`Space::place`]: authorize, and resolve the stand-in.
     fn place_sync(
         shadow_root: &Path,

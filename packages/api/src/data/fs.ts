@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import type { DirEntry, FileStat, TransferProgress, Volume, VolumeEvent, WatchEvent } from '../../types/index.ts';
+import type { DirEntry, FileStat, SearchFrame, TransferProgress, Volume, VolumeEvent, WatchEvent } from '../../types/index.ts';
 import { openReadable, openWritable, type Readable, type Writable } from '../core/stream.ts';
 import { call } from '../core/transport.ts';
 import type { Cancelable } from '../core/events.ts';
@@ -28,6 +28,36 @@ export interface StreamOptions {
 export interface ReadStreamOptions extends StreamOptions {
   /** How many bytes the stream gives; to the end of the file when absent. */
   length?: number;
+}
+
+/** What a name or the content must hold. */
+export interface SearchPattern {
+  text: string;
+  /**
+   * `text` (the default) as it is; `mask` with `*` and `?` (a name is matched whole, `;` parts several
+   * masks); `regex`, a regular expression of the Rust `regex` syntax.
+   */
+  kind?: 'text' | 'mask' | 'regex';
+  caseSensitive?: boolean;
+}
+
+/** Milliseconds since the Unix epoch, ends included; an absent end is open. */
+export interface TimeSpan {
+  from?: number;
+  to?: number;
+}
+
+export interface SearchOptions extends Cancelable {
+  name?: SearchPattern;
+  /** Looks into files (64 MiB at most; UTF-8 or UTF-16 with a mark) line by line; binary ones hold nothing. */
+  content?: SearchPattern;
+  modified?: TimeSpan;
+  created?: TimeSpan;
+  accessed?: TimeSpan;
+  /** Find hidden entries and walk hidden folders. */
+  hidden?: boolean;
+  /** End when so much is found: 10 000 when absent, 100 000 at most. */
+  limit?: number;
 }
 
 export interface WatchOptions extends Cancelable {
@@ -280,6 +310,20 @@ export const fs = {
     const { stream } = await call<{ stream: number }>('fs.readDirStream', { path }, options);
     for await (const frame of await openReadable(stream, options)) {
       if (frame.kind === 'json') yield* frame.value as DirEntry[];
+    }
+  },
+
+  /**
+   * Searches the folder `path` and everything below it, on several threads; links are not followed.
+   * Frames come about ten times a second, with what was found since the last one (in no particular
+   * order) and how much was looked at. Only what the application may read is seen. Leaving the loop
+   * or aborting `signal` ends the search.
+   */
+  search: async function* (path: string, options: SearchOptions = {}): AsyncGenerator<SearchFrame> {
+    const { signal, ...query } = options;
+    const { stream } = await call<{ stream: number }>('fs.search', { path, ...query }, { signal });
+    for await (const frame of await openReadable(stream, { signal })) {
+      if (frame.kind === 'json') yield frame.value as SearchFrame;
     }
   },
 

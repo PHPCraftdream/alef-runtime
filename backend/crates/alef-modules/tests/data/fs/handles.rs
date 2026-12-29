@@ -528,6 +528,47 @@ async fn a_big_folder_comes_in_batches_and_a_missing_one_is_told_at_once() {
     assert_eq!(error.code, ErrorCode::NotADirectory);
 }
 
+#[tokio::test]
+async fn a_search_streams_the_matching_files_and_lines() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = fixture_in(directory.path(), Decision::Allow).await;
+    std::fs::create_dir(directory.path().join("inner")).unwrap();
+    std::fs::write(
+        directory.path().join("inner/note.txt"),
+        "one\na needle here\n",
+    )
+    .unwrap();
+    std::fs::write(directory.path().join("other.txt"), "nothing\n").unwrap();
+    let mut args = at(directory.path());
+    args["name"] = json!({ "text": "*.txt", "kind": "mask" });
+    args["content"] = json!({ "text": "needle" });
+    let opened = app.call("fs.search", args).await.unwrap();
+    let session = app.session();
+    let mut reader = session.streams().reader(stream_of(&opened)).unwrap();
+    let mut hits = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), reader.next_frame())
+            .await
+            .expect("the stream stalled")
+        {
+            Some(Frame::Json(frame)) => {
+                hits.extend(frame["hits"].as_array().unwrap().iter().cloned());
+            }
+            Some(Frame::End) | None => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["entry"]["name"], "note.txt");
+    assert_eq!(hits[0]["line"], 2);
+    assert_eq!(hits[0]["text"], "a needle here");
+
+    let mut args = at(&directory.path().join("nothing"));
+    args["name"] = json!({ "text": "x" });
+    let error = app.call("fs.search", args).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::NotFound);
+}
+
 /// The kinds and paths of the events of a stream, until `until` says it has seen enough.
 async fn events(
     app: &Fixture,

@@ -54,6 +54,38 @@ pub struct DirEntry {
     pub readonly: bool,
 }
 
+/// One thing `fs.search` found.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "modules.ts")]
+pub struct SearchHit {
+    pub entry: DirEntry,
+    /// The number of the matching line, from 1; only when the content was searched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub line: Option<u32>,
+    /// The part of that line around the match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub text: Option<String>,
+}
+
+/// One frame of the stream of `fs.search`: what was found since the last one, and how far it is.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "modules.ts")]
+pub struct SearchFrame {
+    pub hits: Vec<SearchHit>,
+    /// Entries looked at since the search began.
+    #[ts(type = "number")]
+    pub scanned: u64,
+    /// Folders and files that could not be looked into.
+    #[ts(type = "number")]
+    pub skipped: u64,
+    /// The search ended at its limit: there may be more.
+    pub truncated: bool,
+}
+
 /// How far `fs.copy` or `fs.rename` to another disk is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]

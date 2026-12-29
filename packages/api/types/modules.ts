@@ -109,6 +109,36 @@ export type Role = { id: string, title: string, description: string,
   capabilities: Array<string>, };
 
 /**
+ * One frame of the stream of `fs.search`: what was found since the last one, and how far it is.
+ */
+export type SearchFrame = { hits: Array<SearchHit>,
+  /**
+   * Entries looked at since the search began.
+   */
+  scanned: number,
+  /**
+   * Folders and files that could not be looked into.
+   */
+  skipped: number,
+  /**
+   * The search ended at its limit: there may be more.
+   */
+  truncated: boolean, };
+
+/**
+ * One thing `fs.search` found.
+ */
+export type SearchHit = { entry: DirEntry,
+  /**
+   * The number of the matching line, from 1; only when the content was searched.
+   */
+  line?: number,
+  /**
+   * The part of that line around the match.
+   */
+  text?: string, };
+
+/**
  * How far `fs.copy` or `fs.rename` to another disk is.
  */
 export type TransferProgress = { bytes: number, totalBytes: number,
