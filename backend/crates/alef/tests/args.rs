@@ -167,6 +167,7 @@ fn app_and_dev_url_are_read() {
             trust_key: None,
             allow_unsigned: false,
             no_prompt: false,
+            control: None,
             launch_window: false,
             positional: false,
         })
@@ -182,6 +183,7 @@ fn app_and_dev_url_are_read() {
             trust_key: None,
             allow_unsigned: false,
             no_prompt: false,
+            control: None,
             launch_window: false,
             positional: false,
         })
@@ -393,6 +395,7 @@ fn options_of_the_other_source_are_refused_by_check() {
         trust_key: Some("aabb".to_owned()),
         allow_unsigned: true,
         no_prompt: false,
+        control: None,
         launch_window: false,
         positional: false,
     };

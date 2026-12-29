@@ -19,6 +19,7 @@ use alef_launch::{
     consent::{
         ai_folder, identity_of, runtime_home, shadow_folder, store, watch, Asker, WATCH_EVERY,
     },
+    control::{log::page_log, server::ControlServer},
     plan::{
         application_base_dirs, launch_timeout_from_environment, load_manifest, make_package_plan,
         make_plan, package_path_vars, path_vars, Plan,
@@ -44,6 +45,7 @@ pub(crate) struct Run {
     app_args: Vec<OsString>,
     grant: Option<Decision>,
     no_prompt: bool,
+    control: Option<String>,
     launch_window: bool,
     plan: Plan,
     vars: PathVars,
@@ -123,6 +125,8 @@ pub(crate) struct PreparedApp {
     pub(crate) signal_task: tokio::task::JoinHandle<()>,
     pub(crate) handle: alef_runtime::RuntimeHandle,
     pub(crate) process_args: Vec<OsString>,
+    /// `--control`: closed after the event loop.
+    pub(crate) control: Option<ControlServer>,
 }
 
 /// The directory source: development, exactly as before packages existed.
@@ -137,6 +141,7 @@ pub(crate) async fn run_directory(
         app_args,
         grant,
         no_prompt,
+        control,
         launch_window,
         ..
     } = launch;
@@ -164,6 +169,7 @@ pub(crate) async fn run_directory(
         app_args,
         grant,
         no_prompt,
+        control,
         launch_window,
         plan,
         vars,
@@ -187,6 +193,7 @@ pub(crate) async fn run_package(
         app_args,
         grant,
         no_prompt,
+        control,
         trust_key,
         allow_unsigned,
         launch_window,
@@ -243,6 +250,7 @@ pub(crate) async fn run_package(
         app_args,
         grant,
         no_prompt,
+        control,
         launch_window,
         plan,
         vars,
@@ -274,6 +282,7 @@ pub(crate) async fn prepare_app(run: Run) -> Result<Result<PreparedApp, u8>, Fai
         app_args,
         grant,
         no_prompt,
+        control,
         launch_window,
         plan,
         vars,
@@ -446,6 +455,11 @@ pub(crate) async fn prepare_app(run: Run) -> Result<Result<PreparedApp, u8>, Fai
         launch: launch_state.clone(),
     };
     let console = context.console.clone();
+    let app_data = context.paths.app_data.clone();
+    // A log that cannot be opened must not keep the application from starting.
+    let page_log = page_log(&app_data, control.is_some())
+        .map_err(|error| eprintln!("alef: the page console is not logged: {error}"))
+        .ok();
     alef_modules::data::log::install_panic_hook(&context)?;
 
     install_tls()?;
@@ -498,6 +512,15 @@ pub(crate) async fn prepare_app(run: Run) -> Result<Result<PreparedApp, u8>, Fai
         eprintln!("ALEF_MODE windowless console={}", plan.manifest.console);
     }
     let handle = bridge.handle();
+    let control = control
+        .map(|name| {
+            let base = super::warm::endpoint::session_base();
+            let runtime = tokio::runtime::Handle::current();
+            ControlServer::start(&base, &name, handle.clone(), runtime, &app_data).map_err(
+                |error| Failure::Runtime(format!("CONTROL_UNAVAILABLE: --control {name}: {error}")),
+            )
+        })
+        .transpose()?;
     // A signal asks the application to end as `app.quit` does; a second one ends it.
     let signal_task = tokio::spawn(end_on_signals(termination, handle.clone()));
     let options = WindowOptions {
@@ -505,6 +528,8 @@ pub(crate) async fn prepare_app(run: Run) -> Result<Result<PreparedApp, u8>, Fai
         profile_dir: Some(servo_profile),
         devtools_port,
         app_id: plan.manifest.id.clone(),
+        controlled: control.is_some(),
+        page_log,
         ..WindowOptions::new(plan.manifest.name.clone(), icon).remembering_windows_in(window_state)
     };
     Ok(Ok(PreparedApp {
@@ -516,6 +541,7 @@ pub(crate) async fn prepare_app(run: Run) -> Result<Result<PreparedApp, u8>, Fai
         signal_task,
         handle,
         process_args,
+        control,
     }))
 }
 
@@ -530,14 +556,16 @@ pub(crate) fn cold_loop(app: PreparedApp) -> (Result<(), Box<dyn std::error::Err
         signal_task,
         handle,
         process_args,
+        control,
     } = app;
     let result = if windowless {
         // No window: the entry document runs in a hidden WebView.
         launch_state.load_started();
-        alef_runtime::run_headless(&mut bridge)
+        alef_runtime::run_headless(&mut bridge, options.page_log)
     } else {
         alef_runtime::run(&mut bridge, options)
     };
+    drop(control);
     (
         result,
         AppFinish {

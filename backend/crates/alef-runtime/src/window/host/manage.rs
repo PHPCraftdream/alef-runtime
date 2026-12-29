@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use alef_core::{
     registry::window::{geometry, Rect, UiCall, WindowCall, WindowOp},
-    security::window::{WindowDef, WindowPosition},
+    security::window::{Length, WindowDef, WindowPosition},
 };
 use euclid::Scale;
 use serde_json::Value;
@@ -21,9 +21,10 @@ use winit::window::Window;
 use super::displays::{physical_size, Displays};
 use super::events;
 use super::ops::io_error;
-use crate::ui::{event_json, UiRequest};
+use crate::ui::{event_json, UiReply, UiRequest};
 use crate::window::delegate::Delegate;
 use crate::window::input::clipboard::ClipboardKeys;
+use crate::window::input::control::ControlCall;
 use crate::window::platform;
 use crate::window::state::{capture_info, PendingClose, Pretended, State};
 use crate::window::App;
@@ -224,7 +225,12 @@ impl App {
                     self.handle.set_theme(theme);
                 }
             }
-            let rendering = crate::window::state::rendering::new(event_loop, &window, self.quiet)?;
+            let rendering = crate::window::state::rendering::new(
+                event_loop,
+                &window,
+                self.quiet,
+                self.controlled,
+            )?;
             rendering.make_current().map_err(|error| {
                 io::Error::other(format!("Cannot activate Servo graphics context: {error:?}"))
             })?;
@@ -289,6 +295,7 @@ impl App {
             frame_ready: frame_ready.clone(),
             content_frame: content_frame.clone(),
             clipboard_keys: clipboard_keys.clone(),
+            page_log: self.page_log.clone(),
         });
         // Per-document WebCrypto policy: substitution or RSA timing mitigation.
         let manager = UserContentManager::new(&servo);
@@ -721,6 +728,14 @@ impl App {
                     self.raise_windows();
                     continue;
                 }
+                UiRequest::Control {
+                    window,
+                    call,
+                    reply,
+                } => {
+                    self.control(event_loop, window.as_deref(), call, reply);
+                    continue;
+                }
                 #[cfg(feature = "e2e")]
                 UiRequest::Drop {
                     window,
@@ -746,6 +761,42 @@ impl App {
             }
             let result = self.handle_request(event_loop, caller, call);
             reply.finish(result);
+        }
+    }
+
+    /// A call from outside (`--control`) for the window `label`, or the first one.
+    fn control(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        label: Option<&str>,
+        call: ControlCall,
+        reply: UiReply,
+    ) {
+        let index = match (label, self.windows.is_empty()) {
+            (Some(label), _) => self.find(0, Some(label)),
+            (None, false) => Ok(0),
+            (None, true) => Err(not_found("There is no open window".to_owned())),
+        };
+        let index = match index {
+            Ok(index) => index,
+            Err(error) => return reply.finish(Err(error)),
+        };
+        match call {
+            ControlCall::Windows => {
+                reply.finish(self.handle_request(event_loop, 0, UiCall::Windows));
+            }
+            ControlCall::Close => {
+                self.request_close(event_loop, index);
+                reply.finish(Ok(Value::Null));
+            }
+            ControlCall::Resize { width, height } => {
+                let size = WindowOp::SetSize {
+                    width: Length::Px(width),
+                    height: Length::Px(height),
+                };
+                reply.finish(self.windows[index].apply(size));
+            }
+            call => self.windows[index].control(call, reply, &self.runtime),
         }
     }
 

@@ -6,6 +6,7 @@ pub(crate) mod integration;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use alef_core::registry::{
     host::{Host, HostFuture, Theme},
@@ -18,11 +19,14 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use winit::event_loop::EventLoopProxy;
 
 use crate::bridge::EventBus;
+use crate::window::ControlCall;
 
 pub(crate) const WINDOW_STATE_EVENT: &str = "runtime.window.state";
 const THEME_EVENT: &str = "os.theme-changed";
 const UI_CAPACITY: usize = 64;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
+/// How long a call of the outside control may take (a picture waits for the page to load).
+const CONTROL_LIMIT: Duration = Duration::from_secs(30);
 /// `HostState::quit` before anyone asked to quit.
 const NO_QUIT: i64 = -1;
 
@@ -94,6 +98,12 @@ pub(crate) enum UiRequest {
     Drop {
         window: u64,
         paths: Vec<std::path::PathBuf>,
+        reply: UiReply,
+    },
+    /// A call of the outside control (`--control`) for the window with this label, or the first.
+    Control {
+        window: Option<String>,
+        call: ControlCall,
         reply: UiReply,
     },
     /// Raise the window(s) from another process (singleton re-launch).
@@ -265,6 +275,32 @@ impl RuntimeHandle {
             })
         })
         .await
+    }
+
+    /// Drives a window from outside (`--control`); waits for the window to exist.
+    pub async fn control(&self, window: Option<String>, call: ControlCall) -> io::Result<Value> {
+        let work = async {
+            if !self.host.windowless.load(Ordering::SeqCst) {
+                let mut proxy = self.proxy.subscribe();
+                drop(
+                    proxy
+                        .wait_for(Option::is_some)
+                        .await
+                        .map_err(io::Error::other)?,
+                );
+            }
+            self.request(move |reply| {
+                Ok(UiRequest::Control {
+                    window,
+                    call,
+                    reply,
+                })
+            })
+            .await
+        };
+        tokio::time::timeout(CONTROL_LIMIT, work)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "The window did not answer"))?
     }
 
     /// The legacy `window.apply` of a document in `caller`.

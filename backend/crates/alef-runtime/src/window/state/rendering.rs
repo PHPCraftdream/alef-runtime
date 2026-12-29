@@ -17,7 +17,6 @@ fn software_enabled(quiet: bool) -> bool {
         )
 }
 
-#[cfg(feature = "e2e")]
 fn dispatch<T>(
     software: bool,
     size: winit::dpi::PhysicalSize<u32>,
@@ -31,43 +30,42 @@ fn dispatch<T>(
     }
 }
 
+/// `controlled`: drawn in memory, for a window that is driven from outside and never shown.
 pub(in crate::window) fn new(
     event_loop: &ActiveEventLoop,
     window: &Window,
     _quiet: bool,
+    controlled: bool,
 ) -> io::Result<Rc<dyn RenderingContext>> {
-    let size = window.inner_size();
-    let native = |size| -> io::Result<Rc<dyn RenderingContext>> {
-        Ok(Rc::new(
-            WindowRenderingContext::new(
-                event_loop.display_handle().map_err(io::Error::other)?,
-                window.window_handle().map_err(io::Error::other)?,
-                size,
-            )
-            .map_err(|error| {
-                io::Error::other(format!("Cannot create Servo graphics context: {error:?}"))
-            })?,
-        ))
-    };
     #[cfg(feature = "e2e")]
-    {
-        dispatch(
-            software_enabled(_quiet),
-            size,
-            |size| {
-                Ok(
-                    Rc::new(servo::SoftwareRenderingContext::new(size).map_err(|error| {
-                        io::Error::other(format!(
-                            "Cannot create Servo software graphics context: {error:?}"
-                        ))
-                    })?) as Rc<dyn RenderingContext>,
-                )
-            },
-            native,
-        )
-    }
+    let software = controlled || software_enabled(_quiet);
     #[cfg(not(feature = "e2e"))]
-    native(size)
+    let software = controlled;
+    dispatch(
+        software,
+        window.inner_size(),
+        |size| -> io::Result<Rc<dyn RenderingContext>> {
+            Ok(Rc::new(
+                servo::SoftwareRenderingContext::new(size).map_err(|error| {
+                    io::Error::other(format!(
+                        "Cannot create Servo software graphics context: {error:?}"
+                    ))
+                })?,
+            ))
+        },
+        |size| -> io::Result<Rc<dyn RenderingContext>> {
+            Ok(Rc::new(
+                WindowRenderingContext::new(
+                    event_loop.display_handle().map_err(io::Error::other)?,
+                    window.window_handle().map_err(io::Error::other)?,
+                    size,
+                )
+                .map_err(|error| {
+                    io::Error::other(format!("Cannot create Servo graphics context: {error:?}"))
+                })?,
+            ))
+        },
+    )
 }
 
 #[cfg(all(test, feature = "e2e"))]

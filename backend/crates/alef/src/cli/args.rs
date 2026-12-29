@@ -25,6 +25,7 @@ alef apps [--json|--ui]\n\
 alef apps export <PATH|ID> <FILE.zip>\n\
 alef apps import <PATH|ID> <FILE.zip> [--confirm-red] [--json]\n\
 alef settings [--json|--ui]|set language <code>\n\
+alef control <NAME> <COMMAND>\n\
 alef broker [--no-tray]\n\
 alef warm status|start|stop|enable|disable [--json]\n\
 `run` and `--app` are the same launch: a directory runs as a development application,\n\
@@ -42,6 +43,8 @@ an existing file or directory always wins. Runs it: its alef.ktav manifest and a
   --allow-unsigned  run an unsigned package for this launch without asking\n\
   --no-prompt       never show the permission window: an application with rights you have not\n\
                     decided on does not start\n\
+  --control NAME    for debugging: the windows are never shown and `alef control NAME …` drives\n\
+                    them (clicks, keys, scripts, pictures); `alef control` prints its commands\n\
   --                everything after it is the command line of the application\n\
                     (parsed by the `arguments` of its manifest; `-- --help` prints its usage)\n\
 permissions: what you decided for an application. RIGHT is `permission` or `permission:scope`; targets are PATH or installed ID\n\
@@ -72,6 +75,8 @@ pub struct Launch {
     pub trust_key: Option<String>,
     /// `--allow-unsigned`: run an unsigned package without asking.
     pub allow_unsigned: bool,
+    /// `--control`: the name `alef control` drives this launch by; its windows are never shown.
+    pub control: Option<String>,
     /// Internal window-child selection; never an application option.
     pub launch_window: bool,
     /// The target came from the positional `run <ARG>` form: the only form where an
@@ -168,7 +173,7 @@ pub enum WarmCommand {
     Disable,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Command {
     /// `alef broker`: the constant per-user process with the tray, the IPC server and
     /// the pool of spare processes.
@@ -181,6 +186,8 @@ pub enum Command {
         spare_id: u64,
         endpoint: OsString,
     },
+    /// `alef control <NAME> …`: drives an application started with `--control <NAME>`.
+    Control(crate::control::args::ControlCommand),
     /// `alef warm ...`: status, start/stop of the broker, autostart on/off.
     Warm {
         command: WarmCommand,
@@ -598,6 +605,13 @@ pub fn parse_args(arguments: impl IntoIterator<Item = OsString>) -> Result<Comma
         arguments.next();
         return parse_warm(arguments).map_err(|e| format!("INVALID_ARGUMENT: {e}"));
     }
+    if arguments
+        .peek()
+        .is_some_and(|first| first.to_str() == Some("control"))
+    {
+        arguments.next();
+        return crate::control::args::parse(arguments).map(Command::Control);
+    }
     let mut after_run = false;
     if arguments
         .peek()
@@ -651,6 +665,7 @@ pub fn parse_args(arguments: impl IntoIterator<Item = OsString>) -> Result<Comma
     let mut trust_key = None;
     let mut allow_unsigned = false;
     let mut no_prompt = false;
+    let mut control = None;
     let mut launch_window = false;
     let mut positional = false;
     let mut app_args = Vec::new();
@@ -664,7 +679,7 @@ pub fn parse_args(arguments: impl IntoIterator<Item = OsString>) -> Result<Comma
             // comes after a URL is never an option of the runtime.
             Some(
                 flag @ ("--app" | "--dev-url" | "--devtools" | "--grant" | "--no-prompt"
-                | "--launch-mode" | "--trust-key" | "--allow-unsigned"),
+                | "--launch-mode" | "--trust-key" | "--allow-unsigned" | "--control"),
             ) if !app_args.is_empty() => {
                 return Err(format!("{flag} is not accepted after a URL"));
             }
@@ -717,6 +732,14 @@ pub fn parse_args(arguments: impl IntoIterator<Item = OsString>) -> Result<Comma
             }
             Some("--allow-unsigned") => allow_unsigned = true,
             Some("--no-prompt") => no_prompt = true,
+            Some("--control") if control.is_some() => {
+                return Err("--control is given twice".to_owned())
+            }
+            Some("--control") => {
+                let name = text_of(value(&mut arguments, "--control")?, "--control")?;
+                crate::control::check_name(&name)?;
+                control = Some(name);
+            }
             Some("--help" | "-h") => return Ok(Command::Help),
             Some(text)
                 if !text.starts_with('-')
@@ -758,6 +781,7 @@ pub fn parse_args(arguments: impl IntoIterator<Item = OsString>) -> Result<Comma
         trust_key,
         allow_unsigned,
         no_prompt,
+        control,
         launch_window,
         positional,
     }))

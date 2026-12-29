@@ -8,6 +8,8 @@ pub mod apps;
 pub mod args;
 pub mod consent;
 pub use consent::permissions;
+#[path = "../ui/control/mod.rs"]
+pub mod control;
 #[path = "runtimes/install/mod.rs"]
 pub mod install;
 pub mod relaunch;

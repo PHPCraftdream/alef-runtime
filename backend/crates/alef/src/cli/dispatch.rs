@@ -195,6 +195,15 @@ pub(crate) async fn launch(arguments: Vec<OsString>) -> Result<u8, Failure> {
             }
             return Ok(0);
         }
+        Command::Control(command) => {
+            let base = super::warm::endpoint::session_base();
+            let printed = alef_launch::control::client::run(&base, command)
+                .map_err(|error| Failure::Runtime(format!("CONTROL_FAILED: {error}")))?;
+            if !printed.is_empty() {
+                println!("{printed}");
+            }
+            return Ok(0);
+        }
         Command::Broker { no_tray } => {
             return super::warm::broker::run_broker(no_tray);
         }

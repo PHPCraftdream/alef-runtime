@@ -20,6 +20,7 @@ use alef_core::{
     session::session::SessionManager,
 };
 use delegate::Waker;
+pub use input::control::{ControlCall, PointerAction, PointerButton};
 use servo::protocol_handler::ProtocolRegistry;
 pub(crate) use state::timing;
 use state::State;
@@ -27,6 +28,30 @@ use tokio::sync::mpsc;
 use url::Url;
 use winit::event_loop::EventLoop;
 use winit::window::Icon;
+
+/// How serious a message of a page console is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl From<servo::ConsoleLogLevel> for PageLevel {
+    fn from(level: servo::ConsoleLogLevel) -> Self {
+        use servo::ConsoleLogLevel as Console;
+        match level {
+            Console::Debug | Console::Trace => Self::Debug,
+            Console::Warn => Self::Warn,
+            Console::Error => Self::Error,
+            _ => Self::Info,
+        }
+    }
+}
+
+/// Called on the UI thread: it must not wait.
+pub type PageLog = Arc<dyn Fn(PageLevel, String) + Send + Sync>;
 
 /// What the application opens at start.
 pub struct WindowOptions {
@@ -46,6 +71,11 @@ pub struct WindowOptions {
     pub devtools_port: Option<u16>,
     /// The package identity of the application, named in the DevTools consent dialog.
     pub app_id: String,
+    /// Driven from outside (`RuntimeHandle::control`): the windows are never shown and are drawn in
+    /// memory, so a picture does not depend on the screen or the video card.
+    pub controlled: bool,
+    /// Hears the console of the pages, their uncaught errors included.
+    pub page_log: Option<PageLog>,
 }
 
 impl WindowOptions {
@@ -58,6 +88,8 @@ impl WindowOptions {
             profile_dir: None,
             devtools_port: None,
             app_id: String::new(),
+            controlled: false,
+            page_log: None,
             windows: vec![WindowDef {
                 label: "main".to_owned(),
                 url: "/".to_owned(),
@@ -108,6 +140,9 @@ struct App {
     started: bool,
     /// End-to-end runs of `ALEF_E2E_QUIET=1`: windows are never shown (see `state::Pretended`).
     quiet: bool,
+    /// Driven from outside: drawn in memory (see `WindowOptions::controlled`).
+    controlled: bool,
+    page_log: Option<PageLog>,
     /// Last id given to a close request.
     next_close: u64,
     error: Option<io::Error>,
@@ -375,7 +410,9 @@ pub(in crate::window) fn app_from(
         waker: Waker(proxy, state::resize_wait::new_generation()),
         windows: Vec::new(),
         started: false,
-        quiet: quiet_enabled(),
+        quiet: quiet_enabled() || options.controlled,
+        controlled: options.controlled,
+        page_log: options.page_log,
         next_close: 0,
         error: None,
         handle,
