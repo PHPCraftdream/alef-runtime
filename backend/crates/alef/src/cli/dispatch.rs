@@ -9,7 +9,7 @@ use alef_launch::{
         window as trust_window,
     },
     args::{parse_args, Command, USAGE},
-    consent::store,
+    consent::{runtime_home, store},
     permissions, relaunch, runtimes,
 };
 use alef_runtime::mark;
@@ -60,6 +60,7 @@ pub(crate) fn install_tls() -> Result<(), Failure> {
 /// Runs the application; the result is the exit code the application asked for.
 pub(crate) async fn launch(arguments: Vec<OsString>) -> Result<u8, Failure> {
     let process_args = arguments.clone();
+    alef_runtime::keep_shaders_in(runtime_home().join("cache").join("shaders"));
     match parse_args(arguments).map_err(Failure::Usage)? {
         Command::Help => {
             println!("{USAGE}");

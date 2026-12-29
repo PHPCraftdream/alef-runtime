@@ -256,6 +256,7 @@ impl Painter {
                 allow_texture_swizzling: pref!(gfx_texture_swizzling_enabled),
                 enable_dithering: true,
                 clear_color,
+                cached_programs: crate::program_cache::open(&*webrender_gl),
                 upload_method,
                 workers,
                 size_of_op: Some(servo_allocator::usable_size),

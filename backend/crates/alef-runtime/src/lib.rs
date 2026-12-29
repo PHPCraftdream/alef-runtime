@@ -11,6 +11,8 @@ pub use bridge::{
     prepare_assets, AssetInput, Bridge, BridgeOptions, ModuleInstaller, PreparedAssets,
 };
 pub use headless::run_headless;
+/// Where the linked shaders of all windows are kept between runs; called before the first window.
+pub use paint::program_cache::keep_programs_in as keep_shaders_in;
 pub use store::Store;
 // The startup marks live under `window/state` to keep `src/` within its entry limit.
 pub mod timing {

@@ -2,9 +2,10 @@
 // The `control` scenario: an application started with `--control <NAME>` is driven by the separate
 // `alef control <NAME> …` processes - input, scripts, pictures, the log - and nothing else answers.
 import { execFile } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { join } from 'node:path';
+import { inflateSync } from 'node:zlib';
 
 import { prepareSite, startApp } from '../../../lib.mjs';
 
@@ -23,6 +24,42 @@ await api.call('log.info', { message: 'said by the application', fields: { step:
 document.body.dataset.ready = 'yes';
 setTimeout(() => { throw new Error('nobody caught this'); }, 0);
 `;
+
+/** The pixels of an 8-bit PNG without interlacing, the only kind the runtime writes. */
+function pixelsOf(png) {
+  const [width, height, channels] = [png.readUInt32BE(16), png.readUInt32BE(20), { 2: 3, 6: 4 }[png[25]]];
+  const parts = [];
+  for (let at = 8; at < png.length; at += 12 + png.readUInt32BE(at)) {
+    if (png.toString('latin1', at + 4, at + 8) === 'IDAT') parts.push(png.subarray(at + 8, at + 8 + png.readUInt32BE(at)));
+  }
+  const [raw, row] = [inflateSync(Buffer.concat(parts)), width * channels];
+  const out = Buffer.alloc(row * height);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (row + 1)];
+    for (let x = 0; x < row; x++) {
+      const [left, up, corner] = [x < channels ? 0 : out[y * row + x - channels], y ? out[(y - 1) * row + x] : 0, y && x >= channels ? out[(y - 1) * row + x - channels] : 0];
+      const [a, b, c] = [Math.abs(up - corner), Math.abs(left - corner), Math.abs(left + up - 2 * corner)];
+      out[y * row + x] = raw[y * (row + 1) + 1 + x] + [0, left, up, (left + up) >> 1, a <= b && a <= c ? left : b <= c ? up : corner][filter];
+    }
+  }
+  return { width, height, channels, out };
+}
+
+/** How far two pictures are from each other: how many pixels, where, and by how much at most. */
+export function pictureDifference(one, two) {
+  const [a, b] = [pixelsOf(one), pixelsOf(two)];
+  if (a.width !== b.width || a.height !== b.height || a.channels !== b.channels) return `sizes ${a.width}x${a.height}x${a.channels} and ${b.width}x${b.height}x${b.channels}`;
+  const found = new Map();
+  let most = 0;
+  a.out.forEach((value, at) => {
+    const by = Math.abs(value - b.out[at]);
+    if (by) found.set(Math.floor(at / a.channels), at);
+    most = Math.max(most, by);
+  });
+  const [xs, ys] = [[...found.keys()].map(at => at % a.width), [...found.keys()].map(at => Math.floor(at / a.width))];
+  const range = list => list.reduce(([low, high], value) => [Math.min(low, value), Math.max(high, value)], [Infinity, 0]).join('..');
+  return found.size ? `${found.size} pixels by up to ${most}, x ${range(xs)}, y ${range(ys)}` : 'none';
+}
 
 export function controlScenarios({ exe, verbose, timeoutMs }) {
   return {
@@ -47,10 +84,15 @@ export function controlScenarios({ exe, verbose, timeoutMs }) {
       const control = (...args) => run(['control', name, ...args]);
       const site = prepareSite('control', 'dev', { replacements: { ID: 'org.alef.e2e.control' } });
       for (const [file, text] of [['index.html', PAGE], ['page.css', CSS], ['page.js', SCRIPT]]) writeFileSync(join(site, 'dist', file), text);
-      const running = startApp({ exe, args: ['run', site, '--control', name], verbose, env });
+      let running = startApp({ exe, args: ['run', site, '--control', name], verbose, env });
       try {
         const ready = await control('wait', 'body[data-ready]', '--timeout', String(Math.min(timeoutMs, 50000)));
         expect('the page is waited for', ready.ok, ready.err);
+
+        const pictured = async file => {
+          const shot = await control('screenshot', join(dir, file));
+          return shot.ok ? readFileSync(join(dir, file)) : shot.err;
+        };
 
         const second = await run(['run', site, '--control', name], { ALEF_E2E: '1' });
         expect('a second application cannot take the name', !second.ok && second.err.includes('CONTROL_UNAVAILABLE'), JSON.stringify(second));
@@ -106,6 +148,31 @@ export function controlScenarios({ exe, verbose, timeoutMs }) {
         expect('the application ends', exit?.code === 0, JSON.stringify(exit));
         const after = await control('tree');
         expect('nobody answers afterwards', !after.ok && after.err.includes('no application answers'), JSON.stringify(after));
+
+        // The shaders of the first run are kept: the next one builds none and draws the same as one that does.
+        const shaders = join(env.ALEF_HOME, 'cache', 'shaders');
+        const kept = () => (existsSync(shaders) ? readdirSync(shaders).map(file => [file, statSync(join(shaders, file)).size, statSync(join(shaders, file)).mtimeMs].join()) : []);
+        const before = kept();
+        // Mesa and macOS may offer no program binaries; ANGLE and the drivers of Windows do.
+        if (process.platform === 'win32') expect('the linked shaders are saved', before.length === 1 && /^[0-9a-f]{16}\.bin,/.test(before[0]), before.join('; '));
+        const runAgain = async file => {
+          running = startApp({ exe, args: ['run', site, '--control', name], verbose, env });
+          const again = await control('wait', 'body[data-ready]', '--timeout', String(Math.min(timeoutMs, 50000)));
+          const seen = again.ok ? await pictured(file) : again.err;
+          await control('close');
+          await running.waitForExit(timeoutMs);
+          return seen;
+        };
+        const saved = await runAgain('saved.png');
+        const kept2 = kept();
+        // Never compared with the first run: a glyph that is not yet in the font cache of Windows is
+        // drawn a few pixels differently from the same glyph taken from that cache.
+        rmSync(shaders, { recursive: true, force: true });
+        const built = await runAgain('built.png');
+        const pictures = Buffer.isBuffer(built) && Buffer.isBuffer(saved);
+        expect('saved shaders draw the same picture', pictures && built.equals(saved),
+          pictures ? pictureDifference(built, saved) : `${String(built).slice(0, 200)} ${String(saved).slice(0, 200)}`);
+        expect('saved shaders are not built again', kept2.join('; ') === before.join('; '), `${before.join('; ')} -> ${kept2.join('; ')}`);
       } finally {
         running.stop();
         await running.waitForExit(15000);
