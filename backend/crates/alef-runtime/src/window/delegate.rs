@@ -5,6 +5,7 @@ use std::rc::{Rc, Weak};
 
 use super::input::clipboard::ClipboardKeys;
 use super::state::resize_wait::{self, WakeGeneration};
+use super::{PageLevel, PageLog};
 use crate::ui::Wake;
 use servo::{
     ConsoleLogLevel, EventLoopWaker, InputEventId, InputEventResult, LoadStatus, NavigationRequest,
@@ -37,6 +38,7 @@ pub(super) struct Delegate {
     /// A frame was announced after the page finished loading: the window has something to show.
     pub(super) content_frame: Rc<Cell<bool>>,
     pub(super) clipboard_keys: ClipboardKeys,
+    pub(super) page_log: Option<PageLog>,
 }
 
 impl WebViewDelegate for Delegate {
@@ -113,10 +115,16 @@ impl WebViewDelegate for Delegate {
 
     fn show_console_message(&self, _: WebView, level: ConsoleLogLevel, message: String) {
         eprintln!("Servo {level:?}: {message}");
+        if let Some(log) = &self.page_log {
+            log(level.into(), message);
+        }
     }
 
     fn notify_crashed(&self, _: WebView, reason: String, _: Option<String>) {
         eprintln!("Servo content crashed: {reason}");
+        if let Some(log) = &self.page_log {
+            log(PageLevel::Error, format!("The page crashed: {reason}"));
+        }
         if let Some(window) = self.window.upgrade() {
             window.set_title(&format!("{} — renderer crashed", self.title));
         }

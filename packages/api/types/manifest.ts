@@ -232,6 +232,11 @@ export type FsPermissions = {
   write: Array<string>, };
 
 /**
+ * The video card of an application on a machine with two of them.
+ */
+export type Gpu = "auto" | "performance" | "economy";
+
+/**
  * Pixels or a percentage of a screen (for example `"70%work"`). A number (px) or a string is accepted on input; serialized values are always strings.
  */
 export type Length = number | string;
@@ -274,6 +279,11 @@ export type Manifest = {
    * Selectable launch modes; empty or omitted preserves legacy startup.
    */
   modes?: Array<Mode>,
+  /**
+   * The video card the windows are drawn on (`auto` when omitted). Windows with an NVIDIA card
+   * beside the integrated one; elsewhere the system decides.
+   */
+  gpu?: Gpu,
   /**
    * Entry document for headless startup or mode selection (root-relative, `/` when omitted).
    * With windows, requires nonempty `modes`.

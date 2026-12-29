@@ -45,7 +45,7 @@ pub(in crate::window) fn prepare_hidden(
             .create_window(platform::window_attributes().with_visible(false))
             .map_err(io::Error::other)?,
     );
-    let rendering = super::rendering::new(event_loop, &window, quiet)?;
+    let rendering = super::rendering::new(event_loop, &window, quiet, false)?;
     rendering.make_current().map_err(|error| {
         io::Error::other(format!("Cannot activate Servo graphics context: {error:?}"))
     })?;

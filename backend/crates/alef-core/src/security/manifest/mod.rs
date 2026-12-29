@@ -294,6 +294,27 @@ pub enum Mode {
     Window,
 }
 
+/// The video card of an application on a machine with two of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "manifest.ts")]
+pub enum Gpu {
+    /// The system and the settings of the user decide; usually the integrated card.
+    #[default]
+    Auto,
+    /// The fast card, for games, 3D and heavy WebGL: a slower start and more power.
+    Performance,
+    /// The integrated card: the fastest start and the least power.
+    Economy,
+}
+
+impl Gpu {
+    /// Nothing is asked of the system.
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
 /// Updater configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
@@ -346,6 +367,11 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<Vec<Mode>>")]
     pub modes: Vec<Mode>,
+    /// The video card the windows are drawn on (`auto` when omitted). Windows with an NVIDIA card
+    /// beside the integrated one; elsewhere the system decides.
+    #[serde(default, skip_serializing_if = "Gpu::is_auto")]
+    #[ts(optional, as = "Option<Gpu>")]
+    pub gpu: Gpu,
     /// Entry document for headless startup or mode selection (root-relative, `/` when omitted).
     /// With windows, requires nonempty `modes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

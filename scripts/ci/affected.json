@@ -194,6 +194,18 @@
       "scenarios": ["package", "no-extract"]
     },
     {
+      "glob": "tests/e2e/scenarios/app/warm/control.mjs",
+      "scenarios": ["control"]
+    },
+    {
+      "glob": "backend/crates/alef/ui/control/**",
+      "scenarios": ["control"]
+    },
+    {
+      "glob": "backend/crates/alef-runtime/src/window/**",
+      "scenarios": ["control"]
+    },
+    {
       "glob": "tests/e2e/scenarios/app/devflow.mjs",
       "scenarios": [
         "devflow",

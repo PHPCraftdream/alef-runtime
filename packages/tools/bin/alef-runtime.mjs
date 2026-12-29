@@ -8,7 +8,7 @@ alef-runtime pack <dir> [--key <name> | --unsigned] [--out <file>] [--include <n
 alef-runtime verify <file>
 alef-runtime check [dir]
 alef-runtime build [dir] [--out <dir>]
-alef-runtime dev [dir] [--ready-timeout <ms>] [--devtools[=PORT]] [-- <runtime args>]
+alef-runtime dev [dir] [--ready-timeout <ms>] [--devtools[=PORT]] [--control <NAME>] [-- <runtime args>]
 alef-runtime fetch-runtime [--platform <win32-x64|darwin-arm64|darwin-x64|linux-x64>] [--runtime-version <semver>] [--cache <dir>] [--registry <url>]
 alef-runtime ${bundleUsage}
 --include: repeat or use commas for .git,node_modules,.alef-runtime;
@@ -105,9 +105,9 @@ async function main(args) {
       return true;
     });
     if (devtoolsSeen > 1) fail('--devtools is given twice');
-    const { positional, options } = argumentsFor(args, { 'ready-timeout': true });
+    const { positional, options } = argumentsFor(args, { 'ready-timeout': true, control: true });
     if (positional.length > 1) fail('Usage: dev [dir] [--ready-timeout <ms>] [-- <runtime args>]');
-    const devOptions = { stdio: 'inherit', appArgs, ...(devtools !== undefined ? { devtools } : {}) };
+    const devOptions = { stdio: 'inherit', appArgs, ...(devtools !== undefined ? { devtools } : {}), ...(options.control !== undefined ? { control: options.control } : {}) };
     if (options['ready-timeout'] !== undefined) {
       devOptions.readyTimeoutMs = Number(options['ready-timeout']);
       if (!Number.isSafeInteger(devOptions.readyTimeoutMs) || devOptions.readyTimeoutMs < 1) fail('--ready-timeout must be a positive integer');

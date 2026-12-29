@@ -69,6 +69,8 @@ fn should_try(launch: &Launch, warm_var: Option<&str>) -> bool {
     launch.positional
         && launch.devtools_port.is_none()
         && launch.dev_url.is_none()
+        // A spare's window is made for the screen.
+        && launch.control.is_none()
         && warm_var != Some("0")
         // A spare's window already exists as one that takes the focus.
         && std::env::var_os("ALEF_BACKGROUND").is_none_or(|value| value != "1")
@@ -124,6 +126,7 @@ mod tests {
             app_args: Vec::new(),
             grant: None,
             no_prompt: false,
+            control: None,
             trust_key: None,
             allow_unsigned: false,
             launch_window: false,
@@ -142,6 +145,9 @@ mod tests {
         let mut devtools = launch(true);
         devtools.devtools_port = Some(7000);
         assert!(!should_try(&devtools, None));
+        let mut controlled = launch(true);
+        controlled.control = Some("fm".to_owned());
+        assert!(!should_try(&controlled, None));
         let mut dev = launch(true);
         dev.dev_url = Some(url::Url::parse("http://127.0.0.1:3000/").unwrap());
         assert!(!should_try(&dev, None));

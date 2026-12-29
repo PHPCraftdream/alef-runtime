@@ -396,6 +396,9 @@ test('dev starts the server waits for the url then runs the runtime with exact a
   assert.deepEqual(await dev(dir, { alefBin: shim, devStdio: 'ignore', devtools: true }), { code: 0 });
   assert.deepEqual(JSON.parse(await readFile(log, 'utf8')),
     ['--app', await realpath(dir), '--dev-url', `http://127.0.0.1:${port}`, '--devtools']);
+  assert.deepEqual(await dev(dir, { alefBin: shim, devStdio: 'ignore', control: 'fm', appArgs: ['x'] }), { code: 0 });
+  assert.deepEqual(JSON.parse(await readFile(log, 'utf8')),
+    ['--app', await realpath(dir), '--dev-url', `http://127.0.0.1:${port}`, '--control', 'fm', '--', 'x']);
   await assertDead(await devPid(dir));
   assert.deepEqual(ownedPids(), []);
 }));

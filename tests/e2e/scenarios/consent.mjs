@@ -43,6 +43,8 @@ const dirHash = (root, { skipProfile = false } = {}) => {
     for (const entry of readdirSync(join(root, prefix), { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : 1)) {
       // The web profile of a running application changes by itself and is not part of an archive.
       if (skipProfile && prefix === '' && entry.name === 'servo') continue;
+      // Neither are the lock files (the log keeps one).
+      if (skipProfile && entry.name.endsWith('.lock')) continue;
       const relative = `${prefix}${entry.name}`;
       if (entry.isDirectory()) { walk(`${relative}/`); continue; }
       const bytes = readFileSync(join(root, relative));

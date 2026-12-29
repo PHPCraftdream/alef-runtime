@@ -20,6 +20,7 @@ use servo::{
 use url::Url;
 use winit::dpi::PhysicalSize;
 
+use crate::window::{PageLevel, PageLog};
 use crate::{Bridge, RuntimeHandle};
 
 /// How long the loop sleeps when nobody woke it: Servo asks for attention through the waker, a quit request
@@ -57,6 +58,7 @@ impl EventLoopWaker for Waker {
 }
 
 struct Delegate {
+    page_log: Option<PageLog>,
     entry_url: Url,
     handle: RuntimeHandle,
     crashed: Cell<bool>,
@@ -88,10 +90,16 @@ impl WebViewDelegate for Delegate {
 
     fn show_console_message(&self, _: WebView, level: ConsoleLogLevel, message: String) {
         eprintln!("Servo {level:?}: {message}");
+        if let Some(log) = &self.page_log {
+            log(level.into(), message);
+        }
     }
 
     fn notify_crashed(&self, _: WebView, reason: String, _: Option<String>) {
         eprintln!("Servo content crashed: {reason}");
+        if let Some(log) = &self.page_log {
+            log(PageLevel::Error, format!("The page crashed: {reason}"));
+        }
         // An application whose document is gone has nothing left to do.
         if !self.crashed.replace(true) {
             self.handle.quit(1);
@@ -100,7 +108,7 @@ impl WebViewDelegate for Delegate {
 }
 
 /// Runs the entry document of `bridge` in a hidden WebView until the application quits.
-pub fn run_headless(bridge: &mut Bridge) -> Result<(), Box<dyn Error>> {
+pub fn run_headless(bridge: &mut Bridge, page_log: Option<PageLog>) -> Result<(), Box<dyn Error>> {
     let rendering = Rc::new(
         SoftwareRenderingContext::new(PhysicalSize::new(1, 1)).map_err(|error| {
             io::Error::other(format!(
@@ -146,6 +154,7 @@ pub fn run_headless(bridge: &mut Bridge) -> Result<(), Box<dyn Error>> {
     ));
     let webcrypto = Rc::new(manager);
     let delegate = Rc::new(Delegate {
+        page_log,
         entry_url: bridge.entry_url.clone(),
         handle: handle.clone(),
         crashed: Cell::new(false),

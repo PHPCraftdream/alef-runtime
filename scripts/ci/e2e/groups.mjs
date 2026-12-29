@@ -18,7 +18,7 @@ export const E2E_GROUPS = [
   'consent,narrowing,ask,cancel,decisions',
   'apps-ui,settings-ui,window-singleton',
   'apps-data',
-  'app,quit,relaunch,instance,restore,autostart,deeplink,devflow,devtools',
+  'app,quit,relaunch,instance,restore,autostart,deeplink,devflow,devtools,control',
   'system,desktop,menu,context-menu,tray,shortcut,shortcut-denied,shortcut-substitute,cli,cli-substitute,cli-commands',
   'fs,fs-substitute,sqlite,sqlite-substitute,store,log,crypto,webcrypto,secrets,secrets-substitute,secrets-denied',
   'http,http-substitute,socket,socket-substitute,websocket,websocket-substitute,serve,serve-substitute,mcp,ai,ai-threat,media',

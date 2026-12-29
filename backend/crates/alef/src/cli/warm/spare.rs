@@ -225,6 +225,7 @@ fn run_assigned(
         signal_task,
         handle,
         process_args,
+        page_log_end,
         ..
     } = prepared;
     *shared.lock().expect("spare outcome") = Some(SpareOutcome::App(AppFinish {
@@ -235,6 +236,7 @@ fn run_assigned(
         signal_task,
         handle,
         process_args,
+        page_log_end,
     }));
     Ok(WarmAssignment { bridge, options })
 }

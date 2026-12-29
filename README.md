@@ -63,11 +63,30 @@ alef ai limits|log …
 alef trust <ЗАПРОС> <ОТВЕТ>
 alef runtime list|install|prune …
 alef warm status|start|stop|enable|disable [--json]
+alef control <ИМЯ> <КОМАНДА>
 ```
 
 `alef apps --ui` и `alef settings --ui` открывают окно один раз: повторный запуск поднимает уже открытое окно, а не создаёт новое (подробности — [docs/stages/m11-warm-start.md](docs/stages/m11-warm-start.md)).
 
 `run` принимает каталог разработки, файл `.alef` или id установленного приложения. Параметры запуска: `--dev-url` (документ с сервера разработки на 127.0.0.1), `--devtools[=PORT]` (локальная отладка Servo, только для каталога разработки), `--grant allow|substitute|deny`, `--trust-key`, `--allow-unsigned`, `--no-prompt`. Полный текст — `alef --help` и `backend/crates/alef/src/cli/args.rs`. `ALEF_BACKGROUND=1` открывает окна позади остальных и не забирает фокус (запуски из скриптов, пока за машиной работают); прогретый запасной при этом не берётся. `ALEF_TIMING=1` печатает в stderr метки фаз холодного запуска (`ALEF_TIMING <имя> <мс от старта>`); список вех — [docs/stages/m11-warm-start.md](docs/stages/m11-warm-start.md).
+
+**Управление приложением и его журнал (отладка).** `alef run <ПРИЛОЖЕНИЕ> --control <ИМЯ>` запускает приложение, окна которого не показываются и рисуются в памяти, а `alef control <ИМЯ> …` из другого процесса им управляет:
+
+```sh
+alef run my-app --control fm --grant allow      # в фоне
+alef control fm wait "text=Documents"           # дождаться элемента (или CSS-селектор)
+alef control fm click "text=Documents"          # click, move, drag, scroll; цель — X,Y, text=… или селектор
+alef control fm type "отчёт"; alef control fm key Ctrl+F
+alef control fm screenshot window.png
+alef control fm tree                            # что на странице: центр, размер, вид, имя
+alef control fm eval "document.title"
+alef control fm log --level error --limit 20
+alef control fm close
+```
+
+Канал локальный, доступен только этому пользователю, сетевого порта нет; кто им пользуется, действует с правами приложения. Чтобы не трогать свои настройки приложения, задайте `ALEF_APP_HOME` на отдельный каталог. Журнал — это `log.debug/info/warn/error` из `@alef-runtime/api`; предупреждения, ошибки и необработанные исключения страницы (`console.*`) попадают в него всегда, остальные сообщения консоли — только с `--control`. Он хранится в каталоге данных приложения (`logs/app.log` и четыре прежних файла по 1 МиБ, отчёты о падениях — в `crashes/`).
+
+**Видеокарта.** Поле `gpu` манифеста: `auto` (по умолчанию: решает система, обычно встроенная карта — самый быстрый запуск), `performance` (быстрая карта: игры, 3D, тяжёлый WebGL; окно появляется примерно на 0,3 с позже) или `economy` (встроенная, даже если для программы настроено иначе). Работает в Windows на машинах с картой NVIDIA рядом со встроенной; в остальных случаях решает система. Приложение с явным выбором запускается без прогретого запасного процесса.
 
 **Прогрев запуска** по умолчанию выключен; включается `alef warm enable` (автозапуск брокера + старт) или `alef warm start`, выключается `alef warm stop` (останавливает брокера и свободные запасные процессы, автозапуск не снимает) и `alef warm disable` (снимает запись автозапуска). Аварийное отключение на один запуск — `ALEF_WARM=0`, отладка — `ALEF_WARM_DEBUG=1`. Подробности — [docs/stages/m11-warm-start.md](docs/stages/m11-warm-start.md).
 

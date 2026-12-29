@@ -57,6 +57,13 @@ pub(crate) fn window_attributes() -> winit::window::WindowAttributes {
     attributes
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) use windows::choose_card;
+
+/// The system decides which card draws (see the Windows one).
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn choose_card(_: alef_core::security::manifest::Gpu) {}
+
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
     apply_window_icon, cursor_position, wheel_scroll_units, work_area, SUPPORTS_NATIVE_RESIZE,
