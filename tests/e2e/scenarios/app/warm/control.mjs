@@ -93,7 +93,6 @@ export function controlScenarios({ exe, verbose, timeoutMs }) {
           const shot = await control('screenshot', join(dir, file));
           return shot.ok ? readFileSync(join(dir, file)) : shot.err;
         };
-        const fresh = await pictured('built.png');
 
         const second = await run(['run', site, '--control', name], { ALEF_E2E: '1' });
         expect('a second application cannot take the name', !second.ok && second.err.includes('CONTROL_UNAVAILABLE'), JSON.stringify(second));
@@ -150,7 +149,7 @@ export function controlScenarios({ exe, verbose, timeoutMs }) {
         const after = await control('tree');
         expect('nobody answers afterwards', !after.ok && after.err.includes('no application answers'), JSON.stringify(after));
 
-        // The shaders of the first run are kept: the next one builds none and draws the same.
+        // The shaders of the first run are kept: the next one builds none and draws the same as one that does.
         const shaders = join(env.ALEF_HOME, 'cache', 'shaders');
         const kept = () => (existsSync(shaders) ? readdirSync(shaders).map(file => [file, statSync(join(shaders, file)).size, statSync(join(shaders, file)).mtimeMs].join()) : []);
         const before = kept();
@@ -159,22 +158,20 @@ export function controlScenarios({ exe, verbose, timeoutMs }) {
         const runAgain = async file => {
           running = startApp({ exe, args: ['run', site, '--control', name], verbose, env });
           const again = await control('wait', 'body[data-ready]', '--timeout', String(Math.min(timeoutMs, 50000)));
-          const picture = again.ok ? await pictured(file) : again.err;
+          const seen = again.ok ? await pictured(file) : again.err;
           await control('close');
           await running.waitForExit(timeoutMs);
-          return picture;
+          return seen;
         };
         const saved = await runAgain('saved.png');
         const kept2 = kept();
-        const same = Buffer.isBuffer(fresh) && Buffer.isBuffer(saved) && fresh.equals(saved);
-        let detail = '';
-        if (!same && Buffer.isBuffer(fresh) && Buffer.isBuffer(saved)) {
-          // Is it the shaders, or do two runs never look the same here?
-          rmSync(shaders, { recursive: true, force: true });
-          const rebuilt = await runAgain('rebuilt.png');
-          detail = `built and saved: ${pictureDifference(fresh, saved)}; built and built again: ${Buffer.isBuffer(rebuilt) ? pictureDifference(fresh, rebuilt) : rebuilt}`;
-        } else if (!same) detail = `${String(fresh).slice(0, 200)} ${String(saved).slice(0, 200)}`;
-        expect('saved shaders draw the same picture', same, detail);
+        // Never compared with the first run: a glyph that is not yet in the font cache of Windows is
+        // drawn a few pixels differently from the same glyph taken from that cache.
+        rmSync(shaders, { recursive: true, force: true });
+        const built = await runAgain('built.png');
+        const pictures = Buffer.isBuffer(built) && Buffer.isBuffer(saved);
+        expect('saved shaders draw the same picture', pictures && built.equals(saved),
+          pictures ? pictureDifference(built, saved) : `${String(built).slice(0, 200)} ${String(saved).slice(0, 200)}`);
         expect('saved shaders are not built again', kept2.join('; ') === before.join('; '), `${before.join('; ')} -> ${kept2.join('; ')}`);
       } finally {
         running.stop();
