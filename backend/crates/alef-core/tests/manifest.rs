@@ -439,6 +439,17 @@ fn an_application_without_windows_may_be_a_console_utility_with_an_entry_documen
 }
 
 #[test]
+fn the_video_card_is_left_to_the_system_unless_the_application_names_it() {
+    use alef_core::security::manifest::Gpu;
+    let read = |extra: &str| Manifest::from_ktav_str(&without_windows(extra)).map(|m| m.gpu);
+    assert_eq!(read("").unwrap(), Gpu::Auto);
+    assert_eq!(read("gpu: auto").unwrap(), Gpu::Auto);
+    assert_eq!(read("gpu: performance").unwrap(), Gpu::Performance);
+    assert_eq!(read("gpu: economy").unwrap(), Gpu::Economy);
+    assert!(read("gpu: fastest").is_err());
+}
+
+#[test]
 fn console_and_entry_are_for_applications_without_windows_and_the_entry_is_a_path_of_the_app() {
     for extra in ["console: true", "entry: /tool.html"] {
         let text = MINIMAL.replace("windows: [", &format!("{extra}\nwindows: ["));

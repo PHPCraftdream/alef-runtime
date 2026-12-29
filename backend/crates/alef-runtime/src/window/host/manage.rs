@@ -225,6 +225,8 @@ impl App {
                     self.handle.set_theme(theme);
                 }
             }
+            // The first context settles the card for the whole process.
+            let _card = platform::choose_card(self.gpu);
             let rendering = crate::window::state::rendering::new(
                 event_loop,
                 &window,

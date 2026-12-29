@@ -16,7 +16,10 @@ use crate::bridge::WindowRegistry;
 use crate::ui::{UiRequest, Wake};
 use crate::{Bridge, RuntimeHandle};
 use alef_core::{
-    security::window::{Length, Monitor, WindowDef, WindowPosition},
+    security::{
+        manifest::Gpu,
+        window::{Length, Monitor, WindowDef, WindowPosition},
+    },
     session::session::SessionManager,
 };
 use delegate::Waker;
@@ -74,6 +77,8 @@ pub struct WindowOptions {
     /// Driven from outside (`RuntimeHandle::control`): the windows are never shown and are drawn in
     /// memory, so a picture does not depend on the screen or the video card.
     pub controlled: bool,
+    /// The video card the windows are drawn on.
+    pub gpu: Gpu,
     /// Hears the console of the pages, their uncaught errors included.
     pub page_log: Option<PageLog>,
 }
@@ -89,6 +94,7 @@ impl WindowOptions {
             devtools_port: None,
             app_id: String::new(),
             controlled: false,
+            gpu: Gpu::Auto,
             page_log: None,
             windows: vec![WindowDef {
                 label: "main".to_owned(),
@@ -142,6 +148,7 @@ struct App {
     quiet: bool,
     /// Driven from outside: drawn in memory (see `WindowOptions::controlled`).
     controlled: bool,
+    gpu: Gpu,
     page_log: Option<PageLog>,
     /// Last id given to a close request.
     next_close: u64,
@@ -412,6 +419,7 @@ pub(in crate::window) fn app_from(
         started: false,
         quiet: quiet_enabled() || options.controlled,
         controlled: options.controlled,
+        gpu: options.gpu,
         page_log: options.page_log,
         next_close: 0,
         error: None,

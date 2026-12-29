@@ -80,6 +80,10 @@ impl Run {
         if self.launch_window {
             return Some("--launch-mode window cannot be warmed".to_owned());
         }
+        // The spare has its graphics already, on the card of the system's choice.
+        if !self.plan.manifest.gpu.is_auto() {
+            return Some("the application asks for a video card".to_owned());
+        }
         if self.plan.manifest.console {
             return Some("console applications are not warmed".to_owned());
         }
@@ -530,6 +534,7 @@ pub(crate) async fn prepare_app(run: Run) -> Result<Result<PreparedApp, u8>, Fai
         app_id: plan.manifest.id.clone(),
         controlled: control.is_some(),
         page_log,
+        gpu: plan.manifest.gpu,
         ..WindowOptions::new(plan.manifest.name.clone(), icon).remembering_windows_in(window_state)
     };
     Ok(Ok(PreparedApp {

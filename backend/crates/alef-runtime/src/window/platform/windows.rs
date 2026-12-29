@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use std::io;
 
+use alef_core::security::manifest::Gpu;
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -82,4 +83,56 @@ pub(crate) fn cursor_position() -> Option<PhysicalPosition<i32>> {
     // SAFETY: `point` is a live POINT that the call fills.
     let found = unsafe { GetCursorPos(&mut point) };
     (found != 0).then(|| PhysicalPosition::new(point.x, point.y))
+}
+
+/// What the NVIDIA driver reads when a process first asks for graphics: the variable behind the
+/// "Run with graphics processor" menu of the Explorer. The other way, the exported
+/// `NvOptimusEnablement`, would hold for every application of the runtime.
+const CARD_VARIABLE: &str = "SHIM_MCCOMPAT";
+
+/// Restores the variable when dropped, so that programs the application starts do not inherit it.
+pub(crate) struct CardChoice(Option<std::ffi::OsString>);
+
+impl Drop for CardChoice {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(previous) => std::env::set_var(CARD_VARIABLE, previous),
+            None => std::env::remove_var(CARD_VARIABLE),
+        }
+    }
+}
+
+/// Asks for a card while the result lives: until both OpenGL and Direct3D have been opened. With
+/// the first on one card and the second on the other they cannot share a surface.
+pub(crate) fn choose_card(gpu: Gpu) -> Option<CardChoice> {
+    let value = match gpu {
+        Gpu::Auto => return None,
+        Gpu::Performance => "0x800000001",
+        Gpu::Economy => "0x800000000",
+    };
+    let previous = std::env::var_os(CARD_VARIABLE);
+    std::env::set_var(CARD_VARIABLE, value);
+    Some(CardChoice(previous))
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+
+    #[test]
+    fn the_choice_of_a_card_does_not_outlive_its_guard() {
+        let read = || std::env::var(CARD_VARIABLE).ok();
+        let before = read();
+        assert!(choose_card(Gpu::Auto).is_none());
+        assert_eq!(read(), before);
+        for (gpu, value) in [
+            (Gpu::Performance, "0x800000001"),
+            (Gpu::Economy, "0x800000000"),
+        ] {
+            let choice = choose_card(gpu);
+            assert_eq!(read().as_deref(), Some(value));
+            drop(choice);
+            assert_eq!(read(), before);
+        }
+    }
 }
