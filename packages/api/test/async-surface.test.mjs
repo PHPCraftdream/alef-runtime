@@ -129,6 +129,7 @@ const ARGS = {
   'fs.copy': ['/probe', '/probe2'],
   'fs.open': ['/probe'],
   'fs.readDirStream': ['/probe'],
+  'fs.search': ['/probe'],
   'fs.watch': ['/probe'],
   'fs.volumes': [],
   'fs.watchVolumes': [],

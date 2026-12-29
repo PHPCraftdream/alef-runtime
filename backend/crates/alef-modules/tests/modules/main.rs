@@ -102,6 +102,7 @@ async fn the_command_surface_is_exactly_the_documented_one() {
             "fs.readStream",
             "fs.remove",
             "fs.rename",
+            "fs.search",
             "fs.settle",
             "fs.stat",
             "fs.sync",

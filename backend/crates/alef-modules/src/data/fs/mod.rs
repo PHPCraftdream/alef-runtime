@@ -241,6 +241,21 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
 
     let at = space.clone();
     registry
+        .command::<ops::search::Query>("fs.search")?
+        .handler(move |ctx, query| {
+            let at = at.clone();
+            async move {
+                let place = at
+                    .place(&ctx, Permission::FsRead, &query.path, Reach::Through)
+                    .await?;
+                // A folder that cannot be opened is told now, not as an empty result.
+                let place = blocking(move || ops::open_dir(&place).map(|_| place)).await?;
+                ops::search::start(&ctx, place, &query, at.gate(&ctx))
+            }
+        })?;
+
+    let at = space.clone();
+    registry
         .command::<WatchArgs>("fs.watch")?
         .handler(move |ctx, args| {
             let at = at.clone();

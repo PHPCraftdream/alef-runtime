@@ -21,6 +21,7 @@ use super::{
 };
 
 pub(super) mod scratch;
+pub(super) mod search;
 pub(super) mod transfer;
 pub(super) mod tree;
 
