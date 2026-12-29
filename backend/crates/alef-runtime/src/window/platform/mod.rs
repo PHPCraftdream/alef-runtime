@@ -38,6 +38,14 @@ pub(crate) fn send_to_back(window: &winit::window::Window) {
     let _ = window;
 }
 
+/// Puts the icon on a window that already exists. Windows keeps a second, large one that the task
+/// bar draws, and `set_window_icon` does not touch it.
+pub(crate) fn set_window_icons(window: &winit::window::Window, icon: Option<winit::window::Icon>) {
+    #[cfg(target_os = "windows")]
+    winit::platform::windows::WindowExtWindows::set_taskbar_icon(window, icon.clone());
+    window.set_window_icon(icon);
+}
+
 /// What every window of the runtime starts from. On Windows a window without decorations keeps the
 /// drop shadow of the system, so its edge shows against what is behind it.
 pub(crate) fn window_attributes() -> winit::window::WindowAttributes {

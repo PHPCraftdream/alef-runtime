@@ -411,7 +411,7 @@ impl App {
         );
         window.set_ime_allowed(true);
         // macOS and Wayland ignore the icon, as the patched winit documents.
-        window.set_window_icon(self.icon.clone());
+        platform::set_window_icons(&window, self.icon.clone());
         if let Some(theme) = window.theme() {
             self.handle.set_theme(theme);
         }
