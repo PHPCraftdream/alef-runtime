@@ -9,7 +9,7 @@ pub(super) const TREE: &str = r#"(() => {
   for (const e of document.querySelectorAll(kinds)) {
     const r = e.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) continue;
-    const name = e.getAttribute('aria-label') || e.title || e.placeholder || (e.textContent || '').trim();
+    const name = e.getAttribute('aria-label') || (e.textContent || '').trim() || e.placeholder || e.title;
     const state = ['aria-pressed', 'aria-selected', 'aria-checked', 'aria-expanded', 'disabled']
       .filter(a => e.hasAttribute(a) && e.getAttribute(a) !== 'false').map(a => ' ' + a.replace('aria-', ''));
     const value = typeof e.value === 'string' && e.value !== '' ? ' = ' + JSON.stringify(e.value) : '';

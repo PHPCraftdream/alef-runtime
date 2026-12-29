@@ -19,7 +19,10 @@ use alef_launch::{
     consent::{
         ai_folder, identity_of, runtime_home, shadow_folder, store, watch, Asker, WATCH_EVERY,
     },
-    control::{log::page_log, server::ControlServer},
+    control::{
+        log::{page_log, PageLogEnd},
+        server::ControlServer,
+    },
     plan::{
         application_base_dirs, launch_timeout_from_environment, load_manifest, make_package_plan,
         make_plan, package_path_vars, path_vars, Plan,
@@ -117,6 +120,7 @@ pub(crate) struct AppFinish {
     pub(crate) signal_task: tokio::task::JoinHandle<()>,
     pub(crate) handle: alef_runtime::RuntimeHandle,
     pub(crate) process_args: Vec<OsString>,
+    pub(crate) page_log_end: Option<PageLogEnd>,
 }
 
 /// The prepared application: everything is built, only the event loop is missing.
@@ -131,6 +135,7 @@ pub(crate) struct PreparedApp {
     pub(crate) process_args: Vec<OsString>,
     /// `--control`: closed after the event loop.
     pub(crate) control: Option<ControlServer>,
+    pub(crate) page_log_end: Option<PageLogEnd>,
 }
 
 /// The directory source: development, exactly as before packages existed.
@@ -461,9 +466,10 @@ pub(crate) async fn prepare_app(run: Run) -> Result<Result<PreparedApp, u8>, Fai
     let console = context.console.clone();
     let app_data = context.paths.app_data.clone();
     // A log that cannot be opened must not keep the application from starting.
-    let page_log = page_log(&app_data, control.is_some())
+    let (page_log, page_log_end) = page_log(&app_data, control.is_some())
         .map_err(|error| eprintln!("alef: the page console is not logged: {error}"))
-        .ok();
+        .ok()
+        .unzip();
     alef_modules::data::log::install_panic_hook(&context)?;
 
     install_tls()?;
@@ -547,6 +553,7 @@ pub(crate) async fn prepare_app(run: Run) -> Result<Result<PreparedApp, u8>, Fai
         handle,
         process_args,
         control,
+        page_log_end,
     }))
 }
 
@@ -562,6 +569,7 @@ pub(crate) fn cold_loop(app: PreparedApp) -> (Result<(), Box<dyn std::error::Err
         handle,
         process_args,
         control,
+        page_log_end,
     } = app;
     let result = if windowless {
         // No window: the entry document runs in a hidden WebView.
@@ -579,6 +587,7 @@ pub(crate) fn cold_loop(app: PreparedApp) -> (Result<(), Box<dyn std::error::Err
             signal_task,
             handle,
             process_args,
+            page_log_end,
         },
     )
 }
@@ -595,6 +604,7 @@ pub(crate) async fn finish_app(
         signal_task,
         handle,
         process_args,
+        page_log_end,
     } = finish;
     if let Some(mut bridge) = bridge {
         bridge.shutdown().await?;
@@ -602,6 +612,9 @@ pub(crate) async fn finish_app(
     if let Some(console) = &console {
         // What the page wrote to stdout and stderr leaves before the process does.
         console.drain().await;
+    }
+    if let Some(end) = page_log_end {
+        end.flush();
     }
     signal_task.abort();
     let _ = signal_task.await;

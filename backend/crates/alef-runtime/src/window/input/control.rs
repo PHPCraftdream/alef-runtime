@@ -160,6 +160,11 @@ impl State {
         reply: UiReply,
         runtime: &tokio::runtime::Handle,
     ) {
+        // A script given to a document on its way in is never answered.
+        if !self.page_ready.get() {
+            let loading = io::Error::new(io::ErrorKind::WouldBlock, "The page is still loading");
+            return reply.finish(Err(loading));
+        }
         let done = match call {
             ControlCall::Screenshot { path } => {
                 let runtime = runtime.clone();

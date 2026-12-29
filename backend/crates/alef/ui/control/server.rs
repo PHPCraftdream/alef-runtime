@@ -47,6 +47,11 @@ impl Handler for Calls {
         }
         conn.send_raw(&bytes)
     }
+
+    /// The client ends the connection: closing it first could take an unread answer away.
+    fn keeps(&self, _: u64) -> bool {
+        true
+    }
 }
 
 /// The open channel; it closes when dropped.
