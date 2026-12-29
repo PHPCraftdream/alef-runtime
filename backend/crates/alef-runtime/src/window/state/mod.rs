@@ -169,9 +169,11 @@ impl State {
             self.servo.spin_event_loop();
             self.frame_ready.set(false);
             self.webview.paint();
+            crate::timing::mark("first-paint");
             if !self.painted_frame_has_content() {
                 return Ok(());
             }
+            crate::timing::mark("content-seen");
             self.trace_present("reveal", None, false);
             self.rendering.present();
         } else {
@@ -188,6 +190,7 @@ impl State {
                 self.window.focus_window();
             }
         });
+        crate::timing::mark("revealed");
         self.revealed = true;
         self.snapshot_dirty = true;
         Ok(())
