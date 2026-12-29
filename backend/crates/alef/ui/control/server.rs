@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use alef_broker::ipc::{load_or_create_token, Endpoint, Handler, ReplyTo, Server};
+use alef_broker::ipc::{
+    load_or_create_token, token::load_existing_token, Client, Endpoint, Handler, ReplyTo, Server,
+};
 use alef_broker::protocol::{frame::MAX_FRAME_LEN, message::ClientMsg};
 use alef_modules::data::log::LogStore;
 use alef_runtime::RuntimeHandle;
@@ -72,6 +74,15 @@ impl ControlServer {
     ) -> io::Result<Self> {
         let log = LogStore::new(app_data).map_err(io::Error::other)?;
         let endpoint = endpoint(base, name);
+        // A Unix socket is taken over from whoever listens on it, so an answer is asked for first.
+        let taken = load_existing_token(&endpoint)
+            .is_ok_and(|token| Client::connect(&endpoint, &token).is_ok());
+        if taken {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "an application with this name is running",
+            ));
+        }
         let (token, _) = load_or_create_token(&endpoint)?;
         let server = Arc::new(Server::bind(&endpoint)?);
         let accepting = {
