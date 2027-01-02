@@ -27,6 +27,8 @@ pub(super) type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 const BUSY_WAIT: Duration = Duration::from_secs(5);
 /// Statements kept prepared for the next time.
 const CACHED_STATEMENTS: usize = 64;
+/// The most serialized JSON one `iterate` frame may carry, well under the 1 MiB window.
+pub(super) const FRAME_LIMIT: usize = 768 * 1024;
 
 pub(super) struct Worker {
     sender: Mutex<Option<mpsc::Sender<Job>>>,
@@ -338,6 +340,7 @@ pub(super) fn iterate(
     };
     let mut batch = Vec::new();
     let mut total = 0;
+    let mut bytes = 0usize;
     loop {
         let next = match rows.next() {
             Ok(Some(row)) => row_to_json(&names, row).map(Some),
@@ -363,7 +366,34 @@ pub(super) fn iterate(
         if !tell(&mut ready, Ok(())) {
             return;
         }
+        let size = match serde_json::to_vec(&row) {
+            Ok(encoded) => encoded.len(),
+            Err(error) => {
+                if ready.is_some() {
+                    tell(&mut ready, Err(invalid(&error.to_string())));
+                } else {
+                    if !batch.is_empty() && !send(Ok(std::mem::take(&mut batch))) {
+                        return;
+                    }
+                    send(Err(invalid(&error.to_string())));
+                }
+                return;
+            }
+        };
+        // A frame must stay below the window; close the batch before a row would overflow it.
+        if !batch.is_empty() && bytes + size > FRAME_LIMIT {
+            if !send(Ok(std::mem::take(&mut batch))) {
+                return;
+            }
+            total = 0;
+            bytes = 0;
+        }
+        if size > FRAME_LIMIT {
+            send(Err(invalid("row exceeds stream frame limit")));
+            return;
+        }
         total += weight(&row);
+        bytes += size;
         batch.push(row);
         if (batch.len() >= batch_rows || total >= batch_weight)
             && !send(Ok(std::mem::take(&mut batch)))
@@ -372,6 +402,7 @@ pub(super) fn iterate(
         }
         if batch.is_empty() {
             total = 0;
+            bytes = 0;
         }
     }
     if !tell(&mut ready, Ok(())) {

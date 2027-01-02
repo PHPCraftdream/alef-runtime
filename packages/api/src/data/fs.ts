@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import type { DirEntry, FileStat, SearchFrame, TransferProgress, Volume, VolumeEvent, WatchEvent } from '../../types/index.ts';
-import { openReadable, openWritable, type Readable, type Writable } from '../core/stream.ts';
+import { openReadable, openWritable, type Writable } from '../core/stream.ts';
+import { readableOf } from '../core/web-stream.ts';
 import { call } from '../core/transport.ts';
 import type { Cancelable } from '../core/events.ts';
 
@@ -103,29 +104,10 @@ export class FileHandle {
   /** A stream of the file from `position`, `length` bytes of it. */
   readStream(options: ReadStreamOptions = {}): ReadableStream<Uint8Array> {
     const handle = this.id;
-    let readable: Readable | undefined;
-    let frames: AsyncIterator<{ kind: string; data?: Uint8Array }> | undefined;
-    return new ReadableStream<Uint8Array>({
-      async start() {
+    return readableOf({
+      open: async () => {
         const { stream } = await call<{ stream: number }>('fs.readStream', { handle, ...options });
-        readable = await openReadable(stream);
-        frames = readable[Symbol.asyncIterator]();
-      },
-      async pull(controller) {
-        for (;;) {
-          const next = await frames!.next();
-          if (next.done) {
-            controller.close();
-            return;
-          }
-          if (next.value.kind === 'binary' && next.value.data) {
-            controller.enqueue(next.value.data);
-            return;
-          }
-        }
-      },
-      async cancel() {
-        await readable?.close();
+        return openReadable(stream);
       },
     });
   }

@@ -111,6 +111,7 @@ pub(super) fn register(registry: &mut Registry) -> Result<(), AlefError> {
 
     registry
         .command::<SendArgs>("socket.send")?
+        .waits()
         .permission(Permission::NetSocket, |args| {
             Some(target("udp", &args.host, args.port))
         })

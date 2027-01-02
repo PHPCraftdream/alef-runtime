@@ -29,6 +29,28 @@ const runtime = installRuntime({
   },
 });
 
+/** An AbortSignal stand-in that records adds and removes of listeners. */
+function countingSignal() {
+  const listeners = new Map();
+  const signal = {
+    aborted: false,
+    adds: 0,
+    removes: 0,
+    throwIfAborted() {},
+    addEventListener(type, listener) {
+      signal.adds += 1;
+      const set = listeners.get(type) ?? new Set();
+      set.add(listener);
+      listeners.set(type, set);
+    },
+    removeEventListener(type, listener) {
+      signal.removes += 1;
+      listeners.get(type)?.delete(listener);
+    },
+  };
+  return signal;
+}
+
 const emit = (name, payload) => feed.push(jsonFrame({ name, payload }));
 const settle = () => barrier(feed, on, 'test.events.marker');
 
@@ -152,4 +174,14 @@ test('a handler that throws neither stops the others nor the stream', async (t) 
   assert.deepEqual(seen, [1, 2]);
   offBad();
   offGood();
+});
+
+test('unsubscribing removes the abort listener it added to the signal', async () => {
+  const signal = countingSignal();
+  for (let index = 0; index < 5; index += 1) {
+    const off = await on('repeated', () => {}, { signal });
+    off();
+  }
+  assert.equal(signal.adds, 5);
+  assert.equal(signal.removes, 5, 'every abort listener is removed by off()');
 });

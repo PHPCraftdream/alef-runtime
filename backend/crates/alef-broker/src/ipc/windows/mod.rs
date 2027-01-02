@@ -28,15 +28,14 @@
 use std::ffi::c_void;
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::Mutex;
-use std::thread;
 use std::time::Duration;
 
 use windows_sys::core::PWSTR;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE,
-    ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, PSID,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, PSID, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -50,8 +49,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT,
+    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
@@ -106,7 +105,8 @@ fn wait_ms(timeout: Option<Duration>) -> u32 {
 /// once, in [`PipeListener::bind`], so the name is owned or we fail.
 pub struct PipeListener {
     name: Vec<u16>, // NUL-terminated wide pipe name
-    handle: Mutex<HANDLE>,
+    user_sid: String,
+    handle: Mutex<Option<HANDLE>>,
     stop_event: HANDLE,
 }
 
@@ -124,25 +124,27 @@ impl PipeListener {
         let stop_event = new_event()?;
         Ok(PipeListener {
             name: ep.windows_pipe_wide(),
-            handle: Mutex::new(handle),
+            user_sid: user_sid.to_owned(),
+            handle: Mutex::new(Some(handle)),
             stop_event,
         })
     }
 
     /// Create the next listening instance (no FIRST flag: we own the name).
     fn next_instance(&self) -> io::Result<HANDLE> {
-        let sid = current_user_sid()?;
-        create_instance(&self.name, &sid, false)
+        create_instance(&self.name, &self.user_sid, false)
     }
 }
 
 impl Drop for PipeListener {
     fn drop(&mut self) {
-        if let Ok(h) = self.handle.lock() {
-            if *h != INVALID_HANDLE_VALUE {
-                // Invariant: h is a listening pipe instance we own.
-                unsafe {
-                    CloseHandle(*h);
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(h) = guard.take() {
+                if h != INVALID_HANDLE_VALUE {
+                    // Invariant: h is a listening pipe instance we own.
+                    unsafe {
+                        CloseHandle(h);
+                    }
                 }
             }
         }
@@ -156,7 +158,14 @@ impl Drop for PipeListener {
 impl Listener for PipeListener {
     fn accept(&self) -> io::Result<Box<dyn Conn>> {
         let mut guard = self.handle.lock().expect("pipe listener mutex");
-        let listening = *guard;
+        let listening = match *guard {
+            Some(h) => h,
+            None => {
+                let h = self.next_instance()?;
+                *guard = Some(h);
+                h
+            }
+        };
         let conn_event = new_event()?;
         let result = accept_overlapped(listening, conn_event, self.stop_event);
         // Invariant: conn_event is ours; the overlapped op has been reaped
@@ -167,11 +176,35 @@ impl Listener for PipeListener {
         match result {
             Ok(()) => {
                 // Immediately open the next listening instance for clients.
-                *guard = self.next_instance()?;
-                drop(guard);
-                Ok(Box::new(PipeConn::new(listening, true)?))
+                match self.next_instance() {
+                    Ok(next) => {
+                        *guard = Some(next);
+                        drop(guard);
+                        Ok(Box::new(PipeConn::new(listening, true)?))
+                    }
+                    Err(e) => {
+                        // Do not leave the already-connected handle in `guard`, and do not leak it.
+                        *guard = None;
+                        drop(guard);
+                        unsafe {
+                            CloseHandle(listening);
+                        }
+                        Err(e)
+                    }
+                }
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                // If this was not a `wake()` stop (where `listening` was merely
+                // cancelled), the instance is no longer usable for
+                // `ConnectNamedPipe`: close it so the next accept creates a fresh one.
+                if e.kind() != ErrorKind::ConnectionAborted {
+                    *guard = None;
+                    unsafe {
+                        CloseHandle(listening);
+                    }
+                }
+                Err(e)
+            }
         }
     }
 
@@ -200,6 +233,14 @@ fn accept_overlapped(listening: HANDLE, conn_event: HANDLE, stop_event: HANDLE) 
             return Ok(()); // client connected before the call
         }
         if raw != ERROR_IO_PENDING {
+            if is_disconnect(raw) {
+                // Client connected and vanished before accept; the caller must
+                // replace the broken instance.
+                return Err(io::Error::new(
+                    ErrorKind::ConnectionReset,
+                    "client disconnected before accept",
+                ));
+            }
             return Err(err);
         }
     }
@@ -371,14 +412,7 @@ fn overlapped_io(
     // Invariant: wait on our own event only.
     let w = unsafe { WaitForSingleObject(event, wait_ms(timeout)) };
     if w == WAIT_TIMEOUT {
-        unsafe {
-            CancelIoEx(handle, std::ptr::null_mut());
-            let mut got: u32 = 0;
-            // Blocking wait: reap the cancelled operation before dropping
-            // the OVERLAPPED (FALSE would leave it potentially pending).
-            GetOverlappedResult(handle, &mut ovl, &mut got, 1);
-        }
-        return Err(OverlappedOutcome::TimedOut);
+        return cancel_and_reap(handle, &ovl);
     }
     if w != WAIT_OBJECT_0 {
         return Err(OverlappedOutcome::Failed(
@@ -395,6 +429,27 @@ fn overlapped_io(
     Ok(got)
 }
 
+/// Cancel `ovl` on `handle` and reap its result. Returns `Ok(got)` if the
+/// operation completed before cancellation took effect, `TimedOut` if it was
+/// cancelled (`ERROR_OPERATION_ABORTED`), or `Failed(code)` otherwise.
+fn cancel_and_reap(handle: HANDLE, ovl: &OVERLAPPED) -> Result<u32, OverlappedOutcome> {
+    unsafe {
+        CancelIoEx(handle, ovl);
+        let mut got: u32 = 0;
+        // Blocking wait: reap the cancelled (or already-completed) operation
+        // before dropping OVERLAPPED.
+        if GetOverlappedResult(handle, ovl, &mut got, 1) != 0 {
+            return Ok(got);
+        }
+        let err = win_err().raw_os_error().unwrap_or(0) as u32;
+        if err == ERROR_OPERATION_ABORTED {
+            return Err(OverlappedOutcome::TimedOut);
+        }
+        Err(OverlappedOutcome::Failed(err))
+    }
+}
+
+#[derive(Debug)]
 enum OverlappedOutcome {
     /// Completed with the given raw Win32 error code.
     Failed(u32),
@@ -570,10 +625,21 @@ pub fn open_client(
             }
             _ => return Err(err),
         }
-        if std::time::Instant::now() >= deadline {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
             return Err(io::Error::new(ErrorKind::TimedOut, "pipe busy"));
+        };
+        let wait = wait_ms(Some(remaining)).max(1);
+        // Invariant: name_wide is NUL-terminated; WaitNamedPipeW blocks in the kernel
+        // until an instance is free or the timeout elapses.
+        if unsafe { WaitNamedPipeW(name_wide.as_ptr(), wait) } == 0 {
+            let err = win_err();
+            if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+                return Err(io::Error::new(ErrorKind::NotFound, "no broker pipe"));
+            }
+            if err.raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32) {
+                return Err(io::Error::new(ErrorKind::TimedOut, "pipe busy"));
+            }
         }
-        std::thread::yield_now();
     };
     if let Some(expected) = expected_sid {
         let mut pid: u32 = 0;
@@ -696,141 +762,4 @@ pub fn own_identity() -> io::Result<PeerIdentity> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ipc::endpoint::{sddl_dacl, Endpoint};
-    use std::sync::mpsc::channel;
-    use std::thread::{self, JoinHandle};
-    use std::time::Instant;
-
-    /// Join `handle` with a 30 s deadline; panic with `what` on overrun.
-    fn join_bounded<T: Send + 'static>(what: &'static str, handle: JoinHandle<T>) -> T {
-        let (tx, rx) = channel();
-        thread::spawn(move || {
-            let _ = tx.send(handle.join().expect("worker thread panicked"));
-        });
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(v) => v,
-            Err(_) => panic!("test deadline exceeded: {what}"),
-        }
-    }
-
-    /// Run `f` on another thread; panic with `what` if it exceeds 30 s.
-    fn bounded<T: Send + 'static>(what: &'static str, f: impl FnOnce() -> T + Send + 'static) -> T {
-        let (tx, rx) = channel();
-        thread::spawn(move || {
-            let _ = tx.send(f());
-        });
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(v) => v,
-            Err(_) => panic!("test deadline exceeded: {what}"),
-        }
-    }
-
-    #[test]
-    fn sddl_is_protected_user_only() {
-        let sddl = sddl_dacl("S-1-5-21-1-2-3-1001");
-        assert!(sddl.starts_with("D:P(A;;GA;;;S-1-"));
-    }
-
-    #[test]
-    fn current_sid_is_parseable() {
-        let sid = current_user_sid().unwrap();
-        assert!(crate::ipc::endpoint::is_valid_sid_string(&sid), "{sid}");
-    }
-
-    #[test]
-    fn bind_twice_denied_first_instance() {
-        let ep = Endpoint::for_session(std::path::Path::new("unused"), "win-bind-test");
-        let sid = current_user_sid().unwrap();
-        let first = PipeListener::bind(&ep, &sid).unwrap();
-        let err = PipeListener::bind(&ep, &sid).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
-        drop(first);
-    }
-
-    #[test]
-    fn client_missing_pipe_is_not_found() {
-        let ep = Endpoint::for_session(std::path::Path::new("unused"), "win-missing-test");
-        let err =
-            open_client(&ep.windows_pipe_wide(), Duration::from_millis(300), None).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn stop_unblocks_pending_accept() {
-        let ep = Endpoint::for_session(std::path::Path::new("unused"), "win-stop-test");
-        let sid = current_user_sid().unwrap();
-        let listener = PipeListener::bind(&ep, &sid).unwrap();
-        thread::scope(|s| {
-            let l = &listener;
-            let (tx, rx) = channel();
-            s.spawn(move || {
-                let _ = tx.send(l.accept());
-            });
-            // The stop event is manual-reset: SetEvent works whether or not
-            // the accept has entered its wait yet. No sleeps anywhere.
-            listener.wake();
-            let res = rx
-                .recv_timeout(Duration::from_secs(30))
-                .expect("accept deadline after wake");
-            // On stop the accept must fail, not return a connection.
-            assert!(res.is_err(), "accept must fail after wake, not succeed");
-        });
-    }
-
-    #[test]
-    fn concurrent_read_and_write_do_not_block() {
-        let ep = Endpoint::for_session(std::path::Path::new("unused"), "win-echo-test");
-        let sid = current_user_sid().unwrap();
-        let listener = PipeListener::bind(&ep, &sid).unwrap();
-        // Echo server: read (with timeout) and write back.
-        let server = thread::spawn(move || {
-            let mut conn = listener.accept().expect("accept");
-            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut buf = [0u8; 64];
-            let n = conn.read(&mut buf).expect("server read");
-            conn.write_all(&buf[..n]).expect("server write");
-        });
-        let handle = open_client(&ep.windows_pipe_wide(), Duration::from_secs(5), None)
-            .expect("client open");
-        let mut client = PipeConn::new(handle, false).expect("client conn");
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        client
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        // Read and write IN PARALLEL on the SAME connection from two threads
-        // (safe: `read_some`/`write_some` take &self and use separate events
-        // on the overlapped handle). This is the regression test for the
-        // old design where one synchronous handle serialized the I/O.
-        let (tx, rx) = channel();
-        let start = Instant::now();
-        thread::scope(|s| {
-            let c = &client;
-            s.spawn(move || {
-                let mut b = [0u8; 4];
-                let mut got = 0;
-                while got < 4 {
-                    let n = c.read_some(&mut b[got..]).expect("client read");
-                    assert!(n > 0);
-                    got += n;
-                }
-                assert_eq!(&b, b"PING");
-                let _ = tx.send(());
-            });
-            s.spawn(move || {
-                let mut sent = 0;
-                while sent < 4 {
-                    sent += c.write_some(b"PING").expect("client write");
-                }
-            });
-        });
-        rx.recv_timeout(Duration::from_secs(10))
-            .expect("echo round-trip deadline");
-        assert!(start.elapsed() < Duration::from_secs(10));
-        join_bounded("echo server", server);
-        drop(client);
-    }
-}
+mod tests;
