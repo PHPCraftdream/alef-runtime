@@ -40,6 +40,7 @@ fn state(
     Arc::new(Mutex::new(State {
         closed: false,
         substituted: false,
+        entries: paths.clone(),
         paths,
         originals,
         items,
@@ -82,7 +83,7 @@ pub(super) fn permissions(
     Arc::new(PermissionSet::from_manifest(&manifest, &vars).unwrap())
 }
 /// The physical path as the permission layer resolves it (no `\\?\` prefix).
-fn resolved(path: &Path) -> PathBuf {
+pub(super) fn resolved(path: &Path) -> PathBuf {
     let real = path.canonicalize().unwrap();
     match real.to_string_lossy().strip_prefix(r"\\?\") {
         Some(rest) => PathBuf::from(rest),
@@ -125,9 +126,10 @@ async fn authorization_canonicalizes_and_rejects_empty_or_mixed_parent_selection
         .await
         .unwrap();
     let ctx = alef_core::registry::context::CallContext::new(session, p.clone());
-    let (paths, sub) = authorized(&ctx, &[f.to_string_lossy().into_owned()]).unwrap();
+    let (entries, targets, sub) = authorized(&ctx, &[f.to_string_lossy().into_owned()]).unwrap();
     assert!(!sub);
-    assert!(paths[0].is_absolute());
+    assert!(entries[0].is_absolute());
+    assert!(targets[0].is_absolute());
     let substituted = p.as_ref().clone().with_consent({
         let mut consent = alef_core::security::consent::Consent::allow_all();
         consent.set(Right::plain("shell.contextMenu"), Decision::Substitute);
@@ -138,7 +140,7 @@ async fn authorization_canonicalizes_and_rejects_empty_or_mixed_parent_selection
     assert!(
         authorized(&substituted_ctx, &[f.to_string_lossy().into_owned()])
             .unwrap()
-            .1
+            .2
     );
     let undeclared = permissions(root.path(), false, true, false);
     let undeclared_ctx =
@@ -160,7 +162,7 @@ async fn authorization_canonicalizes_and_rejects_empty_or_mixed_parent_selection
     assert!(
         authorized(&read_substituted_ctx, &[f.to_string_lossy().into_owned()])
             .unwrap()
-            .1
+            .2
     );
     assert_eq!(
         authorized(&ctx, &[]).unwrap_err().code,
@@ -322,4 +324,137 @@ fn inactive_invocation_is_closed_before_permission_checks() {
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::Closed);
     assert!(fake.calls.lock().unwrap().is_empty());
+}
+
+#[cfg(any(unix, windows))]
+fn directory_link(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("create directory symlink");
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("invoke mklink");
+        assert!(made.success(), "mklink /J failed for {}", link.display());
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn context_menu_trash_sends_the_link_and_not_its_target() {
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    let archive = root.path().join("archive");
+    fs::create_dir(&archive).unwrap();
+    fs::write(archive.join("kept.txt"), b"k").unwrap();
+    let link = root.path().join("old");
+    directory_link(&link, &archive);
+
+    let root_real = resolved(root.path());
+    let entry = root_real.join("old");
+    let target = resolved(&archive);
+
+    let perms = permissions(&root_real, true, true, true);
+    let tokens: alef_core::session::session::TokenSource = Arc::new(|| "test-token".into());
+    let manager =
+        alef_core::session::SessionManager::new(tokens, alef_core::protocol::Limits::default());
+    let session = tokio::time::timeout(Duration::from_secs(10), manager.begin_document(1))
+        .await
+        .unwrap();
+    let ctx = alef_core::registry::context::CallContext::new(session, perms.clone());
+
+    let (entries, targets, substituted) =
+        authorized(&ctx, &[link.to_string_lossy().into_owned()]).unwrap();
+    assert!(!substituted);
+    assert_eq!(entries, vec![entry.clone()]);
+    assert_eq!(targets, vec![target.clone()]);
+    assert_ne!(entries[0], targets[0]);
+
+    let fake = Arc::new(Fake::default());
+    let menu = state(
+        entries.clone(),
+        vec![link.to_string_lossy().into_owned()],
+        item_set(),
+        fake.clone(),
+    );
+    // State holds both the link entry and the resolved target of the link.
+    menu.lock().unwrap().paths = targets.clone();
+
+    run(menu.clone(), "trash", perms.clone()).unwrap();
+    assert_eq!(
+        fake.calls.lock().unwrap().as_slice(),
+        &[format!("trash:{}", entry.display())]
+    );
+
+    for verb in ["delete", "Delete", "trash", "cut"] {
+        assert!(is_delete_verb(Some(verb)), "{verb}");
+    }
+    for verb in ["open", "properties", ""] {
+        assert!(!is_delete_verb(Some(verb)), "{verb}");
+    }
+    assert!(!is_delete_verb(None));
+
+    let read_only = permissions(&root_real, true, true, false);
+    assert_eq!(
+        run(menu.clone(), "trash", read_only).unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        fake.calls.lock().unwrap().as_slice(),
+        &[format!("trash:{}", entry.display())]
+    );
+
+    run(menu, "open", perms).unwrap();
+    assert_eq!(
+        fake.calls.lock().unwrap().as_slice(),
+        &[
+            format!("trash:{}", entry.display()),
+            format!("open:{}", target.display()),
+        ]
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn context_menu_accepts_a_dangling_link_and_trashes_the_link() {
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("gone");
+    fs::create_dir(&gone).unwrap();
+    let link = root.path().join("broken");
+    directory_link(&link, &gone);
+    fs::remove_dir(&gone).unwrap();
+
+    let root_real = resolved(root.path());
+    let perms = permissions(&root_real, true, true, true);
+    let tokens: alef_core::session::session::TokenSource = Arc::new(|| "test-token".into());
+    let manager =
+        alef_core::session::SessionManager::new(tokens, alef_core::protocol::Limits::default());
+    let session = tokio::time::timeout(Duration::from_secs(10), manager.begin_document(1))
+        .await
+        .unwrap();
+    let ctx = alef_core::registry::context::CallContext::new(session, perms.clone());
+
+    let (entries, targets, substituted) =
+        authorized(&ctx, &[link.to_string_lossy().into_owned()]).unwrap();
+    assert!(!substituted);
+    assert_eq!(entries, vec![root_real.join("broken")]);
+    assert_eq!(targets, entries);
+
+    let fake = Arc::new(Fake::default());
+    let menu = state(
+        entries.clone(),
+        vec![link.to_string_lossy().into_owned()],
+        item_set(),
+        fake.clone(),
+    );
+    menu.lock().unwrap().paths = targets.clone();
+    run(menu, "trash", perms).unwrap();
+    assert_eq!(
+        fake.calls.lock().unwrap().as_slice(),
+        &[format!("trash:{}", root_real.join("broken").display())]
+    );
 }

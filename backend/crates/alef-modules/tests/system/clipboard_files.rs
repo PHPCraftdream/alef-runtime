@@ -113,19 +113,19 @@ fn put(fixture: &Fixture, paths: &[&Path], operation: FileOperation) {
 async fn files_are_written_with_the_operation_and_read_back() {
     let folders = folders();
     let fixture = fixture(&folders).await;
-    let empty = json!({ "paths": [], "operation": "copy" });
+    let empty = json!({ "paths": [], "operation": "copy", "truncated": false });
     assert_eq!(read(&fixture).await, empty);
     let copied = [text(&folders.open.join("a.txt")), text(&folders.editable)];
     write(&fixture, &copied, "copy").await.expect("copy");
     assert_eq!(
         read(&fixture).await,
-        json!({ "paths": copied, "operation": "copy" })
+        json!({ "paths": copied, "operation": "copy", "truncated": false })
     );
     let cut = [text(&folders.editable.join("a.txt"))];
     write(&fixture, &cut, "cut").await.expect("cut");
     assert_eq!(
         read(&fixture).await,
-        json!({ "paths": cut, "operation": "cut" })
+        json!({ "paths": cut, "operation": "cut", "truncated": false })
     );
     fixture.clipboard.write_text("text").expect("text");
     assert_eq!(read(&fixture).await, empty, "one thing at a time");
@@ -199,7 +199,11 @@ async fn reading_grants_read_and_never_write_on_what_is_there() {
         ],
         FileOperation::Cut,
     );
-    let expected = json!({ "paths": [text(&file), text(&folder)], "operation": "cut" });
+    let expected = json!({
+        "paths": [text(&file), text(&folder)],
+        "operation": "cut",
+        "truncated": false
+    });
     assert_eq!(read(&fixture).await, expected);
     assert_eq!(read(&fixture).await, expected, "a second read is the same");
     assert!(may(&fixture, Permission::FsRead, &file));
@@ -223,8 +227,53 @@ async fn a_read_brings_and_grants_at_most_the_limit() {
     put(&fixture, &all, FileOperation::Copy);
     let back = read(&fixture).await;
     assert_eq!(back["paths"].as_array().map(Vec::len), Some(MAX_GRANTED));
+    assert_eq!(back["truncated"], json!(true));
     assert!(may(&fixture, Permission::FsRead, &paths[MAX_GRANTED - 1]));
     assert!(!may(&fixture, Permission::FsRead, &paths[MAX_GRANTED]));
+}
+
+#[tokio::test]
+async fn already_readable_paths_are_not_truncated_or_counted_against_the_limit() {
+    let folders = folders();
+    let fixture = fixture(&folders).await;
+    let allowed: Vec<_> = (0..MAX_GRANTED + 10)
+        .map(|index| folders.open.join(format!("open{index}.txt")))
+        .collect();
+    for path in &allowed {
+        fs::write(path, "x").unwrap();
+    }
+    let all: Vec<&Path> = allowed.iter().map(|path| path.as_path()).collect();
+    put(&fixture, &all, FileOperation::Copy);
+    let back = read(&fixture).await;
+    assert_eq!(
+        back["paths"].as_array().map(Vec::len),
+        Some(MAX_GRANTED + 10)
+    );
+    assert_eq!(back["truncated"], json!(false));
+
+    let outside: Vec<_> = (0..MAX_GRANTED + 1)
+        .map(|index| folders.outside.join(format!("new{index}.txt")))
+        .collect();
+    for path in &outside {
+        fs::write(path, "x").unwrap();
+    }
+    let all: Vec<&Path> = outside.iter().map(|path| path.as_path()).collect();
+    put(&fixture, &all, FileOperation::Copy);
+    let back = read(&fixture).await;
+    assert_eq!(
+        back["paths"].as_array().map(Vec::len),
+        Some(MAX_GRANTED),
+        "first"
+    );
+    assert_eq!(back["truncated"], json!(true), "first");
+    // Reading again keeps the paths already granted and grants the one left out.
+    let back = read(&fixture).await;
+    assert_eq!(
+        back["paths"].as_array().map(Vec::len),
+        Some(MAX_GRANTED + 1),
+        "second"
+    );
+    assert_eq!(back["truncated"], json!(false), "second");
 }
 
 #[tokio::test]

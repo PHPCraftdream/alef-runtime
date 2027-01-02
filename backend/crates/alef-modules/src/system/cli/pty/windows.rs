@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Suspended ConPTY creation and nonblocking pipe polling.
+use super::super::native::{environment_block, is_batch_file, quote, wide, AttributeList};
 use super::super::tree::Killer;
 use alef_core::{AlefError, ErrorCode};
 use bytes::Bytes;
 use std::{
-    collections::BTreeMap,
     ffi::OsStr,
-    os::windows::{
-        ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    },
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
     sync::Mutex,
     time::{Duration, Instant},
@@ -37,14 +34,6 @@ pub(super) struct Child {
     killer: Killer,
 }
 
-fn wide(s: &OsStr) -> Result<Vec<u16>, AlefError> {
-    let mut value: Vec<u16> = s.encode_wide().collect();
-    if value.contains(&0) {
-        return Err(super::super::invalid("NUL in process argument"));
-    }
-    value.push(0);
-    Ok(value)
-}
 fn pipe() -> Result<(OwnedHandle, OwnedHandle), AlefError> {
     let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
     // SAFETY: output pointers are valid; null security attributes make both handles non-inheritable.
@@ -59,77 +48,6 @@ fn pipe() -> Result<(OwnedHandle, OwnedHandle), AlefError> {
         )
     })
 }
-fn quote(arg: &str) -> String {
-    let mut out = String::from("\"");
-    let mut slashes = 0;
-    for c in arg.chars() {
-        if c == '\\' {
-            slashes += 1;
-            continue;
-        }
-        out.extend(std::iter::repeat_n(
-            '\\',
-            if c == '"' { slashes * 2 + 1 } else { slashes },
-        ));
-        slashes = 0;
-        out.push(c);
-    }
-    out.extend(std::iter::repeat_n('\\', slashes * 2));
-    out.push('"');
-    out
-}
-struct Attributes {
-    storage: Vec<usize>,
-    initialized: bool,
-}
-impl Attributes {
-    fn pointer(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.storage.as_mut_ptr().cast()
-    }
-    fn new(console: HPCON) -> Result<Self, AlefError> {
-        let mut size = 0;
-        // SAFETY: the first call queries the required byte count, without dereferencing a list.
-        unsafe {
-            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
-        }
-        let mut this = Self {
-            storage: vec![0; size.div_ceil(std::mem::size_of::<usize>())],
-            initialized: false,
-        };
-        // SAFETY: storage has native pointer alignment and at least the queried size.
-        if unsafe { InitializeProcThreadAttributeList(this.pointer(), 1, 0, &mut size) } == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        this.initialized = true;
-        // SAFETY: initialized list has one slot; HPCON is passed by value as required for this attribute.
-        if unsafe {
-            UpdateProcThreadAttribute(
-                this.pointer(),
-                0,
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                console as *const _,
-                std::mem::size_of::<HPCON>(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(this)
-    }
-}
-impl Drop for Attributes {
-    fn drop(&mut self) {
-        if self.initialized {
-            // SAFETY: initialized list remains allocated until after deletion.
-            unsafe {
-                DeleteProcThreadAttributeList(self.pointer());
-            }
-        }
-    }
-}
-
 pub(super) fn open(
     program: PathBuf,
     args: Vec<String>,
@@ -138,40 +56,20 @@ pub(super) fn open(
     cols: u16,
     rows: u16,
 ) -> Result<(Terminal, Child, Killer, u32), AlefError> {
-    if matches!(
-        program
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("cmd" | "bat")
-    ) {
+    if is_batch_file(&program) {
         return Err(super::super::invalid(
             "terminal requires a native executable",
         ));
     }
     let exe = wide(program.as_os_str())?;
-    let mut line = quote(&program.to_string_lossy());
+    let mut line = quote(program.as_os_str());
     for arg in args {
         line.push(' ');
-        line.push_str(&quote(&arg));
+        line.push_str(&quote(OsStr::new(&arg)));
     }
     let mut line = wide(OsStr::new(&line))?;
     let cwd = wide(cwd.as_os_str())?;
-    let mut pairs: BTreeMap<String, (String, String)> = std::env::vars_os()
-        .map(|(k, v)| {
-            let k = k.to_string_lossy().into_owned();
-            (k.to_uppercase(), (k, v.to_string_lossy().into_owned()))
-        })
-        .collect();
-    for (k, v) in env {
-        pairs.insert(k.to_uppercase(), (k, v));
-    }
-    let mut environment = Vec::new();
-    for (_, (k, v)) in pairs {
-        environment.extend(wide(OsStr::new(&format!("{k}={v}")))?);
-    }
-    environment.push(0);
+    let environment = environment_block(&env, &[], &[])?;
     let (input_read, input_write) = pipe()?;
     let (output_read, output_write) = pipe()?;
     let mut console = 0;
@@ -201,7 +99,14 @@ pub(super) fn open(
         closed_at: Mutex::new(None),
         drain_limit: DRAIN_LIMIT,
     };
-    let mut attributes = Attributes::new(console)?;
+    // SAFETY: the console handle stays live in `terminal` while the list is in use.
+    let mut attributes = unsafe {
+        AttributeList::new(
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+            console as *const _,
+            std::mem::size_of::<HPCON>(),
+        )
+    }?;
     // SAFETY: all-zero startup and process information structures are valid initial representations.
     let (mut startup, mut info): (STARTUPINFOEXW, PROCESS_INFORMATION) =
         unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
@@ -210,7 +115,7 @@ pub(super) fn open(
     startup.StartupInfo.hStdInput = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     startup.StartupInfo.hStdOutput = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     startup.StartupInfo.hStdError = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    startup.lpAttributeList = attributes.pointer();
+    startup.lpAttributeList = attributes.ptr();
     // SAFETY: all UTF-16 buffers are terminated and live, command line is mutable, attribute list
     // is initialized and console remains live. The primary thread is suspended before user code.
     if unsafe {

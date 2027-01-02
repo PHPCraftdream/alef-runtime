@@ -136,6 +136,15 @@ export function renderControl(fields) {
   return text;
 }
 
+// Debian reads a hyphen as the start of a package revision (newer than the release). The hyphen that
+// starts a semver prerelease becomes a tilde, which sorts before the release; any other hyphen, of an
+// identifier or of build metadata, becomes a dot.
+export function debianVersion(version) {
+  const [main, ...build] = version.split('+');
+  const upstream = main.replace('-', '~').replaceAll('-', '.');
+  return build.length ? `${upstream}+${build.join('+').replaceAll('-', '.')}` : upstream;
+}
+
 /** Minimal .deb: ar of debian-binary + control.tar.gz + data.tar.gz. */
 export function buildDeb({ control, data }) {
   const fields = control ?? {};

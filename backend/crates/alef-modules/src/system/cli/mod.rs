@@ -238,8 +238,9 @@ pub(crate) fn register(
                 if ctx.decision() == Decision::Substitute {
                     return Err(dead(limit).await);
                 }
-                let mut env = spawn::check_env(args.env, wildcard(&ctx))?;
-                let (program_text, arguments) = match exec::shell_of(&args.shell)? {
+                let shell = exec::shell_of(&args.shell)?;
+                let mut env = spawn::check_env(args.env, wildcard(&ctx), shell.is_some())?;
+                let (program_text, arguments) = match shell {
                     Some(shell) => {
                         let shell_decision = ctx.permissions.check(
                             Permission::CliExec,
@@ -298,7 +299,7 @@ pub(crate) fn register(
                 if ctx.decision() == Decision::Substitute {
                     return Err(dead(None).await);
                 }
-                let env = spawn::check_env(args.env, wildcard(&ctx))?;
+                let env = spawn::check_env(args.env, wildcard(&ctx), false)?;
                 let cwd = cwd_of(&ctx, &args.cwd).await?;
                 let program = sidecar::program_on(app.clone(), args.program.clone()).await?;
                 let reply = spawn::spawn_command(

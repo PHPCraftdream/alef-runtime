@@ -2,9 +2,11 @@
 // Stages one package outside its private workspace copy and runs npm publish (real or --dry-run).
 //   node scripts/release/publish-package.mjs <package dir> <version> [--dry-run]
 
-import { cpSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { cpSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -58,8 +60,10 @@ export function stagedManifest(manifest, version) {
   delete staged.private;
   // The generator emits platform packages at this version; the placeholder in the meta
   // package resolves to it at release time.
-  for (const [name, value] of Object.entries(staged.optionalDependencies ?? {})) {
-    if (value === 'workspace-version-placeholder') staged.optionalDependencies[name] = version;
+  for (const field of ['dependencies', 'optionalDependencies']) {
+    for (const [name, value] of Object.entries(staged[field] ?? {})) {
+      if (value === 'workspace-version-placeholder') staged[field][name] = version;
+    }
   }
   if (filesToCopy(manifest) && staged.scripts) {
     for (const hook of BUILD_LIFECYCLE) delete staged.scripts[hook];
@@ -68,7 +72,52 @@ export function stagedManifest(manifest, version) {
   return staged;
 }
 
-function run(args) {
+export function registryVersionUrl(name, version, registry = process.env.NPM_CONFIG_REGISTRY ?? process.env.npm_config_registry ?? 'https://registry.npmjs.org') {
+  const base = registry.replace(/\/+$/, '');
+  // scoped names keep the leading @ so the registry sees @scope%2Fname.
+  const encoded = encodeURIComponent(name).replace(/^%40/, '@');
+  return `${base}/${encoded}/${version}`;
+}
+
+export async function publishedIntegrity(name, version, fetchImpl = fetch, registry) {
+  const url = registryVersionUrl(name, version, registry);
+  const response = await fetchImpl(url, { headers: { accept: 'application/json' } });
+  if (response.status === 404) return undefined;
+  if (!response.ok) throw new Error(`${name}@${version}: registry answered ${response.status} for ${url}`);
+  const body = await response.json();
+  const integrity = body?.dist?.integrity;
+  if (typeof integrity !== 'string' || integrity.length === 0) {
+    throw new Error(`${name}@${version}: registry metadata has no dist.integrity`);
+  }
+  return integrity;
+}
+
+export function decidePublish({ name, version, localIntegrity, remoteIntegrity }) {
+  if (remoteIntegrity === undefined) return 'publish';
+  if (remoteIntegrity === localIntegrity) return 'skip';
+  throw new Error(`${name}@${version} is already published with integrity ${remoteIntegrity}; local build has ${localIntegrity}`);
+}
+
+// The integrity of the tarball npm would publish: computed from `npm pack` in a temp dir.
+function packedIntegrity(staging, manifest) {
+  const packDir = mkdtempSync(path.join(tmpdir(), 'alef-pack-'));
+  try {
+    const result = spawnSync('npm', ['pack', '--pack-destination', packDir], {
+      cwd: staging, encoding: 'utf8', shell: process.platform === 'win32', timeout: 120000,
+    });
+    if (result.status !== 0) {
+      throw new Error(`${manifest.name}: npm pack failed: ${(result.stderr || result.error?.message || '').trim() || 'unknown error'}`);
+    }
+    const tarballs = readdirSync(packDir).filter(file => file.endsWith('.tgz'));
+    if (tarballs.length !== 1) throw new Error(`${manifest.name}: npm pack produced ${tarballs.length} tarballs`);
+    const digest = createHash('sha512').update(readFileSync(path.join(packDir, tarballs[0]))).digest('base64');
+    return `sha512-${digest}`;
+  } finally {
+    rmSync(packDir, { recursive: true, force: true });
+  }
+}
+
+async function run(args) {
   const dry = args.includes('--dry-run');
   const positional = args.filter(a => a !== '--dry-run');
   if (positional.length !== 2) {
@@ -84,6 +133,15 @@ function run(args) {
   copyInto(dir, staging, manifest);
   // npm refuses private packages: the private workspace copy is published through the staged manifest.
   writeFileSync(path.join(staging, 'package.json'), `${JSON.stringify(stagedManifest(manifest, version), null, 2)}\n`);
+  if (!dry) {
+    const localIntegrity = packedIntegrity(staging, manifest);
+    const remoteIntegrity = await publishedIntegrity(manifest.name, version);
+    const decision = decidePublish({ name: manifest.name, version, localIntegrity, remoteIntegrity });
+    if (decision === 'skip') {
+      console.log(`publish-package: skipped ${manifest.name}@${version} (already published with the same integrity)`);
+      return;
+    }
+  }
   const npmArgs = dry
     ? ['publish', '--dry-run', '--access', 'public']
     : ['publish', '--access', 'public', '--provenance'];
@@ -101,10 +159,8 @@ function run(args) {
 
 const isMain = process.argv[1] && process.argv[1] === fileURLToPath(import.meta.url);
 if (isMain) {
-  try {
-    run(process.argv.slice(2));
-  } catch (error) {
+  run(process.argv.slice(2)).catch(error => {
     console.error(`publish-package: ${error.message}`);
     process.exitCode = 1;
-  }
+  });
 }

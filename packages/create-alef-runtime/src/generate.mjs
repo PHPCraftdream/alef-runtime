@@ -1,13 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import { readFileSync } from 'node:fs';
 import { lstat, readdir, readFile, realpath, mkdir, open, unlink, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateOptions } from './validate.mjs';
 import { iconPng } from './icon.mjs';
 
+// Publishable packages share one release version, so API/TOOLS ranges follow this package's version.
+export function dependencyRanges(version) {
+  if (typeof version !== 'string' || !/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(version)) {
+    throw new Error(`Invalid package version: ${version}`);
+  }
+  return Object.freeze({ API: `^${version}`, TOOLS: `^${version}` });
+}
+const generatorVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 // Rsbuild is pinned to the exact version the template was verified with. Vite 6 supports Node 22;
 // use its major range rather than inventing an unobserved patch version.
-export const versions = Object.freeze({ API: '^0.1.0', TOOLS: '^0.1.0', RSBUILD: '2.2.9', VITE: '^6.0.0' });
+export const versions = Object.freeze({ ...dependencyRanges(generatorVersion), RSBUILD: '2.2.9', VITE: '^6.0.0' });
 const templates = fileURLToPath(new URL('../templates/', import.meta.url));
 const moduleScript = '<script type="module" src="/src/main.js"></script>';
 const escapeHtml = value => value.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);

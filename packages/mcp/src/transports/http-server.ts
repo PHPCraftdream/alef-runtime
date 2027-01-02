@@ -8,6 +8,8 @@ export interface HttpOptions {
   host?: string; port?: number; path?: string; token?: string | false;
   checkHost?: boolean; checkOrigin?: boolean; hosts?: string[]; allowedOrigins?: string[]; origins?: string[];
   maxBodyBytes?: number; timeout?: number; maxSessions?: number;
+  /** A session without a request for this long gives way to a new one when all slots are taken. */
+  sessionIdle?: number;
 }
 export interface Request {
   method: string; url: string; headers: Headers; body: ReadableStream<Uint8Array> | null;
@@ -16,7 +18,10 @@ export interface Request {
 export interface NativeServer extends AsyncIterable<Request> {
   address: { host: string; port: number }; url: string; close(): Promise<void>;
 }
+interface Session { peer: Peer; used: number; busy: number }
 export interface HttpListener { address: NativeServer['address']; url: string; token?: string; close(): Promise<void> }
+type Answer = (status: number, body?: unknown, headers?: Record<string, string>) => Promise<void>;
+type Refuse = (status: number) => Promise<void>;
 /** Runtime http.serve owns document lifetime and closes native connections on document teardown. */
 export async function serveHttp(options: HttpOptions, attach: (transport: Transport) => Peer, serve: (options: ServeOptions) => Promise<NativeServer>): Promise<HttpListener> {
   const host = options.host ?? '127.0.0.1';
@@ -26,6 +31,8 @@ export async function serveHttp(options: HttpOptions, attach: (transport: Transp
   const timeout = duration(options.timeout);
   const limit = options.maxBodyBytes ?? 1024 * 1024;
   const maxSessions = options.maxSessions ?? 128;
+  const idle = options.sessionIdle ?? 30 * 60 * 1000;
+  if (!Number.isFinite(idle) || idle < 0) throw new Error('Session idle time must not be negative.');
   if (!Number.isInteger(limit) || limit <= 0 || !Number.isInteger(maxSessions) || maxSessions <= 0) throw new Error('Body and session limits must be positive integers.');
   const randomToken = async () => {
     const bytes = await bounded(runtime.crypto.random(32), timeout);
@@ -36,11 +43,25 @@ export async function serveHttp(options: HttpOptions, attach: (transport: Transp
   if (token !== undefined && (!token || /\s/.test(token))) throw new Error('Token must be a nonempty token without whitespace.');
   const origins = options.allowedOrigins ?? options.origins;
   const native = await serve({ host, port: options.port, hosts: options.hosts, origins, answerTimeout: timeout });
-  const sessions = new Map<string, Peer>();
+  const sessions = new Map<string, Session>();
   const controller = new AbortController();
   let closed = false;
+  let starting = 0;
+  // A client that vanishes without DELETE would hold its slot for ever: the longest idle one gives way.
+  const evict = () => {
+    let oldest: string | undefined;
+    let since = Date.now() - idle;
+    for (const [id, session] of sessions) {
+      if (session.busy === 0 && session.used <= since) { oldest = id; since = session.used; }
+    }
+    if (oldest === undefined) return false;
+    const { peer } = sessions.get(oldest)!;
+    sessions.delete(oldest);
+    void peer.close().catch(() => {});
+    return true;
+  };
   const handle = async (request: Request) => {
-    const answer = (status: number, body?: unknown, headers: Record<string, string> = {}) => request.respond({ status, headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const answer: Answer = (status, body, headers = {}) => request.respond({ status, headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     const refuse = async (status: number) => { void request.body?.cancel().catch(() => {}); await answer(status); };
     const authority = request.headers.get('host');
     const port = native.address.port;
@@ -60,7 +81,8 @@ export async function serveHttp(options: HttpOptions, attach: (transport: Transp
     if (request.method === 'GET') return refuse(405);
     if (!['POST', 'DELETE'].includes(request.method)) return refuse(405);
     const sessionId = request.headers.get('mcp-session-id');
-    const peer = sessionId ? sessions.get(sessionId) : undefined;
+    const session = sessionId ? sessions.get(sessionId) : undefined;
+    const peer = session?.peer;
     if (sessionId && !peer) return refuse(404);
     const version = request.headers.get('mcp-protocol-version');
     if (version !== null && !revisions.some(revision => revision === version)) return refuse(400);
@@ -70,6 +92,11 @@ export async function serveHttp(options: HttpOptions, attach: (transport: Transp
       if (!peer || !sessionId) return refuse(400);
       sessions.delete(sessionId); await peer.close(); return refuse(204);
     }
+    if (session) session.busy++;
+    try { await post(request, answer, refuse, sessionId, peer); }
+    finally { if (session) { session.busy--; session.used = Date.now(); } }
+  };
+  const post = async (request: Request, answer: Answer, refuse: Refuse, sessionId: string | null, peer: Peer | undefined) => {
     if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) return refuse(415);
     const accept = request.headers.get('accept') ?? '';
     if (!accept.includes('application/json') || !accept.includes('text/event-stream')) return refuse(406);
@@ -79,30 +106,32 @@ export async function serveHttp(options: HttpOptions, attach: (transport: Transp
       const oversized = error instanceof Error && error.message === 'Body too large.';
       return answer(oversized ? 413 : 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: oversized ? 'Body too large.' : 'Parse error.' } });
     }
-    let current = peer;
-    let id = sessionId;
-    let fresh = false;
-    if (!current) {
+    if (!peer) {
       if (!object(message) || message.method !== 'initialize' || !Object.hasOwn(message, 'id')) return answer(400);
-      if (sessions.size >= maxSessions) return answer(503);
-      current = attach({ send: async () => {}, start: () => {}, close: async () => {} });
-      id = await randomToken(); fresh = true;
+      if (sessions.size + starting >= maxSessions && !evict()) return answer(503);
+      starting++;
+      try { await dispatch(message, answer, attach({ send: async () => {}, start: () => {}, close: async () => {} }), await randomToken(), true); }
+      finally { starting--; }
+      return;
     }
+    await dispatch(message, answer, peer, sessionId!, false);
+  };
+  const dispatch = async (message: unknown, answer: Answer, current: Peer, id: string, fresh: boolean) => {
     const dispatchController = new AbortController();
     const response = await bounded(current.dispatch(message, dispatchController.signal), timeout, controller.signal, () => dispatchController.abort(new Error('HTTP dispatch timed out or closed.'))).catch(() => ({ jsonrpc: '2.0', id: object(message) ? message.id ?? null : null, error: { code: -32603, message: 'Request timed out.' } }));
     if (fresh) {
       if (!object(response) || !Object.hasOwn(response, 'result')) { await current.close(); return answer(400, response); }
-      sessions.set(id!, current);
+      sessions.set(id, { peer: current, used: Date.now(), busy: 0 });
     }
-    await answer(response === undefined ? 202 : 200, response, { 'mcp-session-id': id! });
+    await answer(response === undefined ? 202 : 200, response, { 'mcp-session-id': id });
   };
   void (async () => {
     try { for await (const request of native) void handle(request).catch(() => {}); }
-    finally { controller.abort(); for (const peer of sessions.values()) peer.end(); sessions.clear(); }
+    finally { controller.abort(); for (const { peer } of sessions.values()) peer.end(); sessions.clear(); }
   })().catch(() => {});
   return { address: native.address, url: `${native.url}${path}`, token, async close() {
     if (closed) return;
     closed = true; controller.abort();
-    await Promise.allSettled([...sessions.values()].map(peer => peer.close())); sessions.clear(); await native.close();
+    await Promise.allSettled([...sessions.values()].map(({ peer }) => peer.close())); sessions.clear(); await native.close();
   } };
 }

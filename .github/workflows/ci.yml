@@ -35,6 +35,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # CI-only Cargo parallelism: 2 jobs fit the memory of the smaller runners when the Servo
+  # runtime links; local runs keep the default of 1 (scripts/cargo.mjs).
+  ALEF_CARGO_JOBS: "2"
   # scripts/cargo.mjs наследует окружение — sccache подхватывается и через npm-скрипты.
   RUSTC_WRAPPER: sccache
   SCCACHE_GHA_ENABLED: "true"
@@ -66,22 +69,33 @@ jobs:
       - id: plan
         env:
           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
+          AFTER: ${{ github.sha }}
+          INPUT_FULL: ${{ inputs.full == true }}
+          INPUT_MACOS: ${{ inputs.macos == true }}
+          INPUT_CRATES: ${{ inputs.crates }}
+          INPUT_E2E: ${{ inputs.e2e }}
         run: |
           node scripts/ci/plan.mjs \
-            --event "${{ github.event_name }}" \
-            --ref "${{ github.ref }}" \
-            --before "${{ github.event.before || github.event.pull_request.base.sha }}" \
-            --after "${{ github.sha }}" \
-            --full "${{ inputs.full == true }}" \
-            --macos "${{ inputs.macos == true }}" \
-            --crates "${{ inputs.crates }}" \
-            --e2e "${{ inputs.e2e }}"
+            --event "$EVENT" \
+            --ref "$REF" \
+            --before "$BEFORE" \
+            --after "$AFTER" \
+            --full "$INPUT_FULL" \
+            --macos "$INPUT_MACOS" \
+            --crates "$INPUT_CRATES" \
+            --e2e "$INPUT_E2E"
 
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     needs: plan
+    env:
+      CRATES: ${{ needs.plan.outputs.crates }}
+      E2E_PLAN: ${{ needs.plan.outputs.e2e }}
     strategy:
       fail-fast: false
       # Матрица целиком приходит из плана (affected.json: platforms): полный прогон — Windows и Linux, перед релизом (release-check/**, тег v*, macos=true) ещё macOS; затронутый — ubuntu-24.04. Свой include здесь добавил бы все ОС снова.
@@ -208,7 +222,7 @@ jobs:
 
       - name: Rust tests (affected crates)
         if: needs.plan.outputs.crates_all != 'true'
-        run: node scripts/ci/test-crates.mjs "${{ needs.plan.outputs.crates }}"
+        run: node scripts/ci/test-crates.mjs
 
       # Шаг ставит то, что фиче media-system нужно сверх Servo: заголовки ALSA для cpal;
       # путь v4l у nokhwa работает на чистых Rust-ioctl и системных пакетов не требует.
@@ -258,8 +272,9 @@ jobs:
           dbus-run-session -- bash -c 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" node scripts/cargo.mjs test --locked --workspace -- --ignored dbus_ --test-threads=1'
 
       # The ts-rs export tests link alef-modules, which on Linux needs glib/gio/gdk-pixbuf (the icons
-      # and the context menu). Runs that skip the Servo prerequisites above (a change of JS only) need
-      # these too; a docs-only change cannot move the generated types and skips the step.
+      # and the context menu). Runs that skip the Servo prerequisites above (a scripts-only change
+      # selects no e2e scenario) need these too; a docs-only change cannot move the generated types
+      # and skips the step.
       - name: Types prerequisites (Linux)
         if: runner.os == 'Linux' && needs.plan.outputs.docs_only != 'true'
         run: |
@@ -375,12 +390,12 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         # The window scenarios (maximize, resize events) need a window manager; openbox is the smallest.
         run: |
-          only=""
-          if [ "${{ needs.plan.outputs.e2e }}" != "all" ]; then
-            only="--only ${{ needs.plan.outputs.e2e }}"
+          only=()
+          if [ "$E2E_PLAN" != "all" ]; then
+            only=(--only "$E2E_PLAN")
           fi
           ulimit -c unlimited
-          xvfb-run -a -s "-screen 0 1280x1024x24" sh -c "openbox >/dev/null 2>&1 & sleep 2; exec node tests/e2e/run.mjs --exe backend/target/debug/alef --timeout-s 150 --verbose $only"
+          xvfb-run -a -s "-screen 0 1280x1024x24" sh -c 'openbox >/dev/null 2>&1 & sleep 2; exec node tests/e2e/run.mjs --exe backend/target/debug/alef --timeout-s 150 --verbose "$@"' run "${only[@]}"
 
       # WGL on a GPUless Windows runner cannot create a context (#107, #116): only the no-window
       # scenarios run unconditionally; the windowed groups run after a successful ANGLE build.
@@ -389,86 +404,86 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "console,service,service-signal,arguments,launch-modes,mcp-stdio,startup,startup-timing,warm,manifest" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "console,service,service-signal,arguments,launch-modes,mcp-stdio,startup,startup-timing,warm,manifest" --exe backend/target/debug/alef.exe --timeout-s 150
 
       # Independent groups run even when an earlier group fails (#117).
       - name: "e2e (alef on Servo, Windows, window: core)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "core" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "core" --exe backend/target/debug/alef.exe --timeout-s 150
 
       - name: "e2e (alef on Servo, Windows, window: window)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "window" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "window" --exe backend/target/debug/alef.exe --timeout-s 150
 
       - name: "e2e (alef on Servo, Windows, window: csp)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "csp" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "csp" --exe backend/target/debug/alef.exe --timeout-s 150
 
       - name: "e2e (alef on Servo, Windows, window: permissions)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "permissions" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "permissions" --exe backend/target/debug/alef.exe --timeout-s 150
 
       - name: "e2e (alef on Servo, Windows, transport/development: induced, dev)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "induced,dev" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "induced,dev" --exe backend/target/debug/alef.exe --timeout-s 150
 
       - name: "e2e (alef on Servo, Windows, consent: decisions)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "consent,narrowing,ask,cancel,decisions" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "consent,narrowing,ask,cancel,decisions" --exe backend/target/debug/alef.exe --timeout-s 150
 
       - name: "e2e (alef on Servo, Windows, apps UI/settings/singleton)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "apps-ui,settings-ui,window-singleton" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "apps-ui,settings-ui,window-singleton" --exe backend/target/debug/alef.exe --timeout-s 150
 
       - name: "e2e (alef on Servo, Windows, apps data)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "apps-data" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "apps-data" --exe backend/target/debug/alef.exe --timeout-s 150
 
       - name: "e2e (alef on Servo, Windows, lifecycle/integration: app)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "app,quit,relaunch,instance,restore,autostart,deeplink,devflow,devtools,control" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "app,quit,relaunch,instance,restore,autostart,deeplink,devflow,devtools,control" --exe backend/target/debug/alef.exe --timeout-s 150
 
       - name: "e2e (alef on Servo, Windows, desktop/system/processes: modules)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "system,desktop,menu,context-menu,tray,shortcut,shortcut-denied,shortcut-substitute,cli,cli-substitute,cli-commands" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "system,desktop,menu,context-menu,tray,shortcut,shortcut-denied,shortcut-substitute,cli,cli-substitute,cli-commands" --exe backend/target/debug/alef.exe --timeout-s 150
 
       - name: "e2e (alef on Servo, Windows, data: modules)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "fs,fs-substitute,sqlite,sqlite-substitute,store,log,crypto,webcrypto,secrets,secrets-substitute,secrets-denied" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "fs,fs-substitute,sqlite,sqlite-substitute,store,log,crypto,webcrypto,secrets,secrets-substitute,secrets-denied" --exe backend/target/debug/alef.exe --timeout-s 150
 
       - name: "e2e (alef on Servo, Windows, network/MCP: modules)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "http,http-substitute,socket,socket-substitute,websocket,websocket-substitute,serve,serve-substitute,mcp,ai,ai-threat,media" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "http,http-substitute,socket,socket-substitute,websocket,websocket-substitute,serve,serve-substitute,mcp,ai,ai-threat,media" --exe backend/target/debug/alef.exe --timeout-s 150
 
       - name: "e2e (alef on Servo, Windows, origin/packaging extras)"
         if: runner.os == 'Windows' && !cancelled() && steps.build_windows_angle.outcome == 'success' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 30
         shell: bash
-        run: node scripts/ci/e2e/group.mjs --plan "${{ needs.plan.outputs.e2e }}" --group "origin,webcrypto-undeclared,webcrypto-substitute,package,no-extract,updater" --exe backend/target/debug/alef.exe --timeout-s 150
+        run: node scripts/ci/e2e/group.mjs --plan "$E2E_PLAN" --group "origin,webcrypto-undeclared,webcrypto-substitute,package,no-extract,updater" --exe backend/target/debug/alef.exe --timeout-s 150
 
       # macOS has a WindowServer, so every canonical group runs like on a developer machine
       # (quiet mode is the default outside Linux); skips are declared in the scenarios themselves
@@ -481,7 +496,7 @@ jobs:
         if: runner.os == 'macOS' && needs.plan.outputs.e2e != 'none'
         timeout-minutes: 185
         shell: bash
-        run: node scripts/ci/e2e/os.mjs --plan "${{ needs.plan.outputs.e2e }}" --exe backend/target/debug/alef --timeout-s 150
+        run: node scripts/ci/e2e/os.mjs --plan "$E2E_PLAN" --exe backend/target/debug/alef --timeout-s 150
 
       - name: Upload executable
         if: runner.os != 'Windows' && (needs.plan.outputs.crates_all == 'true' || needs.plan.outputs.crates != '' || needs.plan.outputs.e2e != 'none')
