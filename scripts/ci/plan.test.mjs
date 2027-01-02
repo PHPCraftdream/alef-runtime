@@ -455,9 +455,9 @@ test('a_js_only_change_skips_rust_tests_and_runs_core_and_the_module_scenarios',
   assert.equal(p.crates_all, false);
   assert.equal(p.e2e, 'core');
   assert.deepEqual(p.os, data.runners_all);
-  const data_ = plan(['packages/api/src/data/sqlite.ts']);
-  assert.deepEqual(data_.crates, []);
-  assert.equal(data_.e2e, 'core,crypto,fs,log,secrets,sqlite,store,webcrypto');
+  const sqliteChange = plan(['packages/api/src/data/sqlite.ts']);
+  assert.deepEqual(sqliteChange.crates, []);
+  assert.equal(sqliteChange.e2e, 'core,crypto,fs,log,secrets,sqlite,store,webcrypto');
 });
 
 test('api_module_directories_select_the_e2e_scenarios_of_their_module', () => {
