@@ -30,7 +30,10 @@ use std::{
 
 use alef_core::{
     registry::{command::Reply, context::CallContext, dispatch::Registry},
-    security::{consent::Decision, permissions::Permission},
+    security::{
+        consent::Decision,
+        permissions::{Permission, Reach},
+    },
     AlefError, ErrorCode,
 };
 use serde::Deserialize;
@@ -458,7 +461,11 @@ struct Pair {
 impl Pair {
     /// What the user decided for the right of this command (the address, the path) picks the desktop.
     fn pick(&self, ctx: &CallContext) -> Arc<dyn ShellBackend> {
-        if ctx.decision() == Decision::Substitute {
+        self.backend(ctx.decision())
+    }
+    /// The desktop of a decision: the stand-in when the user chose one.
+    fn backend(&self, decision: Decision) -> Arc<dyn ShellBackend> {
+        if decision == Decision::Substitute {
             self.stand_in.clone()
         } else {
             self.real.clone()
@@ -553,18 +560,26 @@ pub(crate) fn register(
                 Ok(Reply::Json(serde_json::Value::Null))
             }
         })?;
+    let this = pair.clone();
     registry
         .command::<PathArgs>("shell.trash")?
-        .permission(Permission::FsWrite, |args| Some(args.path.clone()))
-        .substitutes()
+        // A link is trashed itself, not what it leads to; a dangling link is still an entry.
         .handler(move |ctx, args| {
-            let backend = pair.pick(&ctx);
+            let this = this.clone();
             async move {
-                let path = ctx.permissions.authorize_path(
-                    Permission::FsWrite,
-                    Some(&args.path),
-                    &ctx.grants(),
-                )?;
+                let grants = ctx.grants();
+                let authorized = ctx
+                    .permissions
+                    .clone()
+                    .authorize_at_async(
+                        Permission::FsWrite,
+                        Some(&args.path),
+                        &grants,
+                        Reach::Entry,
+                    )
+                    .await?;
+                let path = authorized.path;
+                let backend = this.backend(authorized.decision);
                 ctx.permissions.check_tree(Permission::FsWrite, &path)?;
                 existing(&path)?;
                 blocking(&backend, move |b| b.trash(&path)).await?;
