@@ -49,6 +49,10 @@ test('rewriteApiSpecifiers_maps_known_api_sources_and_rejects_unknown', () => {
     "import { cli } from '@alef-runtime/api/cli';",
   );
   assert.equal(
+    rewriteApiSpecifiers("type C = import('../../../api/src/core/events.ts').Cancelable;"),
+    "type C = import('@alef-runtime/api/core').Cancelable;",
+  );
+  assert.equal(
     rewriteRelativeTsSpecifiers("export { mcp } from './index.ts';"),
     "export { mcp } from './index.js';",
   );

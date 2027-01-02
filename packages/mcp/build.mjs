@@ -23,6 +23,8 @@ function apiSubpaths() {
     if (subpath.endsWith('/types')) continue;
     map.set(source.replace(/^\.\/src\//, '').replace(/\.ts$/, ''), subpath.replace(/^\.\//, ''));
   }
+  // Emitted declarations name the files behind the core barrel, which hands out their public names.
+  for (const file of ['errors', 'transport', 'stream', 'events']) map.set(`core/${file}`, 'core');
   return map;
 }
 
