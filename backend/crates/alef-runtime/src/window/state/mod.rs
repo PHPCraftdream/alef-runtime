@@ -4,6 +4,7 @@ pub(super) mod rendering;
 pub(super) mod resize_wait;
 pub(super) mod restore;
 pub(crate) mod timing;
+pub(super) mod wake;
 pub(super) mod warm;
 
 use std::cell::Cell;
@@ -139,8 +140,17 @@ impl State {
         self.webview.paint();
         self.trace_present("redraw", None, false);
         self.rendering.present();
-        self.next_frame = Instant::now() + Duration::from_millis(16);
+        self.next_frame = Instant::now() + wake::FRAME_INTERVAL;
         Ok(())
+    }
+
+    /// Whether the window is on screen: shown and not minimized. Quiet mode keeps both values in
+    /// `Pretended`, because its system window is never shown.
+    pub(super) fn shown(&self) -> bool {
+        match &self.quiet {
+            Some(pretended) => wake::on_screen(Some(pretended.visible), Some(pretended.minimized)),
+            None => wake::on_screen(self.window.is_visible(), self.window.is_minimized()),
+        }
     }
 
     /// Shows the window the first time there is something to show. Before that it is an unpainted
