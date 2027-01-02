@@ -280,9 +280,9 @@ where
     F: std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
 {
     let waited = match limit {
-        Some(limit) => tokio::time::timeout(limit, wait)
-            .await
-            .map_err(|_| AlefError::new(ErrorCode::Timeout, "the process did not finish in time"))?,
+        Some(limit) => tokio::time::timeout(limit, wait).await.map_err(|_| {
+            AlefError::new(ErrorCode::Timeout, "the process did not finish in time")
+        })?,
         None => wait.await,
     };
     Ok(waited?)

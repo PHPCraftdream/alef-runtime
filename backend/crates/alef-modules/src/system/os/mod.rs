@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `os`: platform facts, power notifications, and the desktop theme.
-use std::sync::{Arc, OnceLock};
 #[cfg(not(windows))]
 use std::process::Command;
+use std::sync::{Arc, OnceLock};
 
 use alef_core::{
     registry::{dispatch::Registry, host::Host},
@@ -81,12 +81,7 @@ fn os_release_version(text: &str) -> Option<String> {
 
 /// Formats a Windows version as `major.minor.build[.ubr]`.
 #[cfg(any(windows, test))]
-fn format_windows_version(
-    major: u32,
-    minor: u32,
-    build: &str,
-    ubr: Option<u32>,
-) -> Option<String> {
+fn format_windows_version(major: u32, minor: u32, build: &str, ubr: Option<u32>) -> Option<String> {
     let build = build.trim();
     if build.is_empty() {
         return None;

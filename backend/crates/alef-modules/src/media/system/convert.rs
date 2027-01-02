@@ -321,10 +321,7 @@ mod tests {
         assert_eq!(out.len(), 16);
         assert_eq!(
             out,
-            vec![
-                255, 255, 255, 255, 0, 0, 0, 255,
-                255, 255, 255, 255, 0, 0, 0, 255,
-            ]
+            vec![255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255,]
         );
         // Shrinking again drops the trailing pixels instead of keeping stale bytes.
         assert!(rgba_from_yuyv_into(&[235, 128, 16, 128], 2, 1, &mut out));

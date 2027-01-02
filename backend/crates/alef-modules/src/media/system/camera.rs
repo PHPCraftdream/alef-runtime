@@ -584,13 +584,7 @@ fn frame_pixel(format: FrameFormat) -> Option<PixelFormat> {
         _ => return None,
     })
 }
-fn rgba_into(
-    format: FrameFormat,
-    data: &[u8],
-    width: u32,
-    height: u32,
-    out: &mut Vec<u8>,
-) -> bool {
+fn rgba_into(format: FrameFormat, data: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> bool {
     match format {
         FrameFormat::RAWRGB => rgba_from_rgb_into(data, width, height, out),
         FrameFormat::RAWBGR => rgba_from_bgr_into(data, width, height, out),
@@ -714,8 +708,14 @@ mod tests {
 
     #[test]
     fn first_frame_timeout_is_five_seconds() {
-        assert_eq!(frame_timeout(1, Duration::from_secs(1)), FIRST_FRAME_TIMEOUT);
-        assert_eq!(frame_timeout(2, Duration::from_secs(1)), Duration::from_secs(1));
+        assert_eq!(
+            frame_timeout(1, Duration::from_secs(1)),
+            FIRST_FRAME_TIMEOUT
+        );
+        assert_eq!(
+            frame_timeout(2, Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
         assert!(FIRST_FRAME_TIMEOUT >= Duration::from_secs(5));
     }
 

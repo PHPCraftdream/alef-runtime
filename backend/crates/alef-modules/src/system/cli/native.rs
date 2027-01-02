@@ -47,8 +47,7 @@ impl Drop for InheritGuard {
 
 /// Adds `CREATE_NO_WINDOW` only when the caller has no console to hand the child.
 fn process_creation_flags(has_console: bool) -> u32 {
-    let mut flags =
-        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+    let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
     if !has_console {
         flags |= CREATE_NO_WINDOW;
     }

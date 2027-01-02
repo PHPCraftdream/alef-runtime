@@ -273,18 +273,12 @@ impl AudioSink {
 
     /// Records the rate the device actually negotiated.
     pub fn set_rate(&self, rate: u32) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .rate = Some(rate);
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).rate = Some(rate);
     }
 
     /// The negotiated device rate, if a backend set one.
     pub fn rate(&self) -> Option<u32> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .rate
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).rate
     }
 
     /// Waits up to `timeout` for the attached output ring to empty.
