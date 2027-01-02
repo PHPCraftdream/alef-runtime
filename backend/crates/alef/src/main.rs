@@ -35,6 +35,8 @@ async fn launch_main() -> ExitCode {
     if from_shell {
         arguments.remove(0);
         shell::release_console();
+    } else if alef_launch::args::is_broker_autostart(&arguments) {
+        shell::release_console();
     }
     let (code, message) = match dispatch::launch(arguments).await {
         Ok(code) => return ExitCode::from(code),

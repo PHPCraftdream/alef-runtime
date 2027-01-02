@@ -28,8 +28,11 @@ export async function upload(id: number, body: Body, options: Cancelable): Promi
       for (;;) {
         options.signal?.throwIfAborted();
         const { done, value } = await reader.read();
-        options.signal?.throwIfAborted();
-        if (done) break;
+        if (done) {
+          // A source cancelled by the signal ends too: a cut body must not be ended as a whole one.
+          options.signal?.throwIfAborted();
+          break;
+        }
         await writable.write(value);
       }
     }

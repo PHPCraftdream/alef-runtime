@@ -76,7 +76,7 @@ struct Labels {
 
 struct MenuIface {
     clicks: crossbeam_channel::Sender<i32>,
-    labels: Labels,
+    labels: Arc<Mutex<Labels>>,
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
@@ -211,7 +211,8 @@ impl MenuIface {
         if parent_id != 0 {
             return Err(zbus::fdo::Error::Failed("no such menu id".into()));
         }
-        Ok((1, layout(&self.labels).map_err(failed)?))
+        let labels = self.labels.lock().expect("menu labels");
+        Ok((1, layout(&labels).map_err(failed)?))
     }
 
     /// Per the dbusmenu spec: `(u revision, a(ia{sv}))`.
@@ -223,6 +224,7 @@ impl MenuIface {
         u32,
         Vec<(i32, std::collections::HashMap<String, OwnedVariant>)>,
     )> {
+        let labels = self.labels.lock().expect("menu labels");
         let nodes = ids
             .iter()
             .filter(|id| {
@@ -234,9 +236,9 @@ impl MenuIface {
                 (
                     *id,
                     props(match *id {
-                        pure::SHOW_APPS_ITEM => &self.labels.apps,
-                        pure::SHOW_SETTINGS_ITEM => &self.labels.settings,
-                        _ => &self.labels.quit,
+                        pure::SHOW_APPS_ITEM => &labels.apps,
+                        pure::SHOW_SETTINGS_ITEM => &labels.settings,
+                        _ => &labels.quit,
                     }),
                 )
             })
@@ -280,23 +282,15 @@ fn unavailable(error: impl std::fmt::Display) -> io::Error {
 /// Exports the item and menu objects and registers the item at the watcher.
 async fn export(
     conn: &Connection,
-    prepared: &Prepared,
     clicks: crossbeam_channel::Sender<i32>,
+    item_state: Arc<Mutex<ItemState>>,
+    menu_labels: Arc<Mutex<Labels>>,
 ) -> io::Result<()> {
     let server: &ObjectServer = conn.object_server();
     let menu_path: ObjectPath<'static> =
         ObjectPath::try_from(format!("{ITEM_PATH}/menu")).map_err(to_io)?;
-    let state = Arc::new(Mutex::new(ItemState {
-        tooltip: prepared.tooltip.clone(),
-        pixmap: {
-            let width = i32::try_from(prepared.icon.width).map_err(io::Error::other)?;
-            let height = i32::try_from(prepared.icon.height).map_err(io::Error::other)?;
-            (width, height, tray_pure::argb32(&prepared.icon))
-        },
-        menu_path: menu_path.clone(),
-    }));
     server
-        .at(ITEM_PATH, ItemIface { state })
+        .at(ITEM_PATH, ItemIface { state: item_state })
         .await
         .map_err(to_io)?;
     server
@@ -304,11 +298,7 @@ async fn export(
             menu_path.as_str(),
             MenuIface {
                 clicks,
-                labels: Labels {
-                    apps: prepared.show_apps_label.clone(),
-                    settings: prepared.show_settings_label.clone(),
-                    quit: prepared.quit_label.clone(),
-                },
+                labels: menu_labels,
             },
         )
         .await
@@ -349,7 +339,28 @@ pub(crate) fn run_with(
     let conn =
         connect().map_err(|error| unavailable(format!("no session bus or SNI host: {error}")))?;
     let (clicks, received) = bounded::<i32>(CLICKS);
-    if let Err(error) = zbus::block_on(export(&conn, &prepared, clicks)) {
+    let menu_path: ObjectPath<'static> =
+        ObjectPath::try_from(format!("{ITEM_PATH}/menu")).map_err(to_io)?;
+    let item_state = Arc::new(Mutex::new(ItemState {
+        tooltip: prepared.tooltip.clone(),
+        pixmap: {
+            let width = i32::try_from(prepared.icon.width).map_err(io::Error::other)?;
+            let height = i32::try_from(prepared.icon.height).map_err(io::Error::other)?;
+            (width, height, tray_pure::argb32(&prepared.icon))
+        },
+        menu_path,
+    }));
+    let menu_labels = Arc::new(Mutex::new(Labels {
+        apps: prepared.show_apps_label.clone(),
+        settings: prepared.show_settings_label.clone(),
+        quit: prepared.quit_label.clone(),
+    }));
+    if let Err(error) = zbus::block_on(export(
+        &conn,
+        clicks,
+        Arc::clone(&item_state),
+        Arc::clone(&menu_labels),
+    )) {
         zbus::block_on(unexport(&conn));
         return Err(error);
     }
@@ -358,6 +369,18 @@ pub(crate) fn run_with(
     shutdown.arm(Box::new(move || {
         let _ = wake_send.send(());
     }));
+    let (relabel_send, relabel_recv) = bounded::<()>(1);
+    shutdown.arm_relabel(Box::new(move || {
+        let _ = relabel_send.send(());
+    }));
+    if let Some(next) = shutdown.take_labels() {
+        item_state.lock().expect("item state").tooltip = next.tooltip;
+        *menu_labels.lock().expect("menu labels") = Labels {
+            apps: next.show_apps_label,
+            settings: next.show_settings_label,
+            quit: next.quit_label,
+        };
+    }
     if shutdown.requested() {
         zbus::block_on(unexport(&conn));
         return Ok(());
@@ -366,6 +389,7 @@ pub(crate) fn run_with(
     let result = loop {
         let mut select = Select::new();
         let _wake = select.recv(&wake_recv);
+        let _relabel = select.recv(&relabel_recv);
         let _click = select.recv(&received);
         // Poll, never block forever: exit() and the watcher check stay live. Readiness only:
         // a selected operation dropped uncompleted panics.
@@ -380,6 +404,14 @@ pub(crate) fn run_with(
                 Err(error) => break error == TryRecvError::Disconnected,
             }
         };
+        if let Some(next) = shutdown.take_labels() {
+            item_state.lock().expect("item state").tooltip = next.tooltip;
+            *menu_labels.lock().expect("menu labels") = Labels {
+                apps: next.show_apps_label,
+                settings: next.show_settings_label,
+                quit: next.quit_label,
+            };
+        }
         if shutdown.requested() {
             break Ok(());
         }

@@ -5,7 +5,7 @@
 //! tray-icon/muda receivers, forwarded into the loop via `EventLoopProxy`, exactly
 //! like the document-bound native backend in `ui/integration/tray`.
 
-use super::{pure, Prepared, Shutdown};
+use super::{pure, BrokerTrayLabels, Prepared, Shutdown};
 use crate::ui::integration::forward::Forwarder;
 use std::{io, sync::Arc};
 use tray_icon::{TrayIconBuilder, TrayIconEvent};
@@ -19,6 +19,8 @@ use winit::{
 enum Wake {
     /// Drain the forwarded tray/menu events.
     Drain,
+    /// Apply updated tooltip and menu labels inside the live loop.
+    Relabel,
     /// The stop handle asked to exit.
     Exit,
 }
@@ -28,6 +30,8 @@ struct Loop {
     shutdown: Arc<Shutdown>,
     icon_events: Option<Forwarder<TrayIconEvent>>,
     menu_events: Option<Forwarder<muda::MenuEvent>>,
+    menu_items: Option<[muda::MenuItem; 3]>,
+    tray: Option<tray_icon::TrayIcon>,
 }
 
 impl ApplicationHandler<Wake> for Loop {
@@ -38,6 +42,13 @@ impl ApplicationHandler<Wake> for Loop {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
         match event {
             Wake::Exit => event_loop.exit(),
+            Wake::Relabel => {
+                if let Some(labels) = self.shutdown.take_labels() {
+                    if let (Some(items), Some(tray)) = (&self.menu_items, &self.tray) {
+                        apply_labels(items, tray, &labels);
+                    }
+                }
+            }
             Wake::Drain => {
                 if let Some(menu_events) = &mut self.menu_events {
                     for event in menu_events.drain() {
@@ -83,7 +94,7 @@ fn icon(prepared: &Prepared) -> io::Result<tray_icon::Icon> {
     .map_err(io::Error::other)
 }
 
-fn menu(prepared: &Prepared) -> io::Result<muda::Menu> {
+fn menu_with_items(prepared: &Prepared) -> io::Result<(muda::Menu, [muda::MenuItem; 3])> {
     let items: Vec<muda::MenuItem> = pure::entries(
         &prepared.show_apps_label,
         &prepared.show_settings_label,
@@ -100,7 +111,22 @@ fn menu(prepared: &Prepared) -> io::Result<muda::Menu> {
         &separator,
         &items[2] as &dyn muda::IsMenuItem,
     ];
-    muda::Menu::with_items(&references).map_err(io::Error::other)
+    let menu = muda::Menu::with_items(&references).map_err(io::Error::other)?;
+    let array: [muda::MenuItem; 3] = items
+        .try_into()
+        .map_err(|_| io::Error::other("expected 3 menu items"))?;
+    Ok((menu, array))
+}
+
+fn apply_labels(
+    items: &[muda::MenuItem; 3],
+    tray: &tray_icon::TrayIcon,
+    labels: &BrokerTrayLabels,
+) {
+    items[0].set_text(&labels.show_apps_label);
+    items[1].set_text(&labels.show_settings_label);
+    items[2].set_text(&labels.quit_label);
+    let _ = tray.set_tooltip(Some(&labels.tooltip));
 }
 
 pub(super) fn run(prepared: Prepared, shutdown: Arc<Shutdown>) -> io::Result<()> {
@@ -120,17 +146,27 @@ pub(super) fn run(prepared: Prepared, shutdown: Arc<Shutdown>) -> io::Result<()>
             let _ = proxy.send_event(Wake::Exit);
         })
     });
+    shutdown.arm_relabel({
+        let proxy = proxy.clone();
+        Box::new(move || {
+            let _ = proxy.send_event(Wake::Relabel);
+        })
+    });
     if shutdown.requested() {
         return Ok(());
     }
+    let (initial_menu, menu_items) = menu_with_items(&prepared)?;
     let tray = TrayIconBuilder::new()
         .with_id("alef-broker")
         .with_icon(icon(&prepared)?)
         .with_tooltip(&prepared.tooltip)
-        .with_menu(Box::new(menu(&prepared)?))
+        .with_menu(Box::new(initial_menu))
         .with_menu_on_left_click(false)
         .build()
         .map_err(io::Error::other)?;
+    if let Some(labels) = shutdown.take_labels() {
+        apply_labels(&menu_items, &tray, &labels);
+    }
     // Global receivers feed the loop through the proxy; `Drain` reads them.
     let icon_events = Some(Forwarder::start(TrayIconEvent::receiver().clone(), {
         let proxy = proxy.clone();
@@ -145,11 +181,13 @@ pub(super) fn run(prepared: Prepared, shutdown: Arc<Shutdown>) -> io::Result<()>
         shutdown,
         icon_events,
         menu_events,
+        menu_items: Some(menu_items),
+        tray: Some(tray),
     };
     let result = event_loop.run_app(&mut state).map_err(io::Error::other);
     // The loop is over: stop the forwarders and remove the icon.
     drop(state.menu_events.take());
     drop(state.icon_events.take());
-    drop(tray);
+    drop(state.tray.take());
     result
 }
