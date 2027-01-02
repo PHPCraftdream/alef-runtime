@@ -125,11 +125,211 @@ fn respond(
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     channel.start(head);
-    for chunk in body.chunks(CHUNK_BYTES) {
-        channel.body(chunk.to_vec());
+    if body.len() <= CHUNK_BYTES {
+        channel.body(body);
+    } else {
+        for chunk in body.chunks(CHUNK_BYTES) {
+            channel.body(chunk.to_vec());
+        }
     }
     channel.finish();
     drop(permit);
+}
+
+/// What a delivered response was: logged by the window-thread poller without touching Servo.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoadOutcome {
+    Served { mime: String, len: usize },
+    Failed(u16),
+}
+
+/// Hands a completed read result (or its HTTP status) to the response channel.
+pub(crate) fn deliver(
+    channel: &mut impl ResponseChannel,
+    csp: &str,
+    result: Result<super::AssetBytes, u16>,
+) -> LoadOutcome {
+    match result {
+        Ok(super::AssetBytes {
+            bytes,
+            mime,
+            permit,
+        }) => {
+            let served = bytes.len();
+            respond(channel, asset_head(&mime, csp), bytes, permit);
+            LoadOutcome::Served { mime, len: served }
+        }
+        Err(status) => {
+            respond(channel, error_head(status, csp), error_body(), None);
+            LoadOutcome::Failed(status)
+        }
+    }
+}
+
+/// Called from the reader task (possibly off the window thread) to wake the window event loop.
+pub(crate) type WakeFn = Arc<dyn Fn() + Send + Sync>;
+
+// std Mutex like SITE: plain callback slot, recover from poisoning.
+static WAKER: Mutex<Option<WakeFn>> = Mutex::new(None);
+
+pub(crate) fn set_waker(wake: WakeFn) {
+    *WAKER.lock().unwrap_or_else(|error| error.into_inner()) = Some(wake);
+}
+
+fn current_waker() -> Option<WakeFn> {
+    WAKER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// A load submitted on the window thread and its in-flight reader result.
+pub(crate) struct PendingLoad<L> {
+    pub(crate) load: L,
+    pub(crate) url: Url,
+    pub(crate) csp: String,
+    pub(crate) started: Option<std::time::Instant>,
+    receiver: tokio::sync::oneshot::Receiver<Result<super::AssetBytes, u16>>,
+}
+
+/// A completed load, ready to be handed to Servo on the window thread.
+pub(crate) struct ReadyResponse<L> {
+    pub(crate) load: L,
+    pub(crate) url: Url,
+    pub(crate) csp: String,
+    pub(crate) started: Option<std::time::Instant>,
+    pub(crate) result: Result<super::AssetBytes, u16>,
+}
+
+/// Loads whose readers are still running; `poll` drains the ones that finished.
+pub(crate) struct PendingLoads<L> {
+    pending: Vec<PendingLoad<L>>,
+}
+
+impl<L> Default for PendingLoads<L> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<L> PendingLoads<L> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit(
+        &mut self,
+        load: L,
+        url: Url,
+        method: Method,
+        site: Arc<Site>,
+        handle: tokio::runtime::Handle,
+        started: Option<std::time::Instant>,
+        wake: Option<WakeFn>,
+    ) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.pending.push(PendingLoad {
+            load,
+            url: url.clone(),
+            csp: site.csp.clone(),
+            started,
+            receiver,
+        });
+        let task_site = site.clone();
+        let task_path = url.path().to_owned();
+        // fire-and-forget: detached by design; if cancelled, dropping `sender` closes the oneshot.
+        handle.spawn(async move {
+            let result = read(&task_site, &method, &task_path).await;
+            let _ = sender.send(result);
+            if let Some(wake) = wake {
+                wake();
+            }
+        });
+    }
+
+    pub(crate) fn poll(&mut self) -> Vec<Result<ReadyResponse<L>, ()>> {
+        let mut ready = Vec::new();
+        let mut remaining = Vec::new();
+        for mut item in self.pending.drain(..) {
+            match item.receiver.try_recv() {
+                Ok(result) => ready.push(Ok(ReadyResponse {
+                    load: item.load,
+                    url: item.url,
+                    csp: item.csp,
+                    started: item.started,
+                    result,
+                })),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => remaining.push(item),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => ready.push(Err(())),
+            }
+        }
+        self.pending = remaining;
+        ready
+    }
+}
+
+thread_local! {
+    static PENDING: std::cell::RefCell<PendingLoads<WebResourceLoad>> =
+        const { std::cell::RefCell::new(PendingLoads::new()) };
+}
+
+/// Drains finished loads and delivers them to Servo on the window thread.
+pub(crate) fn poll_pending() {
+    let ready = PENDING.with(|pending| pending.borrow_mut().poll());
+    for response in ready {
+        match response {
+            Ok(ReadyResponse {
+                load,
+                url,
+                csp,
+                started,
+                result,
+            }) => {
+                let mut channel = ServoChannel {
+                    load: Some(load),
+                    url,
+                    pipeline: None,
+                };
+                match deliver(&mut channel, &csp, result) {
+                    LoadOutcome::Served { len, .. } => {
+                        if let Some(started) = started {
+                            eprintln!("origin: served {len} B in {:?}", started.elapsed());
+                        }
+                    }
+                    LoadOutcome::Failed(status) => {
+                        if log_calls() {
+                            eprintln!("origin: read failed with HTTP {status}");
+                        }
+                    }
+                }
+            }
+            Err(()) => {
+                if log_calls() {
+                    eprintln!("origin: reader task vanished");
+                }
+            }
+        }
+    }
+}
+
+/// Drops all in-flight loads without delivering them (the window thread is going away).
+pub(crate) fn clear_pending() {
+    PENDING.with(|pending| pending.borrow_mut().clear());
 }
 
 /// The https analogue of `DEFAULT_CSP`: `'self'` covers the https origin, `native:` stays
@@ -262,11 +462,24 @@ pub(crate) fn preferences_for(devtools_port: Option<u16>, entry: &Url) -> Prefer
     preferences
 }
 
-/// URL for logs without the fragment: the entry fragment carries the bridge capability.
-fn redact(url: &Url) -> String {
+/// URL for `ALEF_LOG_CALLS=1`: for the app origin strip query, fragment, and userinfo
+/// (the entry fragment carries the bridge capability); for external URLs log only the origin.
+fn log_target(url: &Url, site_origin: &str) -> String {
+    let origin = url.origin().ascii_serialization();
+    if origin != site_origin {
+        return origin;
+    }
     let mut clean = url.clone();
     clean.set_fragment(None);
+    clean.set_query(None);
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
     clean.to_string()
+}
+
+fn log_calls() -> bool {
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOG.get_or_init(|| std::env::var("ALEF_LOG_CALLS").is_ok_and(|value| value == "1"))
 }
 
 /// Response decision by method; pure so unit tests need no Servo types.
@@ -355,7 +568,16 @@ pub(crate) fn web_resource(load: WebResourceLoad) {
     };
     let request = load.request.clone();
     let url = request.url.clone().into_url();
-    eprintln!("origin: {} {}", request.method, redact(&url));
+    let logging = log_calls();
+    if logging {
+        eprintln!(
+            "origin: {} {}",
+            request.method,
+            log_target(&url, &site.origin)
+        );
+    }
+    let handle = tokio::runtime::Handle::current();
+    let started = logging.then(std::time::Instant::now);
     match classify(
         &site.origin,
         &site.allowed,
@@ -365,23 +587,30 @@ pub(crate) fn web_resource(load: WebResourceLoad) {
     ) {
         Classification::Untouched => return, // native:, about:, plain http, etc.
         Classification::Cancelled => {
-            let started = std::time::Instant::now();
             // cancel() lives on InterceptedWebResourceLoad; intercept first, then cancel.
             load.intercept(WebResourceResponse::new(url)).cancel();
-            eprintln!(
-                "origin: external request cancelled in {:?}",
-                started.elapsed()
-            );
+            if let Some(started) = started {
+                eprintln!(
+                    "origin: external request cancelled in {:?}",
+                    started.elapsed()
+                );
+            }
             return;
         }
         Classification::App => {}
     }
-    match decide(&request.method) {
+    let decision = decide(&request.method);
+    match decision {
         Decision::Reject(status) => {
-            eprintln!("origin: rejected {status} {}", redact(&url));
+            if logging {
+                eprintln!(
+                    "origin: rejected {status} {}",
+                    log_target(&url, &site.origin)
+                );
+            }
             reject(load, url, status, &site.csp);
         }
-        Decision::Serve => serve(load, url, site),
+        Decision::Serve => serve(load, url, request.method, site, handle, started),
     }
 }
 
@@ -396,60 +625,20 @@ fn reject(load: WebResourceLoad, url: Url, status: u16, csp: &str) {
     respond(&mut channel, error_head(status, csp), error_body(), None);
 }
 
-fn serve(load: WebResourceLoad, url: Url, site: Arc<Site>) {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    enum AssetMessage {
-        Ok(super::AssetBytes),
-        Failed(u16),
-    }
-    let task_site = site.clone();
-    let task_path = url.path().to_owned();
-    let task_method = load.request.method.clone();
-    tokio::runtime::Handle::current().spawn(async move {
-        let message = match read(&task_site, &task_method, &task_path).await {
-            Ok(asset) => AssetMessage::Ok(asset),
-            Err(status) => AssetMessage::Failed(status),
-        };
-        let _ = sender.send(message);
+fn serve(
+    load: WebResourceLoad,
+    url: Url,
+    method: Method,
+    site: Arc<Site>,
+    handle: tokio::runtime::Handle,
+    started: Option<std::time::Instant>,
+) {
+    let wake = current_waker();
+    PENDING.with(|pending| {
+        pending
+            .borrow_mut()
+            .submit(load, url, method, site, handle, started, wake);
     });
-    let started = std::time::Instant::now();
-    // Read first: the response headers (mime) are only known after the lookup.
-    match receiver.recv() {
-        Ok(AssetMessage::Ok(asset)) => {
-            // Capture the length first: the bytes move into the response.
-            let super::AssetBytes {
-                bytes,
-                mime,
-                permit,
-            } = asset;
-            let served = bytes.len();
-            let mut channel = ServoChannel {
-                load: Some(load),
-                url,
-                pipeline: None,
-            };
-            respond(&mut channel, asset_head(&mime, &site.csp), bytes, permit);
-            eprintln!("origin: served {served} B in {:?}", started.elapsed());
-        }
-        Ok(AssetMessage::Failed(status)) => {
-            eprintln!("origin: read failed with HTTP {status}");
-            // Errors are HTTP responses, never cancel.
-            let mut channel = ServoChannel {
-                load: Some(load),
-                url,
-                pipeline: None,
-            };
-            respond(
-                &mut channel,
-                error_head(status, &site.csp),
-                error_body(),
-                None,
-            );
-        }
-        Err(_) => {
-            eprintln!("origin: reader task vanished"); // Drop finishes the interception.
-        }
-    }
 }
 
 pub(crate) const RSA_TIMING_SCRIPT: &str = include_str!("rsa_timing.js");
