@@ -551,3 +551,81 @@ async fn registered_invoke_rejects_bat_open_but_allows_reveal_and_close_removes_
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
 }
+
+#[cfg(any(unix, windows))]
+fn directory_link(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("create directory symlink");
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("invoke mklink");
+        assert!(made.success(), "mklink /J failed for {}", link.display());
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn registered_context_menu_opens_and_trashes_link_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let archive = root.path().join("archive");
+    std::fs::create_dir(&archive).unwrap();
+    let link = root.path().join("old");
+    directory_link(&link, &archive);
+
+    let shell = Arc::new(Fake::default());
+    let opened_paths = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let captured = opened_paths.clone();
+    let opener: MenuOpener = Arc::new(move |paths, shell, _| {
+        captured.lock().unwrap().extend(paths.iter().cloned());
+        Ok((
+            fallback_items_with(shell.as_ref(), &|_| Vec::new(), paths),
+            Some(Backend::Fallback(shell)),
+        ))
+    });
+    let (registry, initial) =
+        registered(root.path(), shell.clone(), opener, Limits::default()).await;
+    let root_real = super::tests::resolved(root.path());
+    let ctx = CallContext::new(
+        initial.session.clone(),
+        permissions(&root_real, true, true, true),
+    );
+    let handle = response_handle(
+        dispatch(
+            &registry,
+            &ctx,
+            "shell.contextMenu",
+            json!({"paths":[link]}),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        opened_paths.lock().unwrap().as_slice(),
+        &[root_real.join("old")]
+    );
+    dispatch(
+        &registry,
+        &ctx,
+        "shell.contextMenu.invoke",
+        json!({"handle":handle,"id":"trash"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        shell.calls.lock().unwrap().as_slice(),
+        &[format!("trash:{}", root_real.join("old").display())]
+    );
+    dispatch(
+        &registry,
+        &ctx,
+        "shell.contextMenu.close",
+        json!({"handle":handle}),
+    )
+    .await
+    .unwrap();
+}
