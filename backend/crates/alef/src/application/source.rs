@@ -216,9 +216,7 @@ fn prepare_snapshot(
     // `NOT_A_PACKAGE` is for input that is not a ZIP at all; probe the four-byte magic
     // before allocating the snapshot, so a non-archive never costs its full size.
     let magic = read_magic(&mut file).map_err(io_failure)?;
-    if magic.len() < 4
-        || (!magic.starts_with(b"PK\x03\x04") && !magic.starts_with(b"PK\x05\x06"))
-    {
+    if magic.len() < 4 || (!magic.starts_with(b"PK\x03\x04") && !magic.starts_with(b"PK\x05\x06")) {
         return Err(not_a_package(path));
     }
     file.seek(SeekFrom::Start(0)).map_err(io_failure)?;
@@ -329,7 +327,11 @@ fn prepare_snapshot(
     let oversized_asset = package
         .names()
         .filter(|name| name.starts_with(&prefix))
-        .find(|name| package.entry_size(name).is_some_and(|size| size > ASSET_LIMIT));
+        .find(|name| {
+            package
+                .entry_size(name)
+                .is_some_and(|size| size > ASSET_LIMIT)
+        });
     if let Some(name) = oversized_asset {
         return Err(run_limit(format!(
             "asset {name:?} exceeds {ASSET_LIMIT} bytes"

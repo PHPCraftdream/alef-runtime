@@ -266,8 +266,8 @@ mod tests {
         let home = temp.path();
         let root = home.join("runtimes");
         place(&root, "1.0.0");
-        let report = prune_home_in(home, &root, &[], false, Some(Path::new("/usr/bin/alef")))
-            .unwrap();
+        let report =
+            prune_home_in(home, &root, &[], false, Some(Path::new("/usr/bin/alef"))).unwrap();
         assert_eq!(report.removed, ["1.0.0"]);
         assert!(!root.join("1.0.0").exists());
     }

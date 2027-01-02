@@ -931,7 +931,13 @@ mod name_limit_tests {
         assert!(Manifest::from_ktav_str(&base("")).is_ok());
 
         assert!(Manifest::from_ktav_str(&base(&"a".repeat(65))).is_err());
-        for bad in ["bad\nname", "bad\rname", "bad\x1bname", "bad\u{202E}name", "bad\u{2066}name"] {
+        for bad in [
+            "bad\nname",
+            "bad\rname",
+            "bad\x1bname",
+            "bad\u{202E}name",
+            "bad\u{2066}name",
+        ] {
             assert!(
                 Manifest::from_ktav_str(&base(bad)).is_err(),
                 "must reject {bad:?}"

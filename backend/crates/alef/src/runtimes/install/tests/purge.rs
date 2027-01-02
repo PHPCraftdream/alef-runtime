@@ -144,7 +144,10 @@ fn ordinary_uninstall_removes_package_and_preserves_owned_state() {
     std::fs::create_dir_all(&shadow).unwrap();
     std::fs::write(shadow.join("keep"), b"state").unwrap();
 
-    let mut fake = Fake { installed: true, ..Default::default() };
+    let mut fake = Fake {
+        installed: true,
+        ..Default::default()
+    };
     let mut announced = Vec::new();
     run(&scratch, id, false, &mut fake, &mut announced).unwrap();
 
@@ -191,7 +194,10 @@ fn purge_removes_data_config_cache_identity_and_trust_but_keeps_legacy_and_other
     std::fs::create_dir_all(&legacy).unwrap();
     std::fs::write(legacy.join("keep"), b"legacy").unwrap();
 
-    let mut fake = Fake { installed: true, ..Default::default() };
+    let mut fake = Fake {
+        installed: true,
+        ..Default::default()
+    };
     let mut announced = Vec::new();
     run(&scratch, id, true, &mut fake, &mut announced).unwrap();
 
@@ -234,7 +240,10 @@ fn half_written_application_directory_is_cleaned_successfully() {
 fn orphaned_integration_artifact_is_cleaned_successfully() {
     let scratch = Scratch::new();
     let id = "org.example.orphan";
-    let mut fake = Fake { installed: true, ..Default::default() };
+    let mut fake = Fake {
+        installed: true,
+        ..Default::default()
+    };
     let mut announced = Vec::new();
 
     run(&scratch, id, false, &mut fake, &mut announced).unwrap();
@@ -331,9 +340,9 @@ fn purge_removes_data_before_metadata_and_package_last() {
         .join(format!("{}.ktav", app_identity.key()));
     let pin_path = trust::pin_path(&home.join("trust"), id);
 
-    let observed = std::rc::Rc::new(std::cell::RefCell::new(None::<(
-        bool, bool, bool, bool, bool,
-    )>));
+    let observed = std::rc::Rc::new(std::cell::RefCell::new(
+        None::<(bool, bool, bool, bool, bool)>,
+    ));
     let obs = std::rc::Rc::clone(&observed);
     let d = data_dir.clone();
     let s = shadow.clone();
