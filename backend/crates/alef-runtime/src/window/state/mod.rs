@@ -107,6 +107,11 @@ fn reveal_window(quiet: Option<&mut Pretended>, native_reveal: impl FnOnce()) {
     }
 }
 
+/// Only a revealed window with a non-empty client area waits for a frame.
+fn should_wait_for_resize_frame(revealed: bool, width: u32, height: u32) -> bool {
+    revealed && width > 0 && height > 0
+}
+
 impl State {
     pub(super) fn synchronize_viewport(&mut self) -> io::Result<bool> {
         let size = self.window.inner_size();
@@ -238,6 +243,12 @@ impl State {
 
     // Bounded synchronous wait for a frame at the new size, then present it.
     pub(super) fn wait_for_resize_frame(&mut self) {
+        let size = self.window.inner_size();
+        if !should_wait_for_resize_frame(self.revealed, size.width, size.height) {
+            self.frame_ready.set(false);
+            self.resize_pending = false;
+            return;
+        }
         let started = Instant::now();
         let deadline = started + RESIZE_WAIT;
         let mut timed_out = false;
@@ -388,5 +399,18 @@ pub(super) fn capture_info(
         always_on_top,
         zoom: f64::from(webview.page_zoom()),
         supports_drag_resize: super::platform::SUPPORTS_NATIVE_RESIZE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_wait_for_resize_frame;
+
+    #[test]
+    fn hidden_window_does_not_wait_synchronously_for_resize_frame() {
+        assert!(!should_wait_for_resize_frame(false, 800, 600));
+        assert!(!should_wait_for_resize_frame(true, 0, 600));
+        assert!(!should_wait_for_resize_frame(true, 800, 0));
+        assert!(should_wait_for_resize_frame(true, 800, 600));
     }
 }

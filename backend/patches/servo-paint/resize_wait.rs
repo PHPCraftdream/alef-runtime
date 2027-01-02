@@ -15,7 +15,7 @@ use style_traits::CSSPixel;
 use webrender_api::units::DevicePixel;
 
 /// Safety valve: never wait longer than this for a reflow that may never come.
-const MAX_WAIT: Duration = Duration::from_millis(250);
+pub(crate) const MAX_WAIT: Duration = Duration::from_millis(250);
 /// Device-pixel tolerance when comparing the layout viewport size to the surface size.
 const SIZE_TOLERANCE: f32 = 1.0;
 
@@ -56,6 +56,40 @@ impl ResizeWait {
 
     pub(crate) fn expired(&self) -> bool {
         self.started_at.elapsed() > MAX_WAIT
+    }
+
+    /// Record a root pipeline display list transaction. Returns `true` when this is the first
+    /// display list laid out for the awaited size; later matching display lists must not reset
+    /// `stale_frames`.
+    pub(crate) fn on_display_list(
+        &mut self,
+        viewport_size: Size2D<f32, CSSPixel>,
+        hidpi_scale_factor: Scale<f32, CSSPixel, DevicePixel>,
+        pending_frames: usize,
+    ) -> bool {
+        if self.matching_dl_sent {
+            return false;
+        }
+        if !device_size_matches(viewport_size, hidpi_scale_factor, self.target_size) {
+            return false;
+        }
+        self.matching_dl_sent = true;
+        self.stale_frames = pending_frames;
+        true
+    }
+
+    /// Record a `NewWebRenderFrameReady` notification. Returns `true` once a non-stale frame
+    /// built after the matching display list has arrived and the resize wait can finish.
+    pub(crate) fn on_frame_ready(&mut self) -> bool {
+        if !self.matching_dl_sent {
+            return false;
+        }
+        if self.stale_frames > 0 {
+            self.stale_frames -= 1;
+            false
+        } else {
+            true
+        }
     }
 }
 
@@ -99,16 +133,53 @@ mod tests {
         // Simulates: 2 frames in flight, matching DL sent, then readies arrive.
         let mut wait = ResizeWait::new(target(800, 600), 2);
         assert!(!wait.matching_dl_sent);
-        wait.matching_dl_sent = true;
+        assert!(wait.on_display_list(size(800., 600.), Scale::new(1.), 2));
+        assert!(wait.matching_dl_sent);
+        assert_eq!(wait.stale_frames, 2);
         // First two readies are for pre-DL frames.
-        wait.stale_frames -= 1;
-        assert!(wait.stale_frames > 0);
-        wait.stale_frames -= 1;
+        assert!(!wait.on_frame_ready());
+        assert_eq!(wait.stale_frames, 1);
+        assert!(!wait.on_frame_ready());
         assert_eq!(wait.stale_frames, 0);
+        // The next ready is fresh.
+        assert!(wait.on_frame_ready());
         // Without a matching DL the gate never opens even when stale frames drain.
         let mut wait = ResizeWait::new(target(800, 600), 1);
-        wait.stale_frames -= 1;
+        assert!(!wait.on_frame_ready());
         assert!(!wait.matching_dl_sent);
+    }
+
+    #[test]
+    fn second_matching_display_list_does_not_reset_stale_frames() {
+        let mut wait = ResizeWait::new(target(800, 600), 1);
+        assert!(wait.on_display_list(size(800., 600.), Scale::new(1.), 2));
+        assert!(wait.matching_dl_sent);
+        assert_eq!(wait.stale_frames, 2);
+
+        // A second matching display list must not reset stale_frames.
+        assert!(!wait.on_display_list(size(800., 600.), Scale::new(1.), 3));
+        assert_eq!(wait.stale_frames, 2);
+
+        // Two stale frames, then the first fresh frame opens the gate.
+        assert!(!wait.on_frame_ready());
+        assert!(!wait.on_frame_ready());
+        assert!(wait.on_frame_ready());
+    }
+
+    #[test]
+    fn non_matching_display_list_does_not_open_gate() {
+        let mut wait = ResizeWait::new(target(800, 600), 0);
+        assert!(!wait.on_display_list(size(400., 300.), Scale::new(1.), 1));
+        assert!(!wait.matching_dl_sent);
+        assert!(!wait.on_frame_ready());
+    }
+
+    #[test]
+    fn mismatched_size_does_not_match_and_matching_still_works() {
+        let mut wait = ResizeWait::new(target(800, 600), 0);
+        assert!(!wait.on_display_list(size(400., 300.), Scale::new(1.), 1));
+        assert!(wait.on_display_list(size(800., 600.), Scale::new(1.), 0));
+        assert!(wait.on_frame_ready());
     }
 
     #[test]

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use crossbeam_channel::Sender;
 use dpi::PhysicalSize;
 use embedder_traits::{
-    InputEvent, InputEventAndId, InputEventId, InputEventResult, PaintHitTestResult,
-    ScreenshotCaptureError, Scroll, ViewportDetails, WebViewPoint, WebViewRect,
+    EventLoopWaker, InputEvent, InputEventAndId, InputEventId, InputEventResult,
+    PaintHitTestResult, ScreenshotCaptureError, Scroll, ViewportDetails, WebViewPoint, WebViewRect,
 };
 use euclid::{Point2D, Rect, Scale, Size2D};
 use gleam::gl::RENDERER;
@@ -59,9 +59,11 @@ use wr_malloc_size_of::MallocSizeOfOps;
 
 use crate::Paint;
 use crate::paint::{RepaintReason, WebRenderDebugOption};
-use crate::refresh_driver::{AnimationRefreshDriverObserver, BaseRefreshDriver};
+use crate::refresh_driver::{
+    AnimationRefreshDriverObserver, BaseRefreshDriver, TimerRefreshDriver,
+};
 use crate::render_notifier::RenderNotifier;
-use crate::resize_wait::{ResizeWait, device_size_matches};
+use crate::resize_wait::{MAX_WAIT, ResizeWait};
 use crate::screenshot::ScreenshotTaker;
 use crate::web_content_animation::WebContentAnimator;
 #[cfg(feature = "webgl")]
@@ -96,8 +98,17 @@ pub(crate) struct Painter {
     /// When set, a resize is waiting for content laid out at the new viewport size.
     pub(crate) resize_wait: RefCell<Option<ResizeWait>>,
 
+    /// Deferred `FrameStart` repaint reason recorded while `resize_wait` is active.
+    deferred_frame_start: Cell<bool>,
+
     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
     refresh_driver: Rc<BaseRefreshDriver>,
+
+    /// The timer refresh driver used to wake the embedder when the resize wait expires.
+    timer_refresh_driver: LazyCell<Rc<TimerRefreshDriver>>,
+
+    /// Wakes the embedder event loop when the resize wait safety timeout elapses.
+    event_loop_waker: Box<dyn EventLoopWaker>,
 
     /// A [`RefreshDriverObserver`] for WebView content animations.
     animation_refresh_driver_observer: Rc<AnimationRefreshDriverObserver>,
@@ -190,9 +201,10 @@ impl Painter {
         WindowGLContext::initialize_image_handler(&mut external_image_handlers);
 
         let embedder_to_constellation_sender = paint.embedder_to_constellation_sender.clone();
+        let event_loop_waker = paint.event_loop_waker.clone_box();
         let timer_refresh_driver = LazyCell::default();
         let refresh_driver = Rc::new(BaseRefreshDriver::new(
-            paint.event_loop_waker.clone_box(),
+            event_loop_waker.clone_box(),
             rendering_context.refresh_driver(),
             &timer_refresh_driver,
         ));
@@ -281,6 +293,11 @@ impl Painter {
         let gl_version = webrender_gl.get_string(gleam::gl::VERSION);
         info!("Running on {gl_renderer} with OpenGL version {gl_version}");
 
+        let web_content_animator = WebContentAnimator::new(
+            paint.event_loop_waker.clone_box(),
+            (*timer_refresh_driver).clone(),
+        );
+
         let painter = Painter {
             painter_id,
             embedder_to_constellation_sender,
@@ -288,10 +305,13 @@ impl Painter {
             rendering_context,
             needs_repaint: Cell::default(),
             resize_wait: RefCell::new(None),
+            deferred_frame_start: Cell::new(false),
             pending_frames: Default::default(),
             screenshot_taker: Default::default(),
             refresh_driver,
             animation_refresh_driver_observer,
+            timer_refresh_driver,
+            event_loop_waker,
             webrender_renderer: Some(webrender_renderer),
             webrender_api,
             webrender_document,
@@ -299,10 +319,7 @@ impl Painter {
             last_mouse_move_position: None,
             frame_delayer: Default::default(),
             animation_image_cache: FxHashMap::default(),
-            web_content_animator: WebContentAnimator::new(
-                paint.event_loop_waker.clone_box(),
-                (*timer_refresh_driver).clone(),
-            ),
+            web_content_animator,
             property_binding_key_counter: Default::default(),
         };
         painter.assert_gl_framebuffer_complete();
@@ -376,8 +393,13 @@ impl Painter {
     pub(crate) fn set_needs_repaint(&self, reason: RepaintReason) {
         let mut needs_repaint = self.needs_repaint.get();
         needs_repaint.insert(reason);
-        // While waiting for content at the new size, do not report resize-driven repaints.
+        // While waiting for content at the new size, do not report resize-driven repaints,
+        // and defer `FrameStart` so an animation tick cannot bypass the resize wait.
         if self.resize_wait.borrow().is_some() {
+            if needs_repaint.contains(RepaintReason::FrameStart) {
+                self.deferred_frame_start.set(true);
+                needs_repaint.remove(RepaintReason::FrameStart);
+            }
             needs_repaint.remove(RepaintReason::Resize | RepaintReason::NewWebRenderFrame);
         }
         self.needs_repaint.set(needs_repaint);
@@ -388,8 +410,16 @@ impl Painter {
         *self.resize_wait.borrow_mut() =
             Some(ResizeWait::new(target_size, self.pending_frames.get()));
         let mut needs_repaint = self.needs_repaint.get();
+        if needs_repaint.contains(RepaintReason::FrameStart) {
+            self.deferred_frame_start.set(true);
+            needs_repaint.remove(RepaintReason::FrameStart);
+        }
         needs_repaint.remove(RepaintReason::Resize | RepaintReason::NewWebRenderFrame);
         self.needs_repaint.set(needs_repaint);
+        // Wake the embedder when the safety timeout elapses even if no other event arrives.
+        let event_loop_waker = self.event_loop_waker.clone_box();
+        (**self.timer_refresh_driver)
+            .queue_timer(MAX_WAIT, Box::new(move || event_loop_waker.wake()));
     }
 
     /// Give up waiting if the content never reflowed at the new size.
@@ -401,6 +431,9 @@ impl Painter {
             .is_some_and(|wait| wait.expired());
         if expired {
             *self.resize_wait.borrow_mut() = None;
+            if self.deferred_frame_start.replace(false) {
+                self.set_needs_repaint(RepaintReason::FrameStart);
+            }
             // Present the stale frame rather than nothing; the embedder has its own timeout.
             self.set_needs_repaint(RepaintReason::Resize);
         }
@@ -418,12 +451,12 @@ impl Painter {
         if !is_root_pipeline {
             return;
         }
-        let mut resize_wait = self.resize_wait.borrow_mut();
-        if let Some(wait) = resize_wait.as_mut() {
-            if device_size_matches(viewport_size, hidpi_scale_factor, wait.target_size) {
-                wait.matching_dl_sent = true;
-                wait.stale_frames = self.pending_frames.get();
-            }
+        if let Some(wait) = self.resize_wait.borrow_mut().as_mut() {
+            wait.on_display_list(
+                viewport_size,
+                hidpi_scale_factor,
+                self.pending_frames.get(),
+            );
         }
     }
 
@@ -465,6 +498,11 @@ impl Painter {
 
     #[servo_tracing::instrument(skip_all)]
     pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
+        // Once the embedder paints (e.g. after its own resize timeout), stop holding back frames.
+        if self.resize_wait.borrow_mut().take().is_some() {
+            self.deferred_frame_start.set(false);
+        }
+
         let refresh_driver = self.refresh_driver.clone();
         let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
 
@@ -498,7 +536,7 @@ impl Painter {
         // the scene no longer needs to be repainted.
         self.needs_repaint.set(RepaintReason::empty());
 
-        if !notified_refresh_driver_observers {
+        if !notified_refresh_driver_observers || self.deferred_frame_start.replace(false) {
             self.set_needs_repaint(RepaintReason::FrameStart);
         }
 
@@ -895,14 +933,15 @@ impl Painter {
         self.pending_frames.set(self.pending_frames.get() - 1);
 
         // Frames requested before the matching display list transaction are stale.
-        let mut resize_wait = self.resize_wait.borrow_mut();
-        if let Some(wait) = resize_wait.as_mut() {
-            if wait.matching_dl_sent {
-                if wait.stale_frames > 0 {
-                    wait.stale_frames -= 1;
-                } else {
-                    *resize_wait = None;
-                }
+        let finished = self
+            .resize_wait
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(ResizeWait::on_frame_ready);
+        if finished {
+            *self.resize_wait.borrow_mut() = None;
+            if self.deferred_frame_start.replace(false) {
+                self.set_needs_repaint(RepaintReason::FrameStart);
             }
         }
     }

@@ -25,12 +25,12 @@
 - `0d308f4`: servo-paint ждёт display list корневого pipeline для нового viewport и не принимает старые WebRender-кадры за готовый resize. Состояние принадлежит конкретному Painter; допуск размера ±1 px, таймаут 250 мс, добавлен модуль с тестами. `[workspace]` в его `Cargo.toml` изолирует path-крейт от workspace хоста. Источники: diff, комментарий манифеста, `RESIZE-INVESTIGATION.md`, `docs/stages/m0-results/multiwindow.md`. Это происхождение патча, **не новое подтверждение плавности resize**; расследование отмечает необходимость визуальной проверки.
 - servo-paint `program_cache.rs`: программы шейдеров, собранные драйвером, хранятся в файле между запусками (`ProgramCache` WebRender, как в Firefox). Замер на Intel UHD Graphics с настоящими шейдерами первого кадра (9 штук): сборка 60 мс, при пустом кэше драйвера 417 мс, загрузка готовых 4 мс. Файл свой у каждого драйвера и его версии, с контрольной суммой; папку задаёт хост (`keep_programs_in`), без неё ничего не сохраняется. Папка должна быть недоступна страницам: её содержимое получает видеодрайвер.
 - `c103929`: surfman WGL helper `SurfmanFalseWindow` больше не имеет `WS_VISIBLE`, чтобы не мигать при запуске. Но копия одновременно не содержит 44 опубликованных файла (включая metadata): workflow, gitignore и Android-пример с Gradle wrapper, ресурсами и тестами. История введения копии фиксирует их отсутствие, но не объясняет удаление: **причина не восстановлена**. Это не «только двухстрочный патч» на уровне всего архива.
-- surfman `declare_surfman!` ничего не экспортирует: экспорт `NvOptimusEnablement`/`AmdPowerXpressRequestHighPerformance` отдавал окну дискретную видеокарту ноутбука. Замер на ноутбуке с NVIDIA и Intel (холодный старт, release): контекст окна 452–531 мс с флагами и 119–125 мс без них. Выбор карты оставлен системе и настройкам пользователя.
+- surfman `declare_surfman!` ничего не экспортирует: экспорт `NvOptimusEnablement`/`AmdPowerXpressRequestHighPerformance` отдавал окну дискретную видеокарту ноутбука. Замер на ноутбуке с NVIDIA и Intel (холодный старт, release): контекст окна 452–531 мс с флагами и 119–125 мс без них. Выбор карты оставлен системе и настройкам пользователя; при необходимости приложение может переопределить его через поле манифеста `gpu` (`window/platform/windows.rs`).
 - `652f95c`: surfman X11 считал пользователей общего EGLDisplay (закрытие одного окна ломало контексты остальных, `BadDisplay` в Linux CI). **Снято при переходе на surfman 0.14.0**: соединение, созданное из чужого X11 display (`from_display_handle`, так подключаются окна), больше не владеет EGLDisplay и не вызывает Terminate (upstream-тест `test_from_x11_display`). Соединение `Connection::new` владеет собственным X11 display и своим EGLDisplay.
 - `17d14c5`: в Servo-крейт добавлен текст `LICENSE-MPL`; оригинальные архивы этих файлов не содержат. Лицензия крейтов уже была MPL-2.0; это добавление текста, а не смена лицензии.
 - servo-paint `.cargo-ok` (маркер распаковки Cargo, в архиве отсутствует) при переходе на 0.9.0 не перенесён.
-- Servo 0.9.0: патч servo-paint перенесён трёхсторонним слиянием без конфликтов; собственного ожидания resize в upstream нет. Новая причина перерисовки `FrameStart` во время ожидания не подавляется: она ставится только после `render`, вызванного embedder.
-- surfman 0.14.0: WGL helper window в upstream по-прежнему `WS_VISIBLE`, патч перенесён; 43 опубликованных файла (workflow, gitignore, Android-пример) по-прежнему не копируются.
+- Servo 0.9.0: патч servo-paint перенесён трёхсторонним слиянием без конфликтов; собственного ожидания resize в upstream нет. Во время активного ожидания `FrameStart` откладывается в `deferred_frame_start` и восстанавливается при завершении или истечении ожидания, чтобы такт анимации не обходил ожидание нового размера; на границу 250 мс ставится пробуждение через `TimerRefreshDriver`.
+- surfman 0.14.0: WGL helper window в upstream по-прежнему `WS_VISIBLE`, патч перенесён; 44 опубликованных файла (workflow, gitignore, Android-пример) по-прежнему не копируются.
 
 ### Диск и Git: особый случай winit Cargo.lock
 
@@ -41,10 +41,10 @@
 | Крейт | Файлов в архиве | На диске | Tracked | Отличий диска / tracked от архива |
 |---|---:|---:|---:|---:|
 | winit | 217 | 216 | 215 | 5 / 5 (Cargo.lock имеет разные статусы) |
-| surfman | 135 | 91 | 91 | 45 / 45 |
-| servo-paint | 17 | 19 | 19 | 5 / 5 |
+| surfman | 135 | 91 | 91 | 47 / 47 |
+| servo-paint | 17 | 20 | 20 | 6 / 6 |
 
-Итого 55 отличий до разрешённого исключения metadata; после исключения — 53. Неизменённых файлов в JSON нет, но проверка сравнивает **все** файлы, чтобы новые отличия не исчезали за allowlist.
+Итого 58 отличий до разрешённого исключения metadata; после исключения — 56. Неизменённых файлов в JSON нет, но проверка сравнивает **все** файлы, чтобы новые отличия не исчезали за allowlist.
 
 ## Точные исключения и JSON-опись
 
@@ -540,7 +540,7 @@
           "tracked": true,
           "source": "diff; git 0d308f4; RESIZE-INVESTIGATION.md",
           "reason": "Ожидать root display list нового размера и не уведомлять готовность старых resize-кадров; состояние per Painter; передать WebRender сохранённые программы шейдеров.",
-          "normalizedSha256": "e296f70a1acb9bd994b6f5d99b675b67b33f664182ec7fa07265eef8d192e5dd"
+          "normalizedSha256": "7e3b872875d5349267defdf175f71b8afcdc298d954220922efe742799e0e6f4"
         },
         {
           "path": "program_cache.rs",
@@ -548,15 +548,15 @@
           "tracked": true,
           "source": "добавленный файл; замер сборки и загрузки шейдеров WebRender",
           "reason": "Хранить собранные драйвером программы шейдеров между запусками: первый кадр не ждёт их сборки.",
-          "normalizedSha256": "1dc2d4bb840bc17ef91c31000edaafb41acec04b85c9cfa36962279922e4b223"
+          "normalizedSha256": "8353cde3bd02ea12bfce18fbee81af297d2080699d24d348556ce2b89b4ebe2c"
         },
         {
           "path": "resize_wait.rs",
           "status": "added",
           "tracked": true,
           "source": "добавленный файл; git 0d308f4; RESIZE-INVESTIGATION.md",
-          "reason": "Хелперы согласования viewport, pending frames, timeout 250 мс и шесть unit-тестов.",
-          "normalizedSha256": "bbb30bc0704d710887016070f72f3198e7e49dc3f5819f4eb48e1c16569adce9"
+          "reason": "Хелперы согласования viewport, pending frames, timeout 250 мс и девять unit-тестов.",
+          "normalizedSha256": "863e45f6f46ffcc966d26edbdd0b2bdacf6cb9aaa09706601dafcd7065bfb459"
         }
       ]
     }
@@ -609,7 +609,7 @@ Summary: Windows signed drag coordinates, native maximized flags и lifecycle dr
 
 ### surfman
 
-Summary: невидимое WGL helper window; upstream 0.14.0. Rebase: проверить, появился ли fix в upstream, и перенести, если нет; пересмотреть удалённые Android/workflow файлы, не считать их автоматически необходимыми удалениями; сверить nested lock pin. При обновлении перепроверить, что X11-соединения из display handle не терминируют общий EGLDisplay.
+Summary: невидимое WGL helper window (`src/wgl/context.rs`), отключение экспорта флагов дискретной видеокарты в `src/macros.rs` и тишина при их отсутствии в `src/wgl/device.rs`; upstream 0.14.0. Rebase: проверить, появился ли fix в upstream, и перенести все три правки (`wgl/context.rs`, `macros.rs`, `wgl/device.rs`), если нет; пересмотреть удалённые Android/workflow файлы, не считать их автоматически необходимыми удалениями; сверить nested lock pin. При обновлении перепроверить, что X11-соединения из display handle не терминируют общий EGLDisplay.
 
 ### servo-paint
 
