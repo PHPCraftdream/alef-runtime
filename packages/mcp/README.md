@@ -66,7 +66,9 @@ that session. DELETE removes it. Invalid/unknown protocol headers are refused;
 a missing header on subsequent requests means March for compatibility, and
 must match the session revision. Bodies default to 1 MiB, sessions to 128 and
 body/dispatch waits to 30 seconds; configure `maxBodyBytes`, `maxSessions` and
-`timeout` explicitly. Session state is retained until DELETE or server close.
+`timeout` explicitly. Session state is retained until DELETE or server close;
+when all slots are taken, a session without a request for `sessionIdle`
+milliseconds (30 minutes by default) gives way to a new one.
 The HTTP listener uses `http.serve`, so document teardown owns and closes the
 native server and its connections exactly as for that wrapper. No separate
 runtime/backend lifecycle hooks are introduced.
