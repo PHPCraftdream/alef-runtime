@@ -414,8 +414,16 @@ mod tests {
         std::fs::create_dir(&locked).unwrap();
         let busy = locked.join("busy");
         std::fs::write(&busy, b"busy").unwrap();
+        // An ordinary handle lets the file be removed; one that shares nothing does not.
         #[cfg(windows)]
-        let _handle = std::fs::File::open(&busy).unwrap();
+        let _handle = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&busy)
+                .unwrap()
+        };
         #[cfg(unix)]
         if unsafe { libc::geteuid() } == 0 {
             return;
