@@ -7,6 +7,7 @@
 //! a saved one takes half a millisecond.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
@@ -27,8 +28,8 @@ const CHECKSUM: usize = size_of::<u64>();
 const STALE_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 static FOLDER: OnceLock<PathBuf> = OnceLock::new();
-/// Writers go one by one; holds the newest generation written.
-static WRITTEN: Mutex<u64> = Mutex::new(0);
+/// Per-file writer locks; each holds the newest generation written to that cache file.
+static WRITTEN: Mutex<Option<HashMap<PathBuf, Arc<Mutex<u64>>>>> = Mutex::new(None);
 /// Newest generation handed out; shared by every cache of the process.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -73,6 +74,7 @@ pub(crate) fn open(gl: &dyn Gl) -> Option<Rc<ProgramCache>> {
             file,
             driver: driver.clone(),
             programs: RefCell::new(programs.clone()),
+            refused: RefCell::new(Vec::new()),
         })));
         for program in programs {
             cache.load_program_binary(program);
@@ -86,37 +88,46 @@ struct Saved {
     file: PathBuf,
     driver: String,
     programs: RefCell<Vec<Arc<ProgramBinary>>>,
+    refused: RefCell<Vec<ProgramSourceDigest>>,
 }
 
 impl Saved {
     /// Writes the programs in the background; a newer generation wins over an older one.
-    fn persist(&self, programs: Vec<Arc<ProgramBinary>>, excluded: Option<Arc<ProgramBinary>>) {
+    fn persist(&self, programs: Vec<Arc<ProgramBinary>>, refused: Vec<ProgramSourceDigest>) {
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
         let (file, driver) = (self.file.clone(), self.driver.clone());
+        let lock = file_writer_lock(&file);
         // The frame does not wait for the disk; what is not written is built again next time.
         let _ = thread::Builder::new()
             .name("ShaderCache".into())
             .spawn(move || {
-                let mut written = WRITTEN.lock().unwrap_or_else(|error| error.into_inner());
-                if generation < *written {
-                    return;
-                }
-                match merge_and_write(&file, &driver, &programs, excluded.as_deref()) {
-                    Ok(_) => *written = generation,
-                    Err(error) => warn!("The shaders are not saved: {error}"),
-                }
+                apply_write(&lock, generation, &file, &driver, &programs, &refused);
             });
     }
+}
+
+/// The writer lock of `file`, shared by every write to that cache file.
+fn file_writer_lock(file: &Path) -> Arc<Mutex<u64>> {
+    let mut map = WRITTEN.lock().unwrap_or_else(|error| error.into_inner());
+    map.get_or_insert_with(HashMap::new)
+        .entry(file.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(0)))
+        .clone()
 }
 
 impl ProgramCacheObserver for Saved {
     /// Called at the end of a frame that built new programs.
     fn save_shaders_to_disk(&self, entries: Vec<Arc<ProgramBinary>>) {
+        let refused = self.refused.borrow().clone();
         let mut programs = self.programs.borrow_mut();
-        programs.extend(entries);
+        programs.extend(
+            entries
+                .into_iter()
+                .filter(|program| !refused.contains(&program.source_digest())),
+        );
         let snapshot = programs.clone();
         drop(programs);
-        self.persist(snapshot, None);
+        self.persist(snapshot, refused);
     }
 
     fn set_startup_shaders(&self, _: Vec<Arc<ProgramBinary>>) {}
@@ -126,6 +137,14 @@ impl ProgramCacheObserver for Saved {
 
     /// The driver refused a saved program (WebRender builds it instead): it must not be offered again.
     fn notify_program_binary_failed(&self, refused: &Arc<ProgramBinary>) {
+        let digest = refused.source_digest();
+        {
+            let mut refused_set = self.refused.borrow_mut();
+            if !refused_set.contains(&digest) {
+                refused_set.push(digest);
+            }
+        }
+        let refused_snapshot = self.refused.borrow().clone();
         let mut programs = self.programs.borrow_mut();
         let before = programs.len();
         programs.retain(|program| program.source_digest() != refused.source_digest());
@@ -134,7 +153,7 @@ impl ProgramCacheObserver for Saved {
         }
         let snapshot = programs.clone();
         drop(programs);
-        self.persist(snapshot, Some(refused.clone()));
+        self.persist(snapshot, refused_snapshot);
     }
 }
 
@@ -203,24 +222,50 @@ fn merge_programs(
     merged
 }
 
-/// Adds `programs` to what is already on disk, without any `excluded` program.
+/// Executes one scheduled write if `generation` is not older than the file's watermark.
+fn apply_write(
+    lock: &Mutex<u64>,
+    generation: u64,
+    file: &Path,
+    driver: &str,
+    programs: &[Arc<ProgramBinary>],
+    refused: &[ProgramSourceDigest],
+) -> bool {
+    let mut written = lock.lock().unwrap_or_else(|error| error.into_inner());
+    if generation < *written {
+        return false;
+    }
+    match merge_and_write(file, driver, programs, refused) {
+        Ok(_) => {
+            *written = generation;
+            true
+        },
+        Err(error) => {
+            warn!("The shaders are not saved: {error}");
+            false
+        },
+    }
+}
+
+/// Adds `programs` to what is already on disk, excluding every digest in `refused`.
 fn merge_and_write(
     file: &Path,
     driver: &str,
     programs: &[Arc<ProgramBinary>],
-    excluded: Option<&ProgramBinary>,
+    refused: &[ProgramSourceDigest],
 ) -> io::Result<usize> {
     let mut existing = read(file, driver).unwrap_or_default();
-    if let Some(excluded) = excluded {
-        existing.retain(|program| program.source_digest() != excluded.source_digest());
+    if !refused.is_empty() {
+        existing.retain(|program| !refused.contains(&program.source_digest()));
     }
-    let incoming: Vec<Arc<ProgramBinary>> = match excluded {
-        Some(excluded) => programs
+    let incoming: Vec<Arc<ProgramBinary>> = if refused.is_empty() {
+        programs.to_vec()
+    } else {
+        programs
             .iter()
-            .filter(|program| program.source_digest() != excluded.source_digest())
+            .filter(|program| !refused.contains(&program.source_digest()))
             .cloned()
-            .collect(),
-        None => programs.to_vec(),
+            .collect()
     };
     let merged = merge_programs(existing, &incoming);
     write(file, driver, &merged)?;
@@ -312,7 +357,7 @@ mod tests {
             &file,
             "driver",
             &[program(b"base", 1), program(b"mine", 3)],
-            None,
+            &[],
         )
         .expect("merged");
         assert_eq!(count, 3);
@@ -337,7 +382,7 @@ mod tests {
             &file,
             "driver",
             &[program(b"good", 1)],
-            Some(refused.as_ref()),
+            &[refused.source_digest()],
         )
         .expect("merged");
         let back = read(&file, "driver").expect("read");
@@ -346,9 +391,116 @@ mod tests {
 
         // Refusing the last program empties the file instead of deleting it.
         write(&file, "driver", &[program(b"bad", 2)]).expect("written");
-        merge_and_write(&file, "driver", &[], Some(refused.as_ref())).expect("rewritten");
+        merge_and_write(&file, "driver", &[], &[refused.source_digest()])
+            .expect("rewritten");
         assert!(read(&file, "driver").expect("read").is_empty());
         assert!(file.exists());
+        fs::remove_dir_all(&folder).expect("removed");
+    }
+
+    #[test]
+    fn out_of_order_rejections_do_not_resurrect_earlier_refused_shader() {
+        let folder = temp_folder("out-of-order-refused");
+        let file = folder.join("shaders.bin");
+        let (a, b, c) = (program(b"a", 1), program(b"b", 2), program(b"c", 3));
+        write(&file, "driver", &[a.clone(), b.clone(), c.clone()]).expect("written");
+        let lock = file_writer_lock(&file);
+
+        // Gen 2 (reject A and B) lands first.
+        assert!(apply_write(
+            &lock,
+            2,
+            &file,
+            "driver",
+            &[c.clone()],
+            &[a.source_digest(), b.source_digest()],
+        ));
+        let back = read(&file, "driver").expect("read");
+        assert_eq!(back.len(), 1);
+        assert!(back[0].source_digest() == c.source_digest());
+
+        // Gen 1 (reject only A) arrives late and is discarded.
+        assert!(!apply_write(
+            &lock,
+            1,
+            &file,
+            "driver",
+            &[b.clone(), c.clone()],
+            &[a.source_digest()],
+        ));
+        let back = read(&file, "driver").expect("read");
+        assert_eq!(back.len(), 1);
+        assert!(back[0].source_digest() == c.source_digest());
+        fs::remove_dir_all(&folder).expect("removed");
+    }
+
+    #[test]
+    fn ordinary_save_overtaking_rejection_does_not_resurrect_refused_shader() {
+        let folder = temp_folder("save-overtakes-rejection");
+        let file = folder.join("shaders.bin");
+        let (a, b, d) = (program(b"a", 1), program(b"b", 2), program(b"d", 4));
+        write(&file, "driver", &[a.clone(), b.clone()]).expect("written");
+        let lock = file_writer_lock(&file);
+
+        // Gen 2 (save B and D, rejecting A) lands first.
+        assert!(apply_write(
+            &lock,
+            2,
+            &file,
+            "driver",
+            &[b.clone(), d.clone()],
+            &[a.source_digest()],
+        ));
+        let back = read(&file, "driver").expect("read");
+        assert_eq!(back.len(), 2);
+        for expected in [b.source_digest(), d.source_digest()] {
+            assert!(back.iter().any(|saved| saved.source_digest() == expected));
+        }
+
+        // Gen 1 (reject A) arrives late and is discarded.
+        assert!(!apply_write(
+            &lock,
+            1,
+            &file,
+            "driver",
+            &[b.clone()],
+            &[a.source_digest()],
+        ));
+        let back = read(&file, "driver").expect("read");
+        assert_eq!(back.len(), 2);
+        assert!(back
+            .iter()
+            .all(|saved| saved.source_digest() != a.source_digest()));
+        fs::remove_dir_all(&folder).expect("removed");
+    }
+
+    #[test]
+    fn per_file_watermark_is_independent_across_driver_files() {
+        let folder = temp_folder("per-file-watermark");
+        let file_a = folder.join("driver-a.bin");
+        let file_b = folder.join("driver-b.bin");
+        let lock_a = file_writer_lock(&file_a);
+        let lock_b = file_writer_lock(&file_b);
+
+        assert!(apply_write(
+            &lock_a,
+            10,
+            &file_a,
+            "driver-a",
+            &[program(b"a", 1)],
+            &[],
+        ));
+        assert!(apply_write(
+            &lock_b,
+            1,
+            &file_b,
+            "driver-b",
+            &[program(b"b", 2)],
+            &[],
+        ));
+        let back = read(&file_b, "driver-b").expect("read");
+        assert_eq!(back.len(), 1);
+        assert!(back[0].source_digest() == program(b"", 2).source_digest());
         fs::remove_dir_all(&folder).expect("removed");
     }
 

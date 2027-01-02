@@ -29,7 +29,7 @@
 - `652f95c`: surfman X11 считал пользователей общего EGLDisplay (закрытие одного окна ломало контексты остальных, `BadDisplay` в Linux CI). **Снято при переходе на surfman 0.14.0**: соединение, созданное из чужого X11 display (`from_display_handle`, так подключаются окна), больше не владеет EGLDisplay и не вызывает Terminate (upstream-тест `test_from_x11_display`). Соединение `Connection::new` владеет собственным X11 display и своим EGLDisplay.
 - `17d14c5`: в Servo-крейт добавлен текст `LICENSE-MPL`; оригинальные архивы этих файлов не содержат. Лицензия крейтов уже была MPL-2.0; это добавление текста, а не смена лицензии.
 - servo-paint `.cargo-ok` (маркер распаковки Cargo, в архиве отсутствует) при переходе на 0.9.0 не перенесён.
-- Servo 0.9.0: патч servo-paint перенесён трёхсторонним слиянием без конфликтов; собственного ожидания resize в upstream нет. Во время активного ожидания `FrameStart` откладывается в `deferred_frame_start` и восстанавливается при завершении или истечении ожидания, чтобы такт анимации не обходил ожидание нового размера; на границу 250 мс ставится пробуждение через `TimerRefreshDriver`.
+- Servo 0.9.0: патч servo-paint перенесён трёхсторонним слиянием без конфликтов; собственного ожидания resize в upstream нет. Во время активного ожидания `FrameStart` откладывается в `ResizeGate` и восстанавливается при завершении или истечении ожидания, чтобы такт анимации не обходил ожидание нового размера; `StartedFlinging` также откладывается вместе с `FrameStart` в `ResizeGate`, чтобы касания и тики анимации не обходили ожидание resize; на границу 250 мс ставится пробуждение через `TimerRefreshDriver`.
 - surfman 0.14.0: WGL helper window в upstream по-прежнему `WS_VISIBLE`, патч перенесён; 44 опубликованных файла (workflow, gitignore, Android-пример) по-прежнему не копируются.
 
 ### Диск и Git: особый случай winit Cargo.lock
@@ -540,7 +540,7 @@
           "tracked": true,
           "source": "diff; git 0d308f4; RESIZE-INVESTIGATION.md",
           "reason": "Ожидать root display list нового размера и не уведомлять готовность старых resize-кадров; состояние per Painter; передать WebRender сохранённые программы шейдеров.",
-          "normalizedSha256": "7e3b872875d5349267defdf175f71b8afcdc298d954220922efe742799e0e6f4"
+          "normalizedSha256": "0a5a922b81a4c9cae20f9852a4e2e54564091191b7f322d5a1fcdcffb4280f15"
         },
         {
           "path": "program_cache.rs",
@@ -548,15 +548,15 @@
           "tracked": true,
           "source": "добавленный файл; замер сборки и загрузки шейдеров WebRender",
           "reason": "Хранить собранные драйвером программы шейдеров между запусками: первый кадр не ждёт их сборки.",
-          "normalizedSha256": "8353cde3bd02ea12bfce18fbee81af297d2080699d24d348556ce2b89b4ebe2c"
+          "normalizedSha256": "182dcb403cb8e7f10f64b64b1dafc350c37b94220daea30de86ea42c7fbfb38e"
         },
         {
           "path": "resize_wait.rs",
           "status": "added",
           "tracked": true,
           "source": "добавленный файл; git 0d308f4; RESIZE-INVESTIGATION.md",
-          "reason": "Хелперы согласования viewport, pending frames, timeout 250 мс и девять unit-тестов.",
-          "normalizedSha256": "863e45f6f46ffcc966d26edbdd0b2bdacf6cb9aaa09706601dafcd7065bfb459"
+          "reason": "Хелперы согласования viewport, pending frames, timeout 250 мс и тринадцать unit-тестов.",
+          "normalizedSha256": "82bfd8377352194f8e10edd17e630d3ba054afaec89b32a3918517fb166ce516"
         }
       ]
     }

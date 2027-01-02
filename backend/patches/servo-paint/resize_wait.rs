@@ -19,6 +19,20 @@ pub(crate) const MAX_WAIT: Duration = Duration::from_millis(250);
 /// Device-pixel tolerance when comparing the layout viewport size to the surface size.
 const SIZE_TOLERANCE: f32 = 1.0;
 
+/// Bit positions matching `crate::paint::RepaintReason`.
+pub(crate) const REASON_READY_FOR_SCREENSHOT: u8 = 1 << 0;
+pub(crate) const REASON_CHANGED_ANIMATION_STATE: u8 = 1 << 1;
+pub(crate) const REASON_NEW_WEBRENDER_FRAME: u8 = 1 << 2;
+pub(crate) const REASON_RESIZE: u8 = 1 << 3;
+pub(crate) const REASON_STARTED_FLINGING: u8 = 1 << 4;
+pub(crate) const REASON_BLINKING_CARET: u8 = 1 << 5;
+pub(crate) const REASON_FRAME_START: u8 = 1 << 6;
+
+const SUPPRESSED_WHILE_WAITING: u8 = REASON_RESIZE | REASON_NEW_WEBRENDER_FRAME;
+// A screenshot waits too: it must not call the old content ready.
+const DEFERRED_WHILE_WAITING: u8 =
+    REASON_FRAME_START | REASON_STARTED_FLINGING | REASON_READY_FOR_SCREENSHOT;
+
 /// State for a resize whose new-size content has not been presented yet.
 pub(crate) struct ResizeWait {
     /// The device-pixel surface size the content must be laid out for.
@@ -54,8 +68,12 @@ impl ResizeWait {
         }
     }
 
+    pub(crate) fn expired_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) > MAX_WAIT
+    }
+
     pub(crate) fn expired(&self) -> bool {
-        self.started_at.elapsed() > MAX_WAIT
+        self.expired_at(Instant::now())
     }
 
     /// Record a root pipeline display list transaction. Returns `true` when this is the first
@@ -89,6 +107,121 @@ impl ResizeWait {
             false
         } else {
             true
+        }
+    }
+}
+
+/// Outcome of checking whether an active resize wait has expired.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExpireOutcome {
+    pub(crate) expired: bool,
+    pub(crate) visible_reasons: u8,
+}
+
+/// Pure state machine coordinating resize-frame gating and deferred animation reasons.
+#[derive(Default)]
+pub(crate) struct ResizeGate {
+    active: Option<ResizeWait>,
+    visible_reasons: u8,
+    deferred_reasons: u8,
+}
+
+impl ResizeGate {
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub(crate) fn visible_bits(&self) -> u8 {
+        self.visible_reasons
+    }
+
+    /// Start a resize wait, deferring reasons that must not bypass it.
+    /// Returns true when the caller should schedule the timeout wake.
+    pub(crate) fn enter(
+        &mut self,
+        target_size: Size2D<u32, DevicePixel>,
+        pending_frames: usize,
+    ) -> bool {
+        self.active = Some(ResizeWait::new(target_size, pending_frames));
+        self.deferred_reasons |= self.visible_reasons & DEFERRED_WHILE_WAITING;
+        self.visible_reasons &= !(DEFERRED_WHILE_WAITING | SUPPRESSED_WHILE_WAITING);
+        true
+    }
+
+    pub(crate) fn insert_reason(&mut self, reason_bits: u8) {
+        self.visible_reasons |= reason_bits;
+        if self.active.is_some() {
+            self.deferred_reasons |= self.visible_reasons & DEFERRED_WHILE_WAITING;
+            self.visible_reasons &= !(DEFERRED_WHILE_WAITING | SUPPRESSED_WHILE_WAITING);
+        }
+    }
+
+    /// Reconcile bits written directly to the `Cell<RepaintReason>`.
+    pub(crate) fn sanitize_raw_bits(&mut self, raw_bits: u8) {
+        self.visible_reasons = raw_bits;
+        if self.active.is_some() {
+            self.deferred_reasons |= self.visible_reasons & DEFERRED_WHILE_WAITING;
+            self.visible_reasons &= !(DEFERRED_WHILE_WAITING | SUPPRESSED_WHILE_WAITING);
+        }
+    }
+
+    pub(crate) fn has_actionable_repaint(&self) -> bool {
+        self.visible_reasons != 0
+    }
+
+    pub(crate) fn on_display_list(
+        &mut self,
+        viewport_size: Size2D<f32, CSSPixel>,
+        hidpi_scale_factor: Scale<f32, CSSPixel, DevicePixel>,
+        pending_frames: usize,
+    ) -> bool {
+        if let Some(wait) = self.active.as_mut() {
+            wait.on_display_list(viewport_size, hidpi_scale_factor, pending_frames)
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn on_frame_ready(&mut self) -> Option<u8> {
+        if self.active.as_mut().is_some_and(ResizeWait::on_frame_ready) {
+            self.active = None;
+            let restored = self.deferred_reasons;
+            self.deferred_reasons = 0;
+            self.visible_reasons |= restored;
+            Some(restored)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn maybe_expire_at(&mut self, now: Instant) -> ExpireOutcome {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|wait| wait.expired_at(now))
+        {
+            self.active = None;
+            let restored = self.deferred_reasons;
+            self.deferred_reasons = 0;
+            self.visible_reasons |= restored | REASON_RESIZE;
+            ExpireOutcome {
+                expired: true,
+                visible_reasons: self.visible_reasons,
+            }
+        } else {
+            ExpireOutcome {
+                expired: false,
+                visible_reasons: self.visible_reasons,
+            }
+        }
+    }
+
+    pub(crate) fn on_host_render(&mut self) -> bool {
+        if self.active.take().is_some() {
+            self.deferred_reasons = 0;
+            true
+        } else {
+            false
         }
     }
 }
@@ -186,5 +319,86 @@ mod tests {
     fn expiry_is_time_based() {
         let wait = ResizeWait::new(target(800, 600), 0);
         assert!(!wait.expired());
+    }
+
+    #[test]
+    fn frame_start_and_started_flinging_cannot_bypass_active_resize_wait() {
+        let mut gate = ResizeGate::default();
+        assert!(gate.enter(target(800, 600), 0));
+        assert!(gate.is_waiting());
+
+        gate.insert_reason(REASON_FRAME_START);
+        assert!(!gate.has_actionable_repaint());
+        gate.insert_reason(REASON_STARTED_FLINGING);
+        assert!(!gate.has_actionable_repaint());
+        gate.insert_reason(REASON_NEW_WEBRENDER_FRAME);
+        assert!(!gate.has_actionable_repaint());
+
+        assert!(gate.on_display_list(size(800., 600.), Scale::new(1.), 0));
+        assert_eq!(
+            gate.on_frame_ready(),
+            Some(REASON_FRAME_START | REASON_STARTED_FLINGING)
+        );
+        assert!(!gate.is_waiting());
+        assert!(gate.has_actionable_repaint());
+        assert_eq!(
+            gate.visible_bits(),
+            REASON_FRAME_START | REASON_STARTED_FLINGING
+        );
+    }
+
+    #[test]
+    fn direct_cell_write_of_started_flinging_is_sanitized_during_wait() {
+        let mut gate = ResizeGate::default();
+        assert!(gate.enter(target(800, 600), 0));
+        // Simulates a direct write into the repaint reason cell during the wait.
+        gate.sanitize_raw_bits(REASON_STARTED_FLINGING | REASON_FRAME_START);
+        assert!(!gate.has_actionable_repaint());
+        assert_eq!(gate.visible_bits(), 0);
+
+        assert!(gate.on_display_list(size(800., 600.), Scale::new(1.), 0));
+        assert_eq!(
+            gate.on_frame_ready(),
+            Some(REASON_STARTED_FLINGING | REASON_FRAME_START)
+        );
+        assert!(gate.has_actionable_repaint());
+        assert_eq!(
+            gate.visible_bits(),
+            REASON_STARTED_FLINGING | REASON_FRAME_START
+        );
+    }
+
+    #[test]
+    fn expiry_restores_deferred_reasons_and_requests_resize() {
+        let mut gate = ResizeGate::default();
+        assert!(gate.enter(target(800, 600), 1));
+        gate.insert_reason(REASON_FRAME_START | REASON_STARTED_FLINGING);
+        assert!(!gate.maybe_expire_at(Instant::now()).expired);
+
+        if let Some(wait) = gate.active.as_mut() {
+            wait.started_at = Instant::now() - MAX_WAIT - Duration::from_millis(10);
+        }
+
+        let outcome = gate.maybe_expire_at(Instant::now());
+        assert!(outcome.expired);
+        assert_eq!(
+            outcome.visible_reasons,
+            REASON_FRAME_START | REASON_STARTED_FLINGING | REASON_RESIZE
+        );
+        assert!(!gate.is_waiting());
+    }
+
+    #[test]
+    fn host_render_cancels_active_wait_and_clears_deferred_reasons() {
+        let mut gate = ResizeGate::default();
+        assert!(gate.enter(target(800, 600), 1));
+        gate.insert_reason(REASON_FRAME_START);
+        assert!(gate.on_host_render());
+        assert!(!gate.is_waiting());
+        assert!(!gate.on_host_render());
+
+        // The wait is cancelled, so new reasons act immediately.
+        gate.insert_reason(REASON_STARTED_FLINGING);
+        assert!(gate.has_actionable_repaint());
     }
 }
