@@ -318,26 +318,26 @@ test('before-quit: duplicate callbacks are independent leases', { timeout: 3000 
 test('before-quit: no handler objects means the quit is allowed, any handler can veto, async ones are awaited', { timeout: 3000 }, async () => {
   const owned = leases('app.quitIntercept');
   const entered = handshake('async quit handler entered');
-  const gate = handshake('async quit handler released');
+  const released = handshake('async quit handler released');
   try {
     const answers = argsOf('app.quitAnswer').length;
     owned.own(await app.on('before-quit', () => {}));
     await requested('app.quitAnswer', args => args.id === 1, () => emit('app.before-quit', { id: 1 }));
     owned.own(await app.on('before-quit', async event => {
       entered.resolve();
-      await gate.promise;
+      await released.promise;
       event.preventDefault();
     }));
     await requested('app.quitAnswer', args => args.id === 2, async () => {
       await dispatchThroughMarker('app.before-quit', { id: 2 });
       await entered.promise;
       assert.deepEqual(argsOf('app.quitAnswer').slice(answers), [{ id: 1, prevent: false }]);
-      gate.resolve();
+      released.resolve();
     });
     assert.deepEqual(argsOf('app.quitAnswer').slice(answers), [{ id: 1, prevent: false }, { id: 2, prevent: true }]);
   } finally {
     entered.resolve();
-    gate.resolve();
+    released.resolve();
     await owned.close();
   }
 });
