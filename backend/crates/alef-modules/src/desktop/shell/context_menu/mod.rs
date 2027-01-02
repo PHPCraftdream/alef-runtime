@@ -28,7 +28,7 @@ mod rules;
 mod windows;
 use super::{existing, ShellBackend};
 use alef_core::{
-    ids::ResourceId,
+    ids::{ResourceId, SessionId},
     registry::{command::Reply, dispatch::Registry},
     security::{
         consent::Decision,
@@ -39,6 +39,7 @@ use alef_core::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs,
     future::Future,
     num::NonZeroUsize,
@@ -46,6 +47,8 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
 };
+
+const MAX_OPEN_MENUS_PER_SESSION: usize = 16;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ContextMenuItem {
@@ -93,17 +96,38 @@ struct State {
     originals: Vec<String>,
     items: Vec<ContextMenuItem>,
     backend: Option<Backend>,
+    slot: Option<MenuSlot>,
+}
+type OpenMenuCounts = Arc<Mutex<HashMap<SessionId, usize>>>;
+/// Holds one session's open-menu slot and releases it exactly once, however the menu ends.
+struct MenuSlot {
+    counts: OpenMenuCounts,
+    session: SessionId,
+}
+impl Drop for MenuSlot {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        match counts.get_mut(&self.session) {
+            Some(open) if *open <= 1 => {
+                counts.remove(&self.session);
+            }
+            Some(open) => *open -= 1,
+            None => {}
+        }
+    }
 }
 #[derive(Clone)]
 struct MenuResource(Arc<Mutex<State>>);
 impl MenuResource {
     fn close_now(&self) {
-        let backend = {
+        let (backend, slot) = {
             let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
             s.closed = true;
-            s.backend.take()
+            (s.backend.take(), s.slot.take())
         };
         drop(backend);
+        // Releasing the slot outside the state lock decrements the session's open-menu count once.
+        drop(slot);
     }
 }
 impl alef_core::session::Resource for MenuResource {
@@ -451,6 +475,7 @@ fn register_with(
     work_executor: Arc<alef_core::session::executor::BlockingExecutor>,
 ) -> Result<(), AlefError> {
     let open_executor = work_executor.clone();
+    let open_counts: OpenMenuCounts = Arc::new(Mutex::new(HashMap::new()));
     registry
         .command::<OpenArgs>("shell.contextMenu")?
         .handler(move |ctx, args| {
@@ -458,11 +483,29 @@ fn register_with(
             let permission_executor = permission_executor.clone();
             let work_executor = open_executor.clone();
             let shell = shell.clone();
+            let open_counts = open_counts.clone();
             async move {
                 let transaction = tokio::spawn(async move {
                     let paths = args.paths.clone();
                     let originals = args.paths;
                     let extended = args.extended.unwrap_or(false);
+                    let session_id = ctx.session.id();
+                    let slot = {
+                        let mut counts =
+                            open_counts.lock().unwrap_or_else(|e| e.into_inner());
+                        let count = counts.entry(session_id).or_insert(0);
+                        if *count >= MAX_OPEN_MENUS_PER_SESSION {
+                            return Err(AlefError::new(
+                                ErrorCode::Busy,
+                                "shell.contextMenu: too many open menus in this session",
+                            ));
+                        }
+                        *count += 1;
+                        MenuSlot {
+                            counts: open_counts.clone(),
+                            session: session_id,
+                        }
+                    };
                     let state = Arc::new(Mutex::new(State {
                         closed: false,
                         substituted: false,
@@ -471,6 +514,7 @@ fn register_with(
                         originals: Vec::new(),
                         items: Vec::new(),
                         backend: None,
+                        slot: Some(slot),
                     }));
                     let handle = ctx
                         .resources()
@@ -589,3 +633,111 @@ mod registry_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod open_menu_limit_tests {
+    use super::tests::{permissions, Fake};
+    use super::*;
+    use alef_core::{
+        protocol::Limits,
+        registry::{command::Reply, context::CallContext, dispatch::Registry},
+        session::{executor::BlockingExecutor, SessionManager, TokenSource},
+    };
+    use std::{
+        num::NonZeroUsize,
+        time::Duration,
+    };
+
+    fn opener() -> MenuOpener {
+        Arc::new(|_, shell, _| {
+            Ok((
+                fallback_items_with(shell.as_ref(), &|_| Vec::new(), &[PathBuf::from("x.txt")]),
+                Some(Backend::Fallback(shell)),
+            ))
+        })
+    }
+    fn handle(reply: Reply) -> u64 {
+        match reply {
+            Reply::Json(value) => value["handle"].as_u64().expect("menu handle"),
+            _ => panic!("expected JSON response"),
+        }
+    }
+    async fn open(registry: &Registry, ctx: &CallContext, file: &PathBuf) -> Result<u64, AlefError> {
+        registry
+            .dispatch("shell.contextMenu", ctx.clone(), json!({"paths": [file]}))
+            .await
+            .map(handle)
+    }
+
+    #[tokio::test]
+    async fn open_menus_are_limited_per_session_and_released_on_close() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("note.txt");
+        std::fs::write(&file, b"").unwrap();
+        let mut registry = Registry::default();
+        register_with(
+            &mut registry,
+            Arc::new(Fake::default()),
+            opener(),
+            Arc::new(BlockingExecutor::new(NonZeroUsize::new(64).unwrap())),
+            Arc::new(BlockingExecutor::new(NonZeroUsize::new(64).unwrap())),
+        )
+        .unwrap();
+        let manager = SessionManager::new(
+            Arc::new(|| "limit-test-session".into()) as TokenSource,
+            Limits::default(),
+        );
+        let first = tokio::time::timeout(Duration::from_secs(10), manager.begin_document(1))
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(10), manager.begin_document(2))
+            .await
+            .unwrap();
+        let ctx = CallContext::new(first, permissions(root.path(), true, true, true));
+        let other = CallContext::new(second, permissions(root.path(), true, true, true));
+        let mut handles = Vec::new();
+        for _ in 0..MAX_OPEN_MENUS_PER_SESSION {
+            handles.push(open(&registry, &ctx, &file).await.unwrap());
+        }
+        let err = open(&registry, &ctx, &file).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Busy);
+        assert_eq!(
+            err.message,
+            "shell.contextMenu: too many open menus in this session"
+        );
+        assert_eq!(ctx.resources().len(), MAX_OPEN_MENUS_PER_SESSION);
+        // Another session keeps its own quota and is not blocked by the first session's menus.
+        let other_handle = open(&registry, &other, &file).await.unwrap();
+        registry
+            .dispatch(
+                "shell.contextMenu.close",
+                other.clone(),
+                json!({"handle": other_handle}),
+            )
+            .await
+            .unwrap();
+        // Closing one menu frees one slot in the first session.
+        registry
+            .dispatch(
+                "shell.contextMenu.close",
+                ctx.clone(),
+                json!({"handle": handles[0]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctx.resources().len(), MAX_OPEN_MENUS_PER_SESSION - 1);
+        let replacement = open(&registry, &ctx, &file).await.unwrap();
+        handles[0] = replacement;
+        for menu in handles {
+            registry
+                .dispatch(
+                    "shell.contextMenu.close",
+                    ctx.clone(),
+                    json!({"handle": menu}),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(ctx.resources().len(), 0);
+    }
+}

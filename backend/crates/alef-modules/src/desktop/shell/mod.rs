@@ -21,6 +21,7 @@ mod icon_windows;
 #[cfg(any(windows, target_os = "macos"))]
 use std::process::{Command, Stdio};
 use std::{
+    collections::VecDeque,
     fmt::Debug,
     fs,
     io::{ErrorKind, Write},
@@ -67,7 +68,7 @@ pub struct ShellRequest {
 #[derive(Debug, Default)]
 pub struct PretendShell {
     log: Option<PathBuf>,
-    asked: Mutex<Vec<ShellRequest>>,
+    asked: Mutex<VecDeque<ShellRequest>>,
 }
 
 impl PretendShell {
@@ -80,12 +81,20 @@ impl PretendShell {
 
     /// What it was asked, in order.
     pub fn asked(&self) -> Vec<ShellRequest> {
-        self.asked.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.asked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
     fn take(&self, operation: &'static str, target: &str) -> Result<(), AlefError> {
         let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-        asked.push(ShellRequest {
+        if asked.len() == 256 {
+            asked.pop_front();
+        }
+        asked.push_back(ShellRequest {
             operation,
             target: target.to_owned(),
         });
@@ -275,14 +284,19 @@ fn reveal(path: &Path) -> std::io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn reveal(path: &Path) -> std::io::Result<()> {
-    Command::new("open")
+    let status = Command::new("open")
         .arg("-R")
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map(drop)
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "open -R exited with {status}"
+        )));
+    }
+    Ok(())
 }
 
 /// There is no common way to select a file: the folder that holds it is opened.
@@ -383,11 +397,35 @@ const WINDOWS_PROGRAMS: &[&str] = &[
     "fxp",
     "plg",
     "xnk",
+    "pyc",
+    "pyo",
+    "rbw",
+    "au3",
+    "website",
+    "mhtml",
+    "searchconnector-ms",
+    "wsb",
+    "mda",
+    "mdb",
+    "accde",
 ];
 
 const MAC_PROGRAMS: &[&str] = &[
     "app", "command", "sh", "tool", "pkg", "mpkg", "scpt", "workflow", "terminal", "jar",
+    "inetloc", "fileloc", "webloc",
 ];
+
+/// Whether Windows associates the extension with a dangerous file type.
+#[cfg(windows)]
+fn assoc_is_dangerous(extension: &str) -> bool {
+    let assoc: Vec<u16> = format!(".{extension}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `assoc` is a NUL-terminated UTF-16 string that outlives the call, and the
+    // function only reads it for the duration of the call.
+    unsafe { windows_sys::Win32::UI::Shell::AssocIsDangerous(assoc.as_ptr()) != 0 }
+}
 
 /// Whether opening the path would run something instead of showing it. Judged on the name on
 /// every system (a file renamed to `.bat` and copied to Windows is still a script) and, where
@@ -401,6 +439,10 @@ pub(crate) fn opens_by_running(path: &Path) -> bool {
         || MAC_PROGRAMS.contains(&extension.as_str())
         || extension == "desktop"
     {
+        return true;
+    }
+    #[cfg(windows)]
+    if !extension.is_empty() && assoc_is_dangerous(&extension) {
         return true;
     }
     #[cfg(unix)]
@@ -587,4 +629,68 @@ pub(crate) fn register(
             }
         })?;
     context_menu::register(registry, backend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listed_programs_open_by_running() {
+        for extension in [
+            "pyc",
+            "pyo",
+            "rbw",
+            "au3",
+            "website",
+            "mhtml",
+            "searchconnector-ms",
+            "wsb",
+            "mda",
+            "mdb",
+            "accde",
+            "inetloc",
+            "fileloc",
+            "webloc",
+            "PYC",
+        ] {
+            let path = PathBuf::from(format!("file.{extension}"));
+            assert!(opens_by_running(&path), "{extension} should be refused");
+        }
+    }
+
+    #[test]
+    fn ordinary_files_do_not_open_by_running() {
+        for extension in ["txt", "png", "rs"] {
+            let path = PathBuf::from(format!("file.{extension}"));
+            assert!(!opens_by_running(&path), "{extension} should be allowed");
+        }
+    }
+
+    #[test]
+    fn pretend_shell_keeps_last_256_requests() {
+        let shell = PretendShell::default();
+        for index in 0..300 {
+            shell.take("openPath", &format!("file-{index}")).unwrap();
+        }
+        let asked = shell.asked();
+        assert_eq!(asked.len(), 256);
+        for (offset, request) in asked.iter().enumerate() {
+            assert_eq!(request.target, format!("file-{}", offset + 44));
+        }
+    }
+
+    #[test]
+    fn pretend_shell_keeps_ten_requests_in_order() {
+        let shell = PretendShell::default();
+        for index in 0..10 {
+            shell.take("openPath", &format!("file-{index}")).unwrap();
+        }
+        let asked = shell.asked();
+        assert_eq!(asked.len(), 10);
+        for (index, request) in asked.iter().enumerate() {
+            assert_eq!(request.target, format!("file-{index}"));
+            assert_eq!(request.operation, "openPath");
+        }
+    }
 }

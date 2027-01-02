@@ -19,7 +19,7 @@ use windows::{
     core::{Interface, PCWSTR, PWSTR},
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
-        System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
+        System::Com::CoTaskMemFree,
         UI::{
             Shell::{
                 IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, SHBindToParent,
@@ -35,13 +35,23 @@ use windows::{
         },
     },
 };
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, WAIT_FAILED},
+    System::{
+        DataExchange::GetClipboardOwner,
+        Ole::{OleFlushClipboard, OleInitialize, OleUninitialize},
+        Threading::{CreateEventW, GetCurrentThreadId, ResetEvent, SetEvent, INFINITE},
+    },
+    UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT,
+    },
+};
 
 const FIRST_ID: u32 = 1;
 const LAST_ID: u32 = 0x7fff;
 const MAX_DEPTH: usize = 16;
 const MAX_ITEMS: usize = 2048;
 const QUEUE_CAPACITY: usize = 8;
-const STA_WAIT_MS: u32 = 25;
 
 fn error(code: ErrorCode, message: &'static str) -> AlefError {
     AlefError::new(code, message)
@@ -54,10 +64,47 @@ fn internal() -> AlefError {
 }
 
 type Verbs = Arc<HashMap<u32, (String, bool)>>;
+/// Manual-reset Win32 event that wakes the STA thread from its message wait.
+struct WakeEvent(HANDLE);
+// SAFETY: a Win32 event handle is a kernel object usable from any thread.
+unsafe impl Send for WakeEvent {}
+// SAFETY: shared references only call the thread-safe `SetEvent`.
+unsafe impl Sync for WakeEvent {}
+impl WakeEvent {
+    fn new() -> Result<Self, AlefError> {
+        // SAFETY: null attributes and name create a private unsignaled manual-reset event.
+        let handle = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if handle.is_null() {
+            return Err(internal());
+        }
+        Ok(Self(handle))
+    }
+    fn set(&self) {
+        // SAFETY: the wrapper owns a live event handle until Drop.
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+}
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper is the unique owner of the event handle.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 /// Cross-thread state contains only a bounded sender, never an apartment-bound COM object.
 pub(super) struct StaMenu {
     tx: SyncSender<Command>,
     verbs: Verbs,
+    wake: Arc<WakeEvent>,
+}
+impl Drop for StaMenu {
+    fn drop(&mut self) {
+        // Dropping the last sender closes the STA thread's loop; wake it out of its message wait.
+        self.wake.set();
+    }
 }
 enum Command {
     Invoke {
@@ -72,6 +119,7 @@ struct StaInit {
     ready: SyncSender<Result<(Vec<ContextMenuItem>, Verbs), AlefError>>,
     paths: Vec<PathBuf>,
     extended: bool,
+    wake: Arc<WakeEvent>,
 }
 impl StaMenu {
     pub(super) fn open(
@@ -84,6 +132,7 @@ impl StaMenu {
                 "context menu requires a path",
             ));
         }
+        let wake = Arc::new(WakeEvent::new()?);
         let (tx, rx) = mpsc::sync_channel(QUEUE_CAPACITY);
         let (ready, ready_rx) = mpsc::sync_channel(1);
         let init = StaInit {
@@ -91,13 +140,14 @@ impl StaMenu {
             ready,
             paths: paths.to_vec(),
             extended,
+            wake: wake.clone(),
         };
         thread::Builder::new()
             .name("alef-context-menu-sta".into())
             .spawn(move || sta_main(init))
             .map_err(|_| internal())?;
         let (items, verbs) = ready_rx.recv().map_err(|_| internal())??;
-        Ok((StaMenu { tx, verbs }, items))
+        Ok((StaMenu { tx, verbs, wake }, items))
     }
     pub(super) fn verb(&self, offset: u32) -> Option<String> {
         self.verbs.get(&offset).map(|(v, _)| v.clone())
@@ -109,47 +159,65 @@ impl StaMenu {
         runas_allowed: bool,
     ) -> Result<(), AlefError> {
         let (reply, result) = mpsc::sync_channel(1);
-        self.tx
-            .try_send(Command::Invoke {
-                offset,
-                paths: paths.to_vec(),
-                runas_allowed,
-                reply,
-            })
-            .map_err(|_| {
-                error(
-                    ErrorCode::Busy,
-                    "shell.contextMenu: worker queue full or closed",
-                )
-            })?;
+        let sent = self.tx.try_send(Command::Invoke {
+            offset,
+            paths: paths.to_vec(),
+            runas_allowed,
+            reply,
+        });
+        self.wake.set();
+        sent.map_err(|_| {
+            error(
+                ErrorCode::Busy,
+                "shell.contextMenu: worker queue full or closed",
+            )
+        })?;
         // Shell extensions cannot be forcibly cancelled; this blocks only the caller's blocking-pool thread.
         result.recv().map_err(|_| internal())?
     }
 }
 fn sta_main(init: StaInit) {
-    // SAFETY: this fresh thread performs no COM operation before initializing its STA.
-    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+    // SAFETY: this fresh thread performs no COM/OLE operation before initializing its STA.
+    // OleInitialize returns S_OK (0) or S_FALSE (1) on success and a negative HRESULT on failure.
+    let hr = unsafe { OleInitialize(ptr::null_mut()) };
+    if hr < 0 {
         let _ = init.ready.send(Err(internal()));
         return;
     }
-    let cleanup = ComCleanup;
+    let mut invoked = false;
     match create_menu(&init.paths, init.extended) {
         Ok((context, menu, items, verbs)) => {
             let verbs: Verbs = Arc::new(verbs);
             let _ = init.ready.send(Ok((items, verbs.clone())));
-            pump(init.rx, context, menu, verbs);
+            invoked = pump(init.rx, context, menu, verbs, init.wake);
         }
         Err(err) => {
             let _ = init.ready.send(Err(err));
         }
     }
-    drop(cleanup);
+    // Shell locals (context, menu) dropped with `pump`/`create_menu`; only OLE teardown remains.
+    drop(ComCleanup { invoked });
 }
-struct ComCleanup;
+struct ComCleanup {
+    invoked: bool,
+}
 impl Drop for ComCleanup {
     fn drop(&mut self) {
-        // SAFETY: paired once with successful CoInitializeEx on this same thread, after shell locals drop.
-        unsafe { CoUninitialize() }
+        if self.invoked {
+            // SAFETY: GetClipboardOwner/GetWindowThreadProcessId only inspect the window station;
+            // OleFlushClipboard runs only when this thread owns the clipboard, after shell locals dropped.
+            unsafe {
+                let owner = GetClipboardOwner();
+                let mut pid = 0u32;
+                let tid = GetWindowThreadProcessId(owner, &mut pid);
+                let _ = pid;
+                if tid != 0 && tid == GetCurrentThreadId() {
+                    let _ = OleFlushClipboard();
+                }
+            }
+        }
+        // SAFETY: paired once with successful OleInitialize on this same thread, after shell locals drop.
+        unsafe { OleUninitialize() }
     }
 }
 struct Pidl(*mut windows::Win32::UI::Shell::Common::ITEMIDLIST);
@@ -418,8 +486,21 @@ fn walk_reader<R: MenuReader>(
     visit(reader, root, depth, parent_enabled, &mut count, verbs)
 }
 
-fn pump(rx: Receiver<Command>, context: IContextMenu, menu: MenuHandle, verbs: Verbs) {
+fn pump(
+    rx: Receiver<Command>,
+    context: IContextMenu,
+    menu: MenuHandle,
+    verbs: Verbs,
+    wake: Arc<WakeEvent>,
+) -> bool {
+    let mut invoked = false;
     loop {
+        // Clear the wake signal before checking the queue so a wake signalled after the check
+        // cannot be lost before the wait; a wake signalled before it leaves the command visible.
+        // SAFETY: wake owns a live manual-reset event handle for the duration of pump.
+        unsafe {
+            let _ = ResetEvent(wake.0);
+        }
         match rx.try_recv() {
             Ok(Command::Invoke {
                 offset,
@@ -428,22 +509,29 @@ fn pump(rx: Receiver<Command>, context: IContextMenu, menu: MenuHandle, verbs: V
                 reply,
             }) => {
                 let result = invoke_sta(&context, menu.0, &verbs, offset, &paths, runas_allowed);
+                if result.is_ok() {
+                    invoked = true;
+                }
                 // Receiver disappearance means the caller no longer needs this result.
                 let _ = reply.try_send(result);
             }
             Err(TryRecvError::Disconnected) => break,
             Err(TryRecvError::Empty) => {}
         }
-        // Bounded polling makes sender disconnect observable while servicing queued STA messages.
-        // SAFETY: no object handles are supplied; wait polls this STA thread's input queue.
-        let _ = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::MsgWaitForMultipleObjectsEx(
-                None,
-                STA_WAIT_MS,
-                windows::Win32::UI::WindowsAndMessaging::QUEUE_STATUS_FLAGS(0x04ff),
-                windows::Win32::UI::WindowsAndMessaging::MWMO_INPUTAVAILABLE,
+        let handles = [wake.0];
+        // SAFETY: handles points at the live wake event for this call; QS_ALLINPUT services the STA queue.
+        let waited = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                1,
+                handles.as_ptr(),
+                INFINITE,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
             )
         };
+        if waited == WAIT_FAILED {
+            break;
+        }
         let mut message = MSG::default();
         // SAFETY: null HWND drains this thread's message queue into writable MSG storage.
         while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -454,6 +542,7 @@ fn pump(rx: Receiver<Command>, context: IContextMenu, menu: MenuHandle, verbs: V
             }
         }
     }
+    invoked
 }
 fn invoke_sta(
     context: &IContextMenu,
@@ -618,6 +707,12 @@ mod tests {
         ];
         assert!(super::super::rules::verb_refused("RuNaS", &paths, false).is_err());
         assert!(super::super::rules::verb_refused("OPEN", &paths, true).is_err());
-        assert!(super::super::rules::verb_refused("custom", &paths, false).is_ok());
+        assert_eq!(
+            super::super::rules::verb_refused("custom", &paths, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert!(super::super::rules::verb_refused("properties", &paths, false).is_ok());
     }
 }

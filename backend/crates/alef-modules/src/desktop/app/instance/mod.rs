@@ -94,21 +94,11 @@ const ERROR_PIPE_BUSY: i32 = 231;
 impl Endpoint {
     /// `Ok(true)` when a live peer holds the endpoint.
     fn held(&self) -> std::io::Result<bool> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::os::unix::fs::MetadataExt;
         let path = platform::socket(self);
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.folder)?;
-        let metadata = std::fs::symlink_metadata(&self.folder)?;
-        // As at claim: never probe through a folder another user planted.
-        // SAFETY: geteuid has no preconditions.
-        if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "instance folder is not owned by this user",
-            ));
-        }
+        // Serialise with claim and other probes: the probe binds, connects and removes the
+        // socket, so it must not interleave with a concurrent claim doing the same.
+        let _lock = platform::lock_endpoint(self)?;
         match std::os::unix::net::UnixListener::bind(&path) {
             Ok(listener) => {
                 drop(listener);
@@ -397,7 +387,8 @@ async fn deliver(endpoint: &Endpoint, hello: &Hello) -> io::Result<()> {
 mod platform {
     use std::{
         fs,
-        os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        io::AsRawFd,
+        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         path::PathBuf,
     };
 
@@ -408,6 +399,10 @@ mod platform {
     pub(super) struct Listener {
         listener: UnixListener,
         path: PathBuf,
+        /// The `(dev, ino)` of the socket file this listener created.
+        identity: Option<(u64, u64)>,
+        /// The endpoint lock, re-acquired in Drop so removal cannot race a replacement.
+        lock: fs::File,
     }
 
     impl Listener {
@@ -418,7 +413,18 @@ mod platform {
 
     impl Drop for Listener {
         fn drop(&mut self) {
-            let _ = fs::remove_file(&self.path);
+            if let Some((dev, ino)) = self.identity {
+                // Hold the endpoint lock while checking and removing, so a concurrent claim
+                // cannot replace the socket between the check and the removal.
+                if flock_exclusive(&self.lock).is_err() {
+                    return;
+                }
+                if let Ok(meta) = fs::symlink_metadata(&self.path) {
+                    if meta.dev() == dev && meta.ino() == ino {
+                        let _ = fs::remove_file(&self.path);
+                    }
+                }
+            }
         }
     }
 
@@ -426,13 +432,15 @@ mod platform {
         endpoint.folder.join(format!("{}.sock", endpoint.key))
     }
 
-    pub(super) async fn claim(endpoint: &Endpoint) -> io::Result<Claim> {
+    /// Blocks until this endpoint's lock file is held exclusively; the returned file's drop
+    /// (and close) releases the `flock`.
+    pub(super) fn lock_endpoint(endpoint: &Endpoint) -> io::Result<fs::File> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&endpoint.folder)?;
         let metadata = fs::symlink_metadata(&endpoint.folder)?;
-        // In particular, never chmod or use a pre-planted /tmp fallback owned by another user.
+        // In particular, never open through a pre-planted /tmp fallback owned by another user.
         // SAFETY: geteuid has no preconditions.
         if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
             return Err(io::Error::new(
@@ -441,19 +449,73 @@ mod platform {
             ));
         }
         fs::set_permissions(&endpoint.folder, fs::Permissions::from_mode(0o700))?;
+        let lock_path = endpoint.folder.join(format!("{}.lock", endpoint.key));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)?;
+        flock_exclusive(&file)?;
+        Ok(file)
+    }
+
+    /// Takes an exclusive `flock`, retrying when interrupted by a signal.
+    fn flock_exclusive(file: &fs::File) -> io::Result<()> {
+        loop {
+            // SAFETY: the fd is open for the lifetime of `file`; `LOCK_EX` is a valid operation.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    /// Releases the exclusive `flock` taken by [flock_exclusive] without closing the file.
+    fn flock_unlock(file: &fs::File) -> io::Result<()> {
+        loop {
+            // SAFETY: the fd is open for the lifetime of `file`; `LOCK_UN` is a valid operation.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    pub(super) async fn claim(endpoint: &Endpoint) -> io::Result<Claim> {
+        let lock = lock_endpoint(endpoint)?;
         let path = socket(endpoint);
         for _ in 0..2 {
             match UnixListener::bind(&path) {
                 Ok(listener) => {
+                    let metadata = fs::metadata(&path)?;
+                    let identity = (metadata.dev(), metadata.ino());
                     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-                    return Ok(Claim::First(Listener { listener, path }));
+                    // Release before listening starts: `held` probes must get the lock too.
+                    flock_unlock(&lock)?;
+                    return Ok(Claim::First(Listener {
+                        listener,
+                        path,
+                        identity: Some(identity),
+                        lock,
+                    }));
                 }
                 Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-                    if UnixStream::connect(&path).await.is_ok() {
+                    if std::os::unix::net::UnixStream::connect(&path).is_ok() {
                         return Ok(Claim::Taken);
                     }
                     // Nobody listens: the socket is left over from a process that died.
-                    fs::remove_file(&path)?;
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
                     return Err(io::Error::other(format!(

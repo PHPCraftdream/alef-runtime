@@ -90,6 +90,21 @@ fn forget_default(files: &[std::path::PathBuf], mime: &str, name: &str) -> Resul
     Ok(forgotten)
 }
 
+/// A failed default leaves no backup behind, so a retry calls the default again.
+#[cfg(any(target_os = "linux", test))]
+fn register_scheme_with(
+    write_backup: impl FnOnce() -> Result<(), AlefError>,
+    set_default: impl FnOnce() -> Result<(), AlefError>,
+    remove_backup: impl FnOnce(),
+) -> Result<(), AlefError> {
+    write_backup()?;
+    if let Err(err) = set_default() {
+        remove_backup();
+        return Err(err);
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -116,7 +131,7 @@ mod linux {
             }
         };
         let config = place("XDG_CONFIG_HOME", ".config")?;
-        let data = place("XDG_DATA_HOME", ".local/share")?;
+        let data = integration::data_home()?;
         Ok(vec![
             config.join("mimeapps.list"),
             data.join("applications/mimeapps.list"),
@@ -135,7 +150,7 @@ mod linux {
             return Err(unavailable("HOME must be absolute"));
         }
         integration::path_text(&home)?;
-        let root = home.join(".local/share/applications");
+        let root = integration::data_home()?.join("applications");
         let name = format!("{}.desktop", launch.name);
         let path = root.join(&name);
         // Each subset uses the same full identity entry; changing a declaration set is deliberately
@@ -174,8 +189,14 @@ mod linux {
                     } else {
                         &before[index]
                     };
-                    integration::files::change(&backup, &format!("{head}{previous}\n"), true)?;
-                    xdg(&["default", &name, &mime])?;
+                    let content = format!("{head}{previous}\n");
+                    register_scheme_with(
+                        || integration::files::change(&backup, &content, true),
+                        || xdg(&["default", &name, &mime]),
+                        || {
+                            let _ = integration::files::change(&backup, &content, false);
+                        },
+                    )?;
                 }
             } else if let Some(saved) = saved {
                 let previous = saved
@@ -260,5 +281,68 @@ mod tests {
         let directory = scratch.path().to_path_buf();
         assert!(forget_default(&[directory, first.clone()], mime, "n.desktop").is_err());
         assert_eq!(std::fs::read_to_string(&first).unwrap(), own);
+    }
+
+    #[test]
+    fn data_home_prefers_an_absolute_xdg_data_home_and_falls_back_to_home() {
+        use std::ffi::OsString;
+        let base = std::env::temp_dir();
+        let xdg = base.join("xdg-data");
+        let home = base.join("home");
+        assert_eq!(
+            integration::data_home_from(
+                Some(xdg.clone().into_os_string()),
+                Some(home.clone().into_os_string())
+            )
+            .unwrap(),
+            xdg
+        );
+        assert_eq!(
+            integration::data_home_from(None, Some(home.clone().into_os_string())).unwrap(),
+            home.join(".local/share")
+        );
+        assert_eq!(
+            integration::data_home_from(
+                Some(OsString::new()),
+                Some(home.clone().into_os_string())
+            )
+            .unwrap(),
+            home.join(".local/share")
+        );
+        assert!(integration::data_home_from(Some(OsString::from("relative")), None).is_err());
+        assert!(integration::data_home_from(None, Some(OsString::from("relative"))).is_err());
+        assert!(
+            integration::data_home_from(Some(OsString::new()), Some(OsString::new())).is_err()
+        );
+        assert!(integration::data_home_from(None, None).is_err());
+    }
+
+    #[test]
+    fn register_scheme_with_removes_the_backup_when_setting_the_default_fails() {
+        let scratch = tempfile::tempdir().unwrap();
+        let backup = scratch.path().join("previous");
+        let mut defaults = 0;
+        let mut attempt = |fail: bool| {
+            register_scheme_with(
+                || std::fs::write(&backup, "saved").map_err(unavailable),
+                || {
+                    defaults += 1;
+                    if fail {
+                        Err(unavailable("xdg-mime failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    let _ = std::fs::remove_file(&backup);
+                },
+            )
+        };
+        assert!(attempt(true).is_err());
+        assert!(!backup.exists());
+        assert_eq!(defaults, 1);
+        assert!(attempt(false).is_ok());
+        assert_eq!(defaults, 2);
+        assert!(backup.exists());
     }
 }

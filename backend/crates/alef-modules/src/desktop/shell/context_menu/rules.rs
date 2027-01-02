@@ -50,15 +50,21 @@ pub(crate) fn verb_refused(
             "shell.contextMenu: runas (elevation) is not allowed",
         ));
     }
-    if (verb.eq_ignore_ascii_case("open") || verb.eq_ignore_ascii_case("open-with"))
-        && paths
-            .iter()
-            .any(|path| super::super::opens_by_running(path))
+    if paths
+        .iter()
+        .any(|path| super::super::opens_by_running(path))
     {
-        return Err(AlefError::new(
-            ErrorCode::PermissionDenied,
-            "shell.openPath does not start programs",
-        ));
+        const SAFE_VERBS: &[&str] = &["properties", "copy", "cut", "delete", "link"];
+        let safe = SAFE_VERBS
+            .iter()
+            .any(|safe_verb| verb.eq_ignore_ascii_case(safe_verb))
+            || (allow_runas && verb.eq_ignore_ascii_case("runas"));
+        if !safe {
+            return Err(AlefError::new(
+                ErrorCode::PermissionDenied,
+                "shell.openPath does not start programs",
+            ));
+        }
     }
     Ok(())
 }
@@ -119,6 +125,68 @@ mod tests {
             parse_id("verb:runas").unwrap_err().code,
             ErrorCode::PermissionDenied
         );
+    }
+
+    #[test]
+    fn launchable_files_refuse_every_unsafe_verb_even_in_mixed_selections() {
+        let root = tempfile::tempdir().unwrap();
+        let notes = root.path().join("notes.txt");
+        for extension in [
+            "exe", "bat", "vbs", "ps1", "inf", "py", "lnk", "app", "desktop",
+        ] {
+            let path = root
+                .path()
+                .join(format!("program.{}", extension.to_ascii_uppercase()));
+            std::fs::write(&path, b"test").unwrap();
+            let selection = [notes.clone(), path];
+            for verb in [
+                "open",
+                "open-with",
+                "open2",
+                "0",
+                "install",
+                "runasuser",
+                "",
+            ] {
+                for allow_runas in [false, true] {
+                    let error = verb_refused(verb, &selection, allow_runas)
+                        .expect_err(&format!("{extension}: {verb:?} allow_runas={allow_runas}"));
+                    assert_eq!(error.code, ErrorCode::PermissionDenied);
+                    assert_eq!(error.message, "shell.openPath does not start programs");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn safe_verbs_are_allowed_on_launchable_files() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("program.bat");
+        std::fs::write(&path, b"test").unwrap();
+        for verb in ["properties", "copy", "cut", "delete", "link", "Properties", "COPY"] {
+            assert!(
+                verb_refused(verb, &[path.clone()], false).is_ok(),
+                "{verb:?} should be allowed"
+            );
+        }
+        assert!(verb_refused("runas", &[path.clone()], true).is_ok());
+        assert_eq!(
+            verb_refused("runas", &[path], false).unwrap_err().message,
+            "shell.contextMenu: runas (elevation) is not allowed"
+        );
+    }
+
+    #[test]
+    fn open_verbs_are_allowed_on_non_launchable_files() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("notes.txt");
+        std::fs::write(&path, b"test").unwrap();
+        for verb in ["open", "open-with", "open2"] {
+            assert!(
+                verb_refused(verb, &[path.clone()], false).is_ok(),
+                "{verb:?} should be allowed"
+            );
+        }
     }
 
     #[test]

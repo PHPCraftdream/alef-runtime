@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Linux icons from GIO content types and installed Freedesktop icon theme assets.
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use gdk_pixbuf::Pixbuf;
@@ -19,7 +21,22 @@ const THEME_ROOTS: &[&str] = &[
     "/usr/local/share/pixmaps",
     "/usr/share/pixmaps",
 ];
-struct LinuxBackend;
+struct LinuxBackend {
+    index: OnceLock<ThemeIndex>,
+}
+
+impl LinuxBackend {
+    fn new() -> Self {
+        Self {
+            index: OnceLock::new(),
+        }
+    }
+
+    fn theme_index(&self) -> &ThemeIndex {
+        self.index
+            .get_or_init(|| ThemeIndex::build(&ThemeConfig::production()))
+    }
+}
 
 impl IconBackend for LinuxBackend {
     fn render(
@@ -27,7 +44,7 @@ impl IconBackend for LinuxBackend {
         target: &IconTarget,
         size: u32,
     ) -> Result<IconImage, alef_core::AlefError> {
-        icon_for(target, size).or_else(|error| match target {
+        render_with_index(target, size, self.theme_index()).or_else(|error| match target {
             IconTarget::Path(_) => Err(error),
             _ => Ok(generic_fallback()),
         })
@@ -35,7 +52,7 @@ impl IconBackend for LinuxBackend {
 }
 
 pub(crate) fn worker_loop(receiver: JobReceiver) {
-    run_worker_loop(receiver, LinuxBackend);
+    run_worker_loop(receiver, LinuxBackend::new());
 }
 
 #[derive(Clone, Debug)]
@@ -55,14 +72,18 @@ impl ThemeConfig {
     }
 }
 
-fn icon_for(target: &IconTarget, size: u32) -> Result<IconImage, alef_core::AlefError> {
-    icon_for_with_config(target, size, &ThemeConfig::production())
-}
-
 fn icon_for_with_config(
     target: &IconTarget,
     size: u32,
     config: &ThemeConfig,
+) -> Result<IconImage, alef_core::AlefError> {
+    render_with_index(target, size, &ThemeIndex::build(config))
+}
+
+fn render_with_index(
+    target: &IconTarget,
+    size: u32,
+    index: &ThemeIndex,
 ) -> Result<IconImage, alef_core::AlefError> {
     let icon = match target {
         IconTarget::Path(path) => {
@@ -105,7 +126,7 @@ fn icon_for_with_config(
         }
     };
     let requested = i32::try_from(size).map_err(|_| internal("icon size overflow"))?;
-    let path = match resolve_icon(&icon, size, config) {
+    let path = match resolve_icon(&icon, size, index) {
         Some(path) => path,
         None => return Ok(generic_fallback()),
     };
@@ -120,23 +141,14 @@ fn icon_for_with_config(
     Ok(IconImage { width, height, png })
 }
 
-fn resolve_icon(icon: &gio::Icon, requested: u32, config: &ThemeConfig) -> Option<PathBuf> {
+fn resolve_icon(icon: &gio::Icon, requested: u32, index: &ThemeIndex) -> Option<PathBuf> {
     if let Some(file_icon) = icon.downcast_ref::<gio::FileIcon>() {
         let path = file_icon.file().path()?;
         return path.is_file().then_some(path);
     }
     let themed = icon.downcast_ref::<gio::ThemedIcon>()?;
-    let names = themed.names();
-    for root in &config.roots {
-        for name in &names {
-            if let Some(path) =
-                find_named_icon(root, name.as_str(), requested, config.preferred.as_deref())
-            {
-                return Some(path);
-            }
-        }
-    }
-    None
+    let names: Vec<String> = themed.names().iter().map(ToString::to_string).collect();
+    index.resolve(&names, requested)
 }
 
 fn icon_roots_with_system(
@@ -157,27 +169,192 @@ fn icon_roots_with_system(
     roots
 }
 
+const SIZED_DIRS: &[(u32, &str)] = &[
+    (16, "16x16"),
+    (24, "24x24"),
+    (32, "32x32"),
+    (48, "48x48"),
+    (64, "64x64"),
+    (128, "128x128"),
+    (256, "256x256"),
+];
+const CONTEXTS: &[&str] = &[
+    "mimetypes",
+    "apps",
+    "places",
+    "devices",
+    "status",
+    "actions",
+];
+const SIZED_EXTS: &[&str] = &["png", "svg", "xpm"];
+const SCALABLE_EXTS: &[&str] = &["svg", "png", "xpm"];
+
+#[derive(Clone, Debug)]
+struct IndexedIcon {
+    path: PathBuf,
+    root_idx: usize,
+    theme_idx: usize,
+    size: Option<u32>,
+    context_idx: usize,
+    ext_idx: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ThemeIndex {
+    entries: HashMap<String, Vec<IndexedIcon>>,
+}
+
+impl ThemeIndex {
+    fn build(config: &ThemeConfig) -> Self {
+        let mut entries = HashMap::new();
+        for (root_idx, root) in config.roots.iter().enumerate() {
+            if !root.is_dir() {
+                continue;
+            }
+            let themes = theme_order(root, config.preferred.clone());
+            for (theme_idx, theme) in themes.iter().enumerate() {
+                let theme_dir = root.join(theme);
+                if !theme_dir.is_dir() {
+                    continue;
+                }
+                scan_theme(&mut entries, &theme_dir, root_idx, theme_idx);
+            }
+            scan_dir(
+                &mut entries,
+                root,
+                root_idx,
+                usize::MAX,
+                None,
+                usize::MAX,
+                SCALABLE_EXTS,
+            );
+        }
+        Self { entries }
+    }
+
+    fn resolve(&self, names: &[String], requested: u32) -> Option<PathBuf> {
+        let mut best: Option<(SortKey, &Path)> = None;
+        for (name_idx, name) in names.iter().enumerate() {
+            let Some(matches) = self.entries.get(name) else {
+                continue;
+            };
+            for entry in matches {
+                let key = (
+                    entry.root_idx,
+                    name_idx,
+                    entry.theme_idx,
+                    size_rank(entry.size, requested),
+                    entry.context_idx,
+                    entry.ext_idx,
+                );
+                if best.is_none_or(|(best_key, _)| key < best_key) {
+                    best = Some((key, entry.path.as_path()));
+                }
+            }
+        }
+        best.map(|(_, path)| path.to_path_buf())
+    }
+}
+
+type SortKey = (usize, usize, usize, (u8, u64), usize, usize);
+
+fn size_rank(size: Option<u32>, requested: u32) -> (u8, u64) {
+    match size {
+        Some(size) if size == requested => (0, 0),
+        Some(size) if size > requested => (1, u64::from(size)),
+        Some(size) => (2, u64::from(u32::MAX - size)),
+        None => (3, 0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_dir(
+    entries: &mut HashMap<String, Vec<IndexedIcon>>,
+    dir: &Path,
+    root_idx: usize,
+    theme_idx: usize,
+    size: Option<u32>,
+    context_idx: usize,
+    extensions: &[&str],
+) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some((name, extension)) = file_name.rsplit_once('.') else {
+            continue;
+        };
+        let Some(ext_idx) = extensions
+            .iter()
+            .position(|candidate| *candidate == extension)
+        else {
+            continue;
+        };
+        entries
+            .entry(name.to_owned())
+            .or_default()
+            .push(IndexedIcon {
+                path,
+                root_idx,
+                theme_idx,
+                size,
+                context_idx,
+                ext_idx,
+            });
+    }
+}
+
+fn scan_theme(
+    entries: &mut HashMap<String, Vec<IndexedIcon>>,
+    theme_dir: &Path,
+    root_idx: usize,
+    theme_idx: usize,
+) {
+    for (size, dir) in SIZED_DIRS {
+        for (context_idx, context) in CONTEXTS.iter().enumerate() {
+            scan_dir(
+                entries,
+                &theme_dir.join(*dir).join(context),
+                root_idx,
+                theme_idx,
+                Some(*size),
+                context_idx,
+                SIZED_EXTS,
+            );
+        }
+    }
+    for (context_idx, context) in CONTEXTS.iter().enumerate() {
+        scan_dir(
+            entries,
+            &theme_dir.join("scalable").join(context),
+            root_idx,
+            theme_idx,
+            None,
+            context_idx,
+            SCALABLE_EXTS,
+        );
+    }
+}
+
+#[cfg(test)]
 fn find_named_icon(
     root: &Path,
     name: &str,
     requested: u32,
     preferred: Option<&str>,
 ) -> Option<PathBuf> {
-    if !root.is_dir() {
-        return None;
-    }
-    for theme in theme_order(root, preferred.map(str::to_owned)) {
-        if let Some(path) = find_theme_icon(&root.join(theme), name, requested) {
-            return Some(path);
-        }
-    }
-    for extension in ["svg", "png", "xpm"] {
-        let candidate = root.join(format!("{name}.{extension}"));
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    let config = ThemeConfig {
+        roots: vec![root.to_path_buf()],
+        preferred: preferred.map(str::to_owned),
+    };
+    ThemeIndex::build(&config).resolve(&[name.to_owned()], requested)
 }
 
 fn preferred_theme() -> Option<String> {
@@ -254,47 +431,11 @@ fn theme_order(root: &Path, preferred: Option<String>) -> Vec<String> {
     order
 }
 
+#[cfg(test)]
 fn find_theme_icon(theme: &Path, name: &str, requested: u32) -> Option<PathBuf> {
-    let sizes = [16u32, 24, 32, 48, 64, 128, 256];
-    let ordered_sizes = sizes
-        .iter()
-        .copied()
-        .filter(|size| *size == requested)
-        .chain(sizes.iter().copied().filter(|size| *size > requested))
-        .chain(sizes.iter().copied().rev().filter(|size| *size < requested));
-    const CONTEXTS: &[&str] = &[
-        "mimetypes",
-        "apps",
-        "places",
-        "devices",
-        "status",
-        "actions",
-    ];
-    for size in ordered_sizes {
-        for context in CONTEXTS {
-            for extension in ["png", "svg", "xpm"] {
-                let candidate = theme
-                    .join(format!("{size}x{size}"))
-                    .join(context)
-                    .join(format!("{name}.{extension}"));
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    for context in CONTEXTS {
-        for extension in ["svg", "png", "xpm"] {
-            let candidate = theme
-                .join("scalable")
-                .join(context)
-                .join(format!("{name}.{extension}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    let mut entries = HashMap::new();
+    scan_theme(&mut entries, theme, 0, 0);
+    ThemeIndex { entries }.resolve(&[name.to_owned()], requested)
 }
 
 #[cfg(test)]
@@ -529,6 +670,137 @@ mod tests {
         )
         .expect("GIO content type resolution returns fallback");
         assert_eq!(result.png, fallback.png);
+    }
+
+    #[test]
+    fn theme_index_resolves_priority_inheritance_and_loose_icons() {
+        let root = tempfile::tempdir().expect("theme root");
+        let root_path = root.path();
+        let custom = root_path.join("Custom");
+        fs::create_dir_all(&custom).expect("custom theme");
+        fs::write(custom.join("index.theme"), "[Icon Theme]\nInherits=Parent\n")
+            .expect("index");
+        let fixtures = [
+            custom.join("32x32").join("mimetypes").join("exact.png"),
+            custom.join("64x64").join("mimetypes").join("larger.png"),
+            custom.join("16x16").join("mimetypes").join("smaller.png"),
+            custom.join("scalable").join("mimetypes").join("vector.svg"),
+            root_path
+                .join("Parent")
+                .join("24x24")
+                .join("apps")
+                .join("inherited.png"),
+            root_path
+                .join("Adwaita")
+                .join("32x32")
+                .join("mimetypes")
+                .join("exact.png"),
+            root_path.join("loose.png"),
+        ];
+        for fixture in &fixtures {
+            fs::create_dir_all(fixture.parent().expect("fixture parent"))
+                .expect("fixture directory");
+            fs::write(fixture, b"fixture").expect("fixture");
+        }
+        let index = ThemeIndex::build(&ThemeConfig {
+            roots: vec![root_path.to_path_buf()],
+            preferred: Some("Custom".into()),
+        });
+        let resolve = |name: &str, requested: u32| {
+            index.resolve(&[name.to_owned()], requested)
+        };
+        assert_eq!(
+            resolve("exact", 32),
+            Some(custom.join("32x32").join("mimetypes").join("exact.png"))
+        );
+        assert_eq!(
+            resolve("exact", 24),
+            Some(custom.join("32x32").join("mimetypes").join("exact.png"))
+        );
+        assert_eq!(
+            resolve("larger", 24),
+            Some(custom.join("64x64").join("mimetypes").join("larger.png"))
+        );
+        assert_eq!(
+            resolve("smaller", 64),
+            Some(custom.join("16x16").join("mimetypes").join("smaller.png"))
+        );
+        assert_eq!(
+            resolve("vector", 32),
+            Some(
+                custom
+                    .join("scalable")
+                    .join("mimetypes")
+                    .join("vector.svg")
+            )
+        );
+        assert_eq!(
+            resolve("inherited", 24),
+            Some(
+                root_path
+                    .join("Parent")
+                    .join("24x24")
+                    .join("apps")
+                    .join("inherited.png")
+            )
+        );
+        assert_eq!(resolve("loose", 32), Some(root_path.join("loose.png")));
+        assert_eq!(resolve("unknown", 32), None);
+    }
+
+    #[test]
+    fn theme_index_resolve_reads_no_disk_after_build() {
+        let root = tempfile::tempdir().expect("theme root");
+        let icon = root
+            .path()
+            .join("Cached")
+            .join("32x32")
+            .join("mimetypes")
+            .join("cached.png");
+        fs::create_dir_all(icon.parent().expect("icon parent")).expect("icon directory");
+        fs::write(&icon, b"fixture").expect("icon");
+        let index = ThemeIndex::build(&ThemeConfig {
+            roots: vec![root.path().to_path_buf()],
+            preferred: Some("Cached".into()),
+        });
+        fs::remove_file(&icon).expect("remove icon");
+        assert_eq!(index.resolve(&["cached".to_owned()], 32), Some(icon));
+    }
+
+    #[test]
+    fn linux_backend_caches_theme_index_across_render_calls() {
+        let root = tempfile::tempdir().expect("icon root");
+        let loose = root.path().join("text-x-generic.png");
+        fs::write(&loose, include_bytes!("generic.png")).expect("fixture icon");
+        let index = ThemeIndex::build(&ThemeConfig {
+            roots: vec![root.path().to_path_buf()],
+            preferred: None,
+        });
+        let mut backend = LinuxBackend::new();
+        backend
+            .index
+            .set(index)
+            .ok()
+            .expect("pre-filled theme index cache");
+        let cached = backend.theme_index() as *const ThemeIndex;
+        let result = backend
+            .render(
+                &IconTarget::Kind(super::super::icon::KindTarget {
+                    kind: IconKind::File,
+                }),
+                16,
+            )
+            .expect("rendered icon");
+        assert_eq!((result.width, result.height), (16, 16));
+        assert_ne!(result.png, generic_fallback().png);
+        fs::remove_file(&loose).expect("remove loose icon");
+        assert_eq!(backend.theme_index() as *const ThemeIndex, cached);
+        assert_eq!(
+            backend
+                .theme_index()
+                .resolve(&["text-x-generic".to_owned()], 16),
+            Some(loose)
+        );
     }
 }
 

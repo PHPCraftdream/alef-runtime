@@ -7,6 +7,8 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+#[cfg(any(windows, test))]
+use std::path::Path;
 
 use alef_core::{
     registry::{command::Reply, context::CallContext, dispatch::Registry},
@@ -186,6 +188,24 @@ pub fn mime_to_extension(mime: &str) -> Option<&'static str> {
         "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
         _ => return None,
     })
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn path_needs_type_only_icon(path: &Path) -> bool {
+    const SHORTCUT_EXTENSIONS: &[&str] = &[
+        "lnk",
+        "url",
+        "scf",
+        "library-ms",
+        "searchconnector-ms",
+    ];
+    if let Some(ext) = path.extension() {
+        let ext = ext.to_string_lossy().to_ascii_lowercase();
+        if SHORTCUT_EXTENSIONS.contains(&ext.as_str()) {
+            return true;
+        }
+    }
+    path.is_dir() && (path.join("desktop.ini").exists() || path.join("Desktop.ini").exists())
 }
 
 pub fn extension_key(extension: &str) -> String {
@@ -609,6 +629,28 @@ mod tests {
         generic_fallback()
     }
 
+    #[test]
+    fn path_needs_type_only_icon_flags_shell_parsed_paths() {
+        for ext in ["lnk", "URL", "scf", "library-ms", "searchconnector-ms"] {
+            assert!(
+                path_needs_type_only_icon(Path::new(&format!("C:/temp/thing.{ext}"))),
+                "extension {ext} should require type-only icons"
+            );
+        }
+        let with_ini = tempfile::tempdir().expect("temp dir");
+        std::fs::write(with_ini.path().join("desktop.ini"), "").expect("write desktop.ini");
+        assert!(path_needs_type_only_icon(with_ini.path()));
+
+        let plain_dir = tempfile::tempdir().expect("temp dir");
+        assert!(!path_needs_type_only_icon(plain_dir.path()));
+
+        for name in ["notes.txt", "image.png", "app.exe"] {
+            assert!(
+                !path_needs_type_only_icon(Path::new(&format!("C:/temp/{name}"))),
+                "{name} should not require type-only icons"
+            );
+        }
+    }
     #[test]
     fn an_unsupported_size_is_refused() {
         assert!(check_size(31).is_err());

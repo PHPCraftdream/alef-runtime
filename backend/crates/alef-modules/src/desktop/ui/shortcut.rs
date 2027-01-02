@@ -50,10 +50,24 @@ fn validate(accelerator: &str) -> Result<(), AlefError> {
         ));
     }
     // Keep syntax identical to the pinned parser used by the eventual native host.
-    accelerator
-        .parse::<HotKey>()
-        .map(|_| ())
-        .map_err(|_| invalid("invalid shortcut accelerator"))
+    let hotkey: HotKey = accelerator
+        .parse()
+        .map_err(|_| invalid("invalid shortcut accelerator"))?;
+    if hotkey.mods.is_empty() {
+        let key = format!("{:?}", hotkey.key);
+        let function = matches!(
+            key.as_str(),
+            "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8" | "F9" | "F10" |
+                "F11" | "F12" | "F13" | "F14" | "F15" | "F16" | "F17" | "F18" | "F19"
+                | "F20" | "F21" | "F22" | "F23" | "F24"
+        );
+        if !function && !key.starts_with("Media") {
+            return Err(invalid(
+                "global shortcut requires a modifier or a function/media key",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn handle(owner: SessionId, id: ResourceId) -> String {
@@ -187,4 +201,30 @@ pub(crate) fn register(registry: &mut Registry, host: Arc<dyn Host>) -> Result<(
             ctx.resources().take(id)?.close().await;
             Ok(Reply::Json(Value::Null))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifierless_letters_digits_and_punctuation_are_rejected() {
+        for accelerator in ["KeyA", "A", "Digit5", "5", "Space", "Enter", "Minus"] {
+            let error = validate(accelerator).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgument, "{accelerator}");
+        }
+    }
+
+    #[test]
+    fn modifierless_function_and_media_keys_and_chords_are_accepted() {
+        for accelerator in [
+            "F5",
+            "F12",
+            "MediaPlayPause",
+            "Ctrl+K",
+            "CommandOrControl+Shift+K",
+        ] {
+            assert!(validate(accelerator).is_ok(), "{accelerator}");
+        }
+    }
 }

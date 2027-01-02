@@ -45,6 +45,7 @@ fn state(
         originals,
         items,
         backend: Some(Backend::Fallback(shell)),
+        slot: None,
     }))
 }
 pub(super) fn permissions(

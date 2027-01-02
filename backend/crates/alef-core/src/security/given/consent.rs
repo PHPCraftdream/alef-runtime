@@ -119,6 +119,9 @@ impl Right {
         if self.permission == "media.microphone" {
             return Some("hears through the microphone of the computer");
         }
+        if self.permission == "shortcut.global" {
+            return Some("captures key presses even when other applications are active");
+        }
         let scope = self.scope.as_deref()?;
         match self.permission.as_str() {
             "ai.role" => Some("sends the application's messages to an AI model and can cost money"),
@@ -513,6 +516,16 @@ mod tests {
     fn the_context_menu_right_is_risky_whatever_its_shape() {
         assert!(Right::plain("shell.contextMenu").risk().is_some());
         assert!(Right::plain("tray").risk().is_none());
+    }
+
+    #[test]
+    fn the_global_shortcut_right_is_risky() {
+        let right = Right::plain("shortcut.global");
+        assert_eq!(right.level(), RiskLevel::Risky);
+        assert_eq!(
+            right.risk(),
+            Some("captures key presses even when other applications are active")
+        );
     }
 
     #[test]

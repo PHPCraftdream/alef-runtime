@@ -24,7 +24,7 @@ use windows_sys::Win32::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDIBits,
         SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
     },
-    Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+    Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
     System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
     System::Threading::INFINITE,
     UI::{
@@ -236,12 +236,26 @@ fn icon_for(target: &IconTarget, requested: u32) -> Result<IconImage, AlefError>
     let size = native_size(requested);
     let icon = match target {
         IconTarget::Path(PathTarget { path }) => {
-            let wide: Vec<u16> = Path::new(path)
+            let path_ref = Path::new(path);
+            let use_attrs = super::icon::path_needs_type_only_icon(path_ref);
+            let attrs = if use_attrs {
+                if path_ref.is_dir() {
+                    FILE_ATTRIBUTE_DIRECTORY
+                } else {
+                    FILE_ATTRIBUTE_NORMAL
+                }
+            } else {
+                0
+            };
+            let wide: Vec<u16> = path_ref
                 .as_os_str()
                 .encode_wide()
                 .chain(Some(0))
                 .collect();
             if requested > LARGE {
+                if use_attrs {
+                    return image_list_file_icon(&wide, attrs, requested);
+                }
                 // SAFETY: wide is NUL-terminated and remains alive for the shell call.
                 let factory: IShellItemImageFactory = unsafe {
                     SHCreateItemFromParsingName(windows::core::PCWSTR(wide.as_ptr()), None)
@@ -260,14 +274,14 @@ fn icon_for(target: &IconTarget, requested: u32) -> Result<IconImage, AlefError>
                 .map_err(internal)?;
                 return bitmap_to_image(bitmap);
             }
-            file_icon(&wide, size, false)?
+            file_icon(&wide, size, use_attrs, attrs)?
         }
         IconTarget::Extension(ExtensionTarget { extension }) => {
             let fake = fake_filename(extension);
             if requested > LARGE {
-                return image_list_file_icon(&fake, true, requested);
+                return image_list_file_icon(&fake, FILE_ATTRIBUTE_NORMAL, requested);
             }
-            file_icon(&fake, size, true)?
+            file_icon(&fake, size, true, FILE_ATTRIBUTE_NORMAL)?
         }
         IconTarget::Mime(MimeTarget { mime }) => {
             let extension = mime_to_extension(mime).ok_or_else(|| {
@@ -278,9 +292,9 @@ fn icon_for(target: &IconTarget, requested: u32) -> Result<IconImage, AlefError>
             })?;
             let fake = fake_filename(extension);
             if requested > LARGE {
-                return image_list_file_icon(&fake, true, requested);
+                return image_list_file_icon(&fake, FILE_ATTRIBUTE_NORMAL, requested);
             }
-            file_icon(&fake, size, true)?
+            file_icon(&fake, size, true, FILE_ATTRIBUTE_NORMAL)?
         }
         IconTarget::Kind(kind) => {
             let id = match kind.kind {
@@ -394,12 +408,11 @@ fn image_list_icon(index: i32, requested: u32) -> Result<IconImage, AlefError> {
     icon_to_image(IconHandle(handle.0), width as u32)
 }
 
-fn image_list_file_icon(path: &[u16], fake: bool, requested: u32) -> Result<IconImage, AlefError> {
+fn image_list_file_icon(path: &[u16], attrs: u32, requested: u32) -> Result<IconImage, AlefError> {
     // SAFETY: zeroed SHFILEINFO is writable output; path is NUL-terminated UTF-16.
     let mut info: SHFILEINFOW = unsafe { mem::zeroed() };
-    let flags = SHGFI_SYSICONINDEX | if fake { SHGFI_USEFILEATTRIBUTES } else { 0 };
-    let attrs = if fake { FILE_ATTRIBUTE_NORMAL } else { 0 };
-    // SAFETY: path/structure are valid; USEFILEATTRIBUTES prevents fake extension paths from being accessed.
+    let flags = SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES;
+    // SAFETY: path/structure are valid; USEFILEATTRIBUTES prevents shell parsing of file/folder contents.
     let result = unsafe {
         SHGetFileInfoW(
             path.as_ptr(),
@@ -430,16 +443,20 @@ fn image_list_stock_icon(id: i32, requested: u32) -> Result<IconImage, AlefError
     image_list_icon(info.iSysImageIndex, requested)
 }
 
-fn file_icon(path: &[u16], size: u32, fake: bool) -> Result<IconHandle, AlefError> {
+fn file_icon(
+    path: &[u16],
+    size: u32,
+    use_attrs: bool,
+    attrs: u32,
+) -> Result<IconHandle, AlefError> {
     // SAFETY: zero is a valid initial representation for this plain C output structure.
     let mut info: SHFILEINFOW = unsafe { mem::zeroed() };
-    let flags = file_icon_flags(size) | if fake { SHGFI_USEFILEATTRIBUTES } else { 0 };
-    let attributes = if fake { FILE_ATTRIBUTE_NORMAL } else { 0 };
-    // SAFETY: path is NUL-terminated UTF-16 and info correctly sized; fake paths use USEFILEATTRIBUTES.
+    let flags = file_icon_flags(size) | if use_attrs { SHGFI_USEFILEATTRIBUTES } else { 0 };
+    // SAFETY: path is NUL-terminated UTF-16 and info correctly sized; use_attrs paths use USEFILEATTRIBUTES.
     let result = unsafe {
         SHGetFileInfoW(
             path.as_ptr(),
-            attributes,
+            attrs,
             &mut info,
             mem::size_of::<SHFILEINFOW>() as u32,
             flags,

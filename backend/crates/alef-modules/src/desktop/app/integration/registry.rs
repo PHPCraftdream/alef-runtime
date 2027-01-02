@@ -191,7 +191,7 @@ fn deep_links_in(
     machine: (HKEY, &str),
 ) -> Result<(), AlefError> {
     let command = deep_link_command(launch)?;
-    let marker = format!("{}|{}", launch.name, super::path_text(&launch.folder)?);
+    let marker = format!("{}|{}", launch.name, launch.location()?);
     // Preflight the complete native subset before any mutation.
     for scheme in schemes {
         let user = Key::at(&format!("Software\\Classes\\{scheme}"), false)?;

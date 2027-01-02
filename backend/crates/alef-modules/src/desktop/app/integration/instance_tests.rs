@@ -91,6 +91,61 @@ async fn hello_urls_are_validated_atomically_and_old_hello_remains_compatible() 
 }
 
 
+#[cfg(unix)]
+#[test]
+fn concurrent_claims_of_a_stale_socket_have_exactly_one_first() {
+    let (_directory, endpoint) = endpoint("race");
+    std::fs::create_dir_all(&endpoint.folder).unwrap();
+    let path = platform::socket(&endpoint);
+    // A leftover socket of a process that died.
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    assert!(path.exists(), "the file outlives its listener");
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let endpoint = endpoint.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                barrier.wait();
+                runtime.block_on(platform::claim(&endpoint)).unwrap()
+            })
+        })
+        .collect();
+    let claims: Vec<Claim> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    let first = claims
+        .iter()
+        .filter(|claim| matches!(claim, Claim::First(_)))
+        .count();
+    let taken = claims
+        .iter()
+        .filter(|claim| matches!(claim, Claim::Taken))
+        .count();
+    assert_eq!((first, taken), (1, 1), "exactly one launch is first");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replaced_socket_survives_the_drop_of_the_old_listener() {
+    let (_directory, endpoint) = endpoint("replaced");
+    let claim = platform::claim(&endpoint).await.unwrap();
+    let Claim::First(listener) = claim else {
+        panic!("the endpoint was free");
+    };
+    let path = platform::socket(&endpoint);
+    // Another instance replaces the socket file with a fresh one at the same path.
+    std::fs::remove_file(&path).unwrap();
+    let _replacement = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    drop(listener);
+    assert!(path.exists(), "the replacement socket must not be removed");
+}
+
 #[tokio::test]
 async fn hello_byte_limit_requires_a_complete_newline_frame() {
     tokio::time::timeout(Duration::from_secs(2), async {

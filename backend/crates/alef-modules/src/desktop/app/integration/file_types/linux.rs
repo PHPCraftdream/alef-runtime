@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use alef_core::{security::manifest::FileType, AlefError};
 
+#[cfg(target_os = "linux")]
+use super::super::data_home;
 use super::super::files::desktop_argument;
 use super::Association;
 #[cfg(target_os = "linux")]
@@ -58,25 +60,6 @@ fn known(globs: &str, extension: &str) -> bool {
         let (_weight, kind, glob) = (fields.next(), fields.next(), fields.next());
         glob.is_some_and(|glob| glob.eq_ignore_ascii_case(&pattern)) && kind != Some(ours.as_str())
     })
-}
-
-/// The data folder of the user.
-#[cfg(target_os = "linux")]
-fn data_home() -> Result<PathBuf, AlefError> {
-    let from = |variable: &str| {
-        std::env::var_os(variable)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    let data = from("XDG_DATA_HOME")
-        .or_else(|| from("HOME").map(|home| home.join(".local/share")))
-        .ok_or_else(|| super::super::unavailable("HOME is not set"))?;
-    if !data.is_absolute() {
-        return Err(super::super::unavailable(
-            "the data folder must be absolute",
-        ));
-    }
-    Ok(data)
 }
 
 #[cfg(target_os = "linux")]

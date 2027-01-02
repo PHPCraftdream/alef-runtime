@@ -159,11 +159,15 @@ pub(in crate::desktop::app) fn desktop_argument(value: &str) -> Result<String, A
 
 #[cfg(any(target_os = "linux", test))]
 pub(in crate::desktop::app) fn desktop(launch: &Launch) -> Result<String, AlefError> {
-    let args = launch.arguments()?.map(desktop_argument);
-    let [exe, flag, folder] = args;
+    let args = launch
+        .arguments()?
+        .into_iter()
+        .map(desktop_argument)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(format!(
-        "[Desktop Entry]\nType=Application\nName={}\nExec={} {} {}\nTerminal=false\n",
-        launch.name, exe?, flag?, folder?
+        "[Desktop Entry]\nType=Application\nName={}\nExec={}\nTerminal=false\n",
+        launch.name,
+        args.join(" ")
     ))
 }
 #[cfg(any(target_os = "macos", test))]
@@ -224,5 +228,17 @@ mod tests {
         assert!(entry.contains("<key>RunAtLoad</key><true/>"));
         assert!(entry.contains("<string>--app</string>"));
         assert_eq!(entry.matches("<string>").count(), 4);
+    }
+    #[test]
+    fn installed_package_entry_and_plist_run_the_source() {
+        let installed = crate::desktop::app::Source::Installed("org.example.app".into());
+        let launch = Launch::resolve_source("org.example.app", None, Some(&installed)).unwrap();
+        let entry = desktop(&launch).unwrap();
+        assert!(entry.contains("\"--from-shell\" \"run\" \"org.example.app\""));
+        let entry = plist(&launch).unwrap();
+        assert!(entry.contains(
+            "<string>--from-shell</string><string>run</string><string>org.example.app</string>"
+        ));
+        assert_eq!(entry.matches("<string>").count(), 5);
     }
 }

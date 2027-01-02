@@ -587,3 +587,29 @@ async fn shortcut_cancelled_registration_finishes_and_rolls_back_after_session_c
     );
     assert!(session.resources().is_empty());
 }
+
+#[tokio::test]
+async fn shortcut_rejects_modifierless_plain_keys_but_accepts_function_media_and_chords() {
+    let f = shortcuts(Decision::Allow).await;
+    for accelerator in ["KeyA", "Digit0", "Space"] {
+        assert_eq!(
+            bounded(f.call("shortcut.register", json!({"accelerator": accelerator})))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument,
+            "{accelerator}"
+        );
+    }
+    assert!(seen(&f).is_empty());
+    assert!(f.session().resources().is_empty());
+    for (token, accelerator) in [(41, "F5"), (42, "MediaPlayPause"), (43, "Ctrl+K")] {
+        queue(&f, json!(token));
+        let reply = bounded(f.call("shortcut.register", json!({"accelerator": accelerator})))
+            .await
+            .unwrap();
+        assert_eq!(reply["token"], json!(token), "{accelerator}");
+    }
+    assert_eq!(seen(&f).len(), 3);
+    assert_eq!(f.session().resources().len(), 3);
+}

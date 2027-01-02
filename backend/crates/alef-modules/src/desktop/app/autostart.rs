@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Permission-gated autostart. Native blocking work (including path resolution) is awaited off-thread.
 use super::integration::{self, unavailable, Launch};
+use super::Source;
 use crate::{json, ModuleContext};
 use alef_core::{
     registry::dispatch::Registry,
@@ -27,7 +28,8 @@ pub trait AutostartBackend: Send + Sync + Debug {
     fn apply(
         &self,
         id: &str,
-        folder: &Path,
+        folder: Option<&Path>,
+        source: Option<&Source>,
         operation: AutostartOperation,
     ) -> Result<bool, AlefError>;
 }
@@ -61,16 +63,33 @@ impl AutostartBackend for MemoryAutostart {
     fn apply(
         &self,
         id: &str,
-        folder: &Path,
+        folder: Option<&Path>,
+        source: Option<&Source>,
         operation: AutostartOperation,
     ) -> Result<bool, AlefError> {
         integration::safe_id(id)?;
-        if !folder.as_os_str().is_empty() {
-            integration::path_text(folder)?;
-        }
-        if !folder.as_os_str().is_empty() && !folder.is_absolute() {
-            return Err(unavailable("application folder must be absolute"));
-        }
+        let location = match folder {
+            Some(folder) if !folder.as_os_str().is_empty() => {
+                integration::path_text(folder)?;
+                if !folder.is_absolute() {
+                    return Err(unavailable("application folder must be absolute"));
+                }
+                folder.to_path_buf()
+            }
+            folder => match source {
+                Some(Source::Installed(target)) => {
+                    integration::text(target)?;
+                    PathBuf::from(format!("installed:{target}"))
+                }
+                Some(Source::Path(path)) => {
+                    if !path.as_os_str().is_empty() {
+                        integration::path_text(path)?;
+                    }
+                    path.clone()
+                }
+                None => folder.map(Path::to_path_buf).unwrap_or_default(),
+            },
+        };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.calls.len() == 256 {
             state.calls.pop_front();
@@ -79,7 +98,7 @@ impl AutostartBackend for MemoryAutostart {
         if let Some(message) = &state.failure {
             return Err(unavailable(message));
         }
-        let key = (id.to_owned(), folder.to_owned());
+        let key = (id.to_owned(), location);
         match operation {
             AutostartOperation::Enable => {
                 state.enabled.insert(key, true);
@@ -104,7 +123,14 @@ mod tests {
 
         let backend = MemoryAutostart::default();
         let folder = std::env::current_dir().unwrap();
-        let apply = |operation| backend.apply("org.example.bounded", &folder, operation);
+        let apply = |operation| {
+            backend.apply(
+                "org.example.bounded",
+                Some(&folder),
+                None,
+                operation,
+            )
+        };
         assert!(apply(Enable).unwrap());
         for _ in 0..300 {
             assert!(apply(IsEnabled).unwrap());
@@ -129,14 +155,15 @@ impl AutostartBackend for SystemAutostart {
     fn apply(
         &self,
         id: &str,
-        folder: &Path,
+        folder: Option<&Path>,
+        source: Option<&Source>,
         operation: AutostartOperation,
     ) -> Result<bool, AlefError> {
         let _guard = self
             .serial
             .lock()
             .map_err(|_| unavailable("autostart lock poisoned"))?;
-        let launch = Launch::resolve(id, folder)?;
+        let launch = Launch::resolve_source(id, folder, source)?;
         let enable = match operation {
             AutostartOperation::Enable => Some(true),
             AutostartOperation::Disable => Some(false),
@@ -219,6 +246,7 @@ pub(super) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
         let substitute = substitute.clone();
         let id = context.app.id.clone();
         let folder = context.paths.app.clone();
+        let source = context.source.clone();
         registry
             .command::<Value>(command)?
             .permission(Permission::AppAutostart, |_| None)
@@ -232,6 +260,7 @@ pub(super) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                 };
                 let id = id.clone();
                 let folder = folder.clone();
+                let source = source.clone();
                 async move {
                     if !args.is_null()
                         && !(args.is_object() && args.as_object().is_some_and(|map| map.is_empty()))
@@ -242,22 +271,19 @@ pub(super) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                         ));
                     }
                     // Empty paths exist only in the isolated in-memory stand-in.
-                    let folder = if is_substitute {
-                        folder.unwrap_or_default()
-                    } else {
-                        folder.ok_or_else(|| {
-                            AlefError::new(
-                                ErrorCode::NotAvailable,
-                                "native registration requires an installed application",
-                            )
-                        })?
-                    };
-                    let enabled =
-                        tokio::task::spawn_blocking(move || backend.apply(&id, &folder, operation))
-                            .await
-                            .map_err(|e| {
-                                AlefError::new(ErrorCode::Internal, format!("autostart task: {e}"))
-                            })??;
+                    if !is_substitute && folder.is_none() && source.is_none() {
+                        return Err(AlefError::new(
+                            ErrorCode::NotAvailable,
+                            "native registration requires an installed application",
+                        ));
+                    }
+                    let enabled = tokio::task::spawn_blocking(move || {
+                        backend.apply(&id, folder.as_deref(), source.as_ref(), operation)
+                    })
+                        .await
+                        .map_err(|e| {
+                            AlefError::new(ErrorCode::Internal, format!("autostart task: {e}"))
+                        })??;
                     if operation == AutostartOperation::IsEnabled {
                         json(&enabled)
                     } else {
