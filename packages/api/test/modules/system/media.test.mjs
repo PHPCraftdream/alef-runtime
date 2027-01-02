@@ -164,6 +164,21 @@ test('audio open writes raw bytes into the stream and close reports the stats', 
   assert.deepEqual(stats, { samples: 1, checksum: 'aabbccdd11223344' });
 });
 
+test('audio close still ends the stream and reports stats when the signal is already aborted', async () => {
+  replies.set('audio.open', { json: { sink: 18, stream: 74 } });
+  replies.set('audio.close', { json: { samples: 2, checksum: 'ffeeddccbbaa9988' } });
+  const controller = new AbortController();
+  const sink = await bounded(audio.open({ signal: controller.signal }));
+  await bounded(sink.write(new Float32Array([1])));
+  controller.abort();
+  const beforeEnd = runtime.calls('runtime.stream.end').length;
+  const beforeClose = runtime.calls('audio.close').length;
+  const stats = await bounded(sink.close(), 'audio close stalled after abort');
+  assert.deepEqual(runtime.calls('runtime.stream.end').slice(beforeEnd).map(runtime.argsOf), [{ id: 74 }]);
+  assert.deepEqual(runtime.calls('audio.close').slice(beforeClose).map(runtime.argsOf), [{ sink: 18 }]);
+  assert.deepEqual(stats, { samples: 2, checksum: 'ffeeddccbbaa9988' });
+});
+
 test('camera open rejects an out-of-range fps before calling the runtime', async () => {
   const before = runtime.calls('media.camera.open').length;
   await assert.rejects(bounded(camera.open('virtual-0', { fps: 0 })), error => error instanceof AlefError && error.code === 'INVALID_ARGUMENT');

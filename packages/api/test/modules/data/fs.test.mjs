@@ -6,13 +6,39 @@ import { binaryFrame, endFrame, errorFrame, installRuntime, join, jsonFrame, liv
 
 const replies = new Map();
 const streams = new Map();
+// stream id -> promise the fake runtime waits on before it hands out the stream body.
+const gates = new Map();
+// Called with every runtime request, so a test can wait for a call deterministically.
+const callWaiters = new Set();
 const runtime = installRuntime({
-  handler(request) {
+  async handler(request) {
+    for (const waiter of [...callWaiters]) waiter(request);
     const stream = /^native:\/\/stream\/(\d+)$/.exec(request.url);
-    if (stream) return streams.get(Number(stream[1])) ?? { status: 404, json: { code: 'NOT_FOUND', message: 'stream not found' } };
+    if (stream) {
+      const id = Number(stream[1]);
+      const gate = gates.get(id);
+      if (gate) await gate;
+      return streams.get(id) ?? { status: 404, json: { code: 'NOT_FOUND', message: 'stream not found' } };
+    }
     return replies.get(request.url.replace('native://call/', '')) ?? { json: null };
   },
 });
+
+/** Waits until the runtime is told to close stream `id`; rejects after 2000 ms without the call. */
+async function closed(id) {
+  if (runtime.calls('runtime.stream.close').some(request => runtime.argsOf(request).id === id)) return;
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`missing stream ${id} close call`)), 2000);
+    const waiter = request => {
+      if (request.url === 'native://call/runtime.stream.close' && runtime.argsOf(request).id === id) {
+        clearTimeout(timer);
+        callWaiters.delete(waiter);
+        resolve();
+      }
+    };
+    callWaiters.add(waiter);
+  });
+}
 
 async function sent(command, fn, reply = { json: null }) {
   replies.set(command, reply);
@@ -182,6 +208,18 @@ test('a stream that fails fails the reader with the error of the runtime', async
   replies.set('fs.readStream', { json: { stream: 23 } });
   streams.set(23, { chunks: [join(binaryFrame(new Uint8Array([1])), errorFrame({ code: 'INTERNAL', message: 'disk' }))] });
   await assert.rejects(collect(handle.readStream()), error => error instanceof AlefError && error.code === 'INTERNAL');
+});
+
+test('readStream cancelled before the runtime stream opened closes it when it opens', async () => {
+  const handle = await opened();
+  let release;
+  gates.set(24, new Promise(resolve => { release = resolve; }));
+  replies.set('fs.readStream', { json: { stream: 24 } });
+  streams.set(24, { chunks: [join(binaryFrame(new Uint8Array([1])), endFrame())] });
+  const body = handle.readStream();
+  await body.cancel();
+  release();
+  await closed(24);
 });
 
 test('writable sends the chunks, ends the stream and waits for the runtime to settle', async () => {

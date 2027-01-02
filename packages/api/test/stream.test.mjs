@@ -2,21 +2,64 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AlefError, openReadable, openWritable } from '../src/index.ts';
+import { bytesOf } from '../src/core/web-stream.ts';
 import {
-  binaryFrame, chunked, endFrame, errorFrame, frame, installRuntime, join, jsonFrame,
+  binaryFrame, chunked, endFrame, errorFrame, frame, installRuntime, join, jsonFrame, liveStream,
 } from './fake-runtime.mjs';
+
+/** Rejects with `label` when `promise` does not settle within 2000 ms; clears the timer. */
+async function bounded(promise, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label)), 2000); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** An AbortSignal stand-in that records adds and removes of listeners. */
+function countingSignal() {
+  const listeners = new Map();
+  const signal = {
+    aborted: false,
+    adds: 0,
+    removes: 0,
+    throwIfAborted() {},
+    addEventListener(type, listener) {
+      signal.adds += 1;
+      const set = listeners.get(type) ?? new Set();
+      set.add(listener);
+      listeners.set(type, set);
+    },
+    removeEventListener(type, listener) {
+      signal.removes += 1;
+      listeners.get(type)?.delete(listener);
+    },
+  };
+  return signal;
+}
 
 // stream id -> reply; control calls are answered with {}.
 const streams = new Map();
+// stream id -> promise the fake runtime waits on before it hands out the stream body.
+const gates = new Map();
 const callWaiters = new Set();
 let ackGate = null; // while set, acks stay unanswered
+let ackHook = null; // while set, sees every ack (credit model of a test)
 const runtime = installRuntime({
   async handler(request) {
     for (const waiter of [...callWaiters]) waiter(request);
     if (request.url === 'native://call/runtime.stream.ack' && ackGate) await ackGate;
+    if (request.url === 'native://call/runtime.stream.ack' && ackHook) ackHook(runtime.argsOf(request));
     const match = /^native:\/\/stream\/(\d+)$/.exec(request.url);
     if (!match) return undefined;
-    return streams.get(Number(match[1])) ?? { status: 404, json: { code: 'NOT_FOUND', message: 'stream not found' } };
+    const id = Number(match[1]);
+    const gate = gates.get(id);
+    if (gate) await gate;
+    return streams.get(id) ?? { status: 404, json: { code: 'NOT_FOUND', message: 'stream not found' } };
   },
 });
 const sent = name => runtime.calls(name).map(runtime.argsOf);
@@ -195,4 +238,84 @@ test('a writable splits large chunks to the runtime chunk size and keeps the ord
   assert.deepEqual(sent('runtime.stream.end'), [{ id: 70 }]);
   await writable.abort();
   assert.deepEqual(sent('runtime.stream.close').filter(args => args.id === 70), [{ id: 70 }]);
+});
+
+test('end and abort still reach the runtime when the signal is already aborted', async () => {
+  const controller = new AbortController();
+  const writable = await openWritable(71, { signal: controller.signal });
+  controller.abort();
+  await writable.end();
+  await writable.abort();
+  assert.deepEqual(sent('runtime.stream.end').filter(args => args.id === 71), [{ id: 71 }]);
+  assert.deepEqual(sent('runtime.stream.close').filter(args => args.id === 71), [{ id: 71 }]);
+});
+
+test('a partial batch is acked before a blocking read so the runtime can send the next frame', async () => {
+  const WINDOW = 1024 * 1024;
+  const first = new Uint8Array(200 * 1024);
+  const second = new Uint8Array(900 * 1024);
+  const feed = liveStream();
+  streams.set(10, feed.reply);
+  let used = 0;
+  let queued = [binaryFrame(first), binaryFrame(second), endFrame()];
+  let pushed = 0;
+  // A frame is released only when the window has credit for all of its payload.
+  const push = () => {
+    while (queued.length > 0) {
+      const next = queued[0];
+      const payload = next.length - 5;
+      if (payload > 0 && WINDOW - used < payload) return;
+      used += payload;
+      queued = queued.slice(1);
+      feed.push(next);
+      pushed += 1;
+    }
+  };
+  ackHook = args => {
+    if (args.id !== 10) return;
+    used -= args.bytes;
+    push();
+  };
+  const readable = await openReadable(10);
+  try {
+    push();
+    assert.equal(pushed, 1, 'only the 200 KiB first frame fits the 1 MiB window; the 900 KiB frame waits');
+    const iterator = readable[Symbol.asyncIterator]();
+    const seen = [];
+    for (let index = 0; index < 2; index += 1) {
+      const item = await bounded(iterator.next(), `frame ${index + 1} stalled: the remainder was never acked`);
+      assert.equal(item.done, false);
+      seen.push(item.value.data.length);
+    }
+    assert.deepEqual(seen, [first.length, second.length]);
+    assert.equal((await bounded(iterator.next(), 'the end frame never arrived')).done, true);
+  } finally {
+    ackHook = null;
+    await readable.close();
+  }
+});
+
+test('a stream that ends by itself removes its abort listener from the signal', async () => {
+  const signal = countingSignal();
+  streams.set(11, { chunks: [join(jsonFrame(1), endFrame())] });
+  await collect(await openReadable(11, { signal }));
+  assert.equal(signal.adds, 1);
+  assert.equal(signal.removes, 1, 'the abort listener is removed when the stream completes');
+});
+
+test('bytesOf closes a runtime stream that was cancelled before the open finished', async () => {
+  let release;
+  gates.set(40, new Promise(resolve => { release = resolve; }));
+  streams.set(40, { chunks: [join(binaryFrame(new Uint8Array([1])), endFrame())] });
+  const body = bytesOf(40);
+  await body.cancel();
+  await closed(40, () => release());
+});
+
+test('bytesOf delivers the binary frames of its runtime stream and ends', async () => {
+  const wire = join(
+    binaryFrame(new Uint8Array([1, 2])), jsonFrame({ ignored: true }), binaryFrame(new Uint8Array([3])), endFrame(),
+  );
+  streams.set(41, { chunks: [wire] });
+  assert.deepEqual(await collect(bytesOf(41)), [new Uint8Array([1, 2]), new Uint8Array([3])]);
 });

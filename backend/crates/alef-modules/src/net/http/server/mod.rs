@@ -518,6 +518,7 @@ pub(super) fn register(registry: &mut Registry) -> Result<(), AlefError> {
 
     registry
         .command::<UpgradeArgs>("http.upgrade")?
+        .waits()
         .handler(|ctx, args| async move {
             let chosen = args.protocol.as_deref();
             let exchange = take_exchange(&ctx, args.request, |exchange| {

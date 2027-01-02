@@ -23,20 +23,48 @@ pub enum Frame {
     Error(AlefError),
 }
 
-/// Serializes a frame; panics if its payload length does not fit in `u32`.
+/// Wire kind byte of a JSON frame.
+pub(crate) const KIND_JSON: u8 = 1;
+/// Wire kind byte of a binary frame.
+pub(crate) const KIND_BINARY: u8 = 2;
+/// Wire kind byte of an End frame.
+pub(crate) const KIND_END: u8 = 3;
+/// Wire kind byte of an Error frame.
+pub(crate) const KIND_ERROR: u8 = 4;
+
+/// Builds the 5-byte header (kind and little-endian payload length) as a separate chunk.
+pub(crate) fn header(kind: u8, len: usize) -> Bytes {
+    let len = u32::try_from(len).expect("frame payload must fit u32");
+    let mut out = [0u8; 5];
+    out[0] = kind;
+    out[1..].copy_from_slice(&len.to_le_bytes());
+    Bytes::copy_from_slice(&out)
+}
+
+/// Serializes a frame as contiguous wire bytes; panics if its payload length does not fit in `u32`.
 pub fn encode(frame: &Frame) -> Bytes {
-    let (kind, payload) = match frame {
-        Frame::Json(value) => (1, serde_json::to_vec(value).expect("serialize JSON value")),
-        Frame::Binary(bytes) => (2, bytes.to_vec()),
-        Frame::End => (3, Vec::new()),
-        Frame::Error(error) => (4, serde_json::to_vec(error).expect("serialize AlefError")),
-    };
-    let len = u32::try_from(payload.len()).expect("frame payload must fit u32");
-    let mut out = BytesMut::with_capacity(5 + payload.len());
-    out.extend_from_slice(&[kind]);
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&payload);
-    out.freeze()
+    match frame {
+        Frame::Json(value) => json_frame(KIND_JSON, value),
+        Frame::Binary(bytes) => {
+            let mut out = BytesMut::with_capacity(5 + bytes.len());
+            out.extend_from_slice(&header(KIND_BINARY, bytes.len()));
+            out.extend_from_slice(bytes);
+            out.freeze()
+        }
+        Frame::End => header(KIND_END, 0),
+        Frame::Error(error) => json_frame(KIND_ERROR, error),
+    }
+}
+
+/// Serializes a JSON-valued payload directly after a reserved header.
+fn json_frame<T: serde::Serialize>(kind: u8, value: &T) -> Bytes {
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0; 5]);
+    serde_json::to_writer(&mut out, value).expect("serialize frame payload");
+    let len = u32::try_from(out.len() - 5).expect("frame payload must fit u32");
+    out[0] = kind;
+    out[1..5].copy_from_slice(&len.to_le_bytes());
+    Bytes::from(out)
 }
 
 /// Frame decoding errors; a decoder is poisoned after any error.
@@ -311,6 +339,36 @@ mod tests {
         let bytes = Bytes::from(joined);
         assert_eq!(FrameDecoder::new().push(&bytes).expect("decode"), frames);
     }
+    #[test]
+    fn wire_format_is_header_plus_payload_and_decodes_split_chunks() {
+        let json = serde_json::json!({"s":"привет", "n":[1,2.5]});
+        let cases = [
+            (
+                Frame::Binary(Bytes::from_static(&[1, 0, 2, 255])),
+                KIND_BINARY,
+                vec![1, 0, 2, 255],
+            ),
+            (
+                Frame::Json(json.clone()),
+                KIND_JSON,
+                serde_json::to_vec(&json).expect("json"),
+            ),
+        ];
+        for (frame, kind, payload) in cases {
+            let mut expected = vec![kind];
+            expected.extend_from_slice(&u32::try_from(payload.len()).expect("len").to_le_bytes());
+            expected.extend_from_slice(&payload);
+            let encoded = encode(&frame);
+            assert_eq!(&encoded[..], &expected[..], "wire bytes for {frame:?}");
+            // The header and the payload are separate chunks on the wire; feeding them
+            // separately to the decoder must round-trip the frame.
+            let (head, body) = encoded.split_at(5);
+            let mut decoder = FrameDecoder::new();
+            assert!(decoder.push(head).expect("header").is_empty());
+            assert_eq!(decoder.push(body).expect("payload"), vec![frame]);
+        }
+    }
+
     #[test]
     fn rejects_bad_headers_payloads_and_poisoning() {
         let mut d = FrameDecoder::with_max_payload(8);

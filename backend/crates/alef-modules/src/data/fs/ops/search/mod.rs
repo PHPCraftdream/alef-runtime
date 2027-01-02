@@ -22,6 +22,7 @@ use super::super::{
     meta::dto::{SearchFrame, SearchHit},
     space::Place,
 };
+use super::FRAME_LIMIT;
 use matcher::Matcher;
 
 mod matcher;
@@ -128,12 +129,43 @@ pub(in crate::data::fs) fn start(
     });
     tokio::spawn(async move {
         let mut batch = Vec::new();
+        let mut bytes = 0usize;
         let mut tick = tokio::time::interval(PACE);
         loop {
             tokio::select! {
                 () = writer.closed() => return stop.store(true, Ordering::SeqCst),
                 hit = found.recv() => match hit {
                     Some(hit) => {
+                        let size = match serde_json::to_vec(&hit) {
+                            Ok(encoded) => encoded.len(),
+                            Err(error) => {
+                                stop.store(true, Ordering::SeqCst);
+                                writer.fail(AlefError::new(ErrorCode::Internal, error.to_string()));
+                                return;
+                            }
+                        };
+                        // A frame must stay below the window; close the batch before a hit would
+                        // overflow it. One hit heavier than a whole frame is told as an error.
+                        if size > FRAME_LIMIT {
+                            if !batch.is_empty() {
+                                let frame = tally.frame(std::mem::take(&mut batch));
+                                let _ = writer.send_json(frame).await;
+                            }
+                            stop.store(true, Ordering::SeqCst);
+                            writer.fail(AlefError::new(
+                                ErrorCode::InvalidArgument,
+                                "entry exceeds stream frame limit",
+                            ));
+                            return;
+                        }
+                        if !batch.is_empty() && bytes + size > FRAME_LIMIT {
+                            let frame = tally.frame(std::mem::take(&mut batch));
+                            if writer.send_json(frame).await.is_err() {
+                                return stop.store(true, Ordering::SeqCst);
+                            }
+                            bytes = 0;
+                        }
+                        bytes += size + 1;
                         batch.push(hit);
                         if batch.len() < FRAME {
                             continue;
@@ -144,6 +176,7 @@ pub(in crate::data::fs) fn start(
                 _ = tick.tick() => {}
             }
             let frame = tally.frame(std::mem::take(&mut batch));
+            bytes = 0;
             if writer.send_json(frame).await.is_err() {
                 return stop.store(true, Ordering::SeqCst);
             }
@@ -153,7 +186,10 @@ pub(in crate::data::fs) fn start(
                 let _ = writer.send_json(tally.frame(batch)).await;
                 writer.end();
             }
-            Err(error) => writer.error(AlefError::new(ErrorCode::Internal, format!("fs: {error}"))),
+            Err(error) => writer.fail(AlefError::new(
+                ErrorCode::Internal,
+                format!("fs: {error}"),
+            )),
         }
     });
     crate::json(&serde_json::json!({ "stream": id.0 }))

@@ -2,7 +2,6 @@
 //! Plain request/response types of the transport; no HTTP or Servo dependency.
 use crate::{
     error::{AlefError, ErrorCode},
-    protocol::frame::{encode, Frame},
     session::streams::StreamReader,
 };
 use bytes::Bytes;
@@ -92,6 +91,7 @@ impl fmt::Debug for ResponseBody {
 /// Encoded frames of one outgoing stream.
 pub struct FrameBody {
     reader: StreamReader,
+    pending: Option<Bytes>,
     finished: bool,
 }
 
@@ -99,19 +99,26 @@ impl FrameBody {
     pub(super) fn new(reader: StreamReader) -> Self {
         Self {
             reader,
+            pending: None,
             finished: false,
         }
     }
 
-    /// Next encoded frame; `None` only after the terminal frame has been delivered.
+    /// Next encoded chunk; each frame is its 5-byte header chunk followed by its payload chunk.
     pub async fn next_chunk(&mut self) -> Option<Bytes> {
+        if let Some(payload) = self.pending.take() {
+            return Some(payload);
+        }
         if self.finished {
             return None;
         }
-        match self.reader.next_frame().await {
+        match self.reader.next_wire().await {
             Some(frame) => {
-                self.finished = matches!(frame, Frame::End | Frame::Error(_));
-                Some(encode(&frame))
+                self.finished = frame.terminal;
+                if !frame.payload.is_empty() {
+                    self.pending = Some(frame.payload);
+                }
+                Some(frame.header)
             }
             None => {
                 self.finished = true;

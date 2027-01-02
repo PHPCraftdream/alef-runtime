@@ -11,25 +11,36 @@ const encoder = new TextEncoder();
 
 export const pairs = (headers: HeadersInit | undefined): Array<[string, string]> => (headers === undefined ? [] : [...new Headers(headers)]);
 
-/** Writes a stream or a big body up to the runtime, which sends it as it comes. */
+/**
+ * Writes a stream or a big body up to the runtime, which sends it as it comes. A source that is not
+ * read yet is cancelled when the signal aborts, and the reader is cancelled and released on any error.
+ */
 export async function upload(id: number, body: Body, options: Cancelable): Promise<void> {
   const writable = await openWritable(id);
+  let reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>> | undefined;
+  const onAbort = (): void => { void reader?.cancel(options.signal?.reason).catch(() => undefined); };
+  if (options.signal) options.signal.addEventListener('abort', onAbort, { once: true });
   try {
     if (typeof body === 'string') await writable.write(encoder.encode(body));
     else if (body instanceof Uint8Array) await writable.write(body);
     else {
-      const reader = body.getReader();
+      reader = body.getReader();
       for (;;) {
-        if (options.signal?.aborted) throw options.signal.reason;
+        options.signal?.throwIfAborted();
         const { done, value } = await reader.read();
+        options.signal?.throwIfAborted();
         if (done) break;
         await writable.write(value);
       }
     }
     await writable.end();
   } catch (error) {
+    if (reader) await reader.cancel(error).catch(() => undefined);
     await writable.abort().catch(() => undefined);
     throw error;
+  } finally {
+    options.signal?.removeEventListener('abort', onAbort);
+    reader?.releaseLock();
   }
 }
 

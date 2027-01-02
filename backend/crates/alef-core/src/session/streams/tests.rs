@@ -264,6 +264,79 @@ async fn dropped_writer_terminates_stream() {
     assert_eq!(frame(&mut r).await, None);
 }
 #[tokio::test]
+async fn dropping_the_reader_terminates_a_blocked_writer_and_wakes_its_closed_waiter() {
+    let h = StreamHub::new(256, 256);
+    let (w, id) = h.open_outgoing();
+    let r = h.reader(id).expect("reader");
+    bounded(w.send_binary(Bytes::from(vec![1; 256])))
+        .await
+        .expect("fill window");
+    let mut blocked = Box::pin(w.send_binary(Bytes::from(vec![2; 256])));
+    std::future::poll_fn(|cx| {
+        assert!(blocked.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    let mut closed = Box::pin(w.closed());
+    std::future::poll_fn(|cx| {
+        assert!(closed.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(r);
+    err(bounded(blocked).await, ErrorCode::Closed);
+    bounded(closed).await;
+}
+#[tokio::test]
+async fn closing_a_stream_before_taking_its_reader_retires_it_and_frees_its_frames() {
+    let h = StreamHub::new(512, 256);
+    let (w, out) = h.open_outgoing();
+    bounded(w.send_json(serde_json::json!({"x": 1})))
+        .await
+        .expect("send");
+    let (iw, inc) = h.open_incoming();
+    bounded(iw.write(Bytes::from(vec![1; 256])))
+        .await
+        .expect("write");
+    h.close(out).expect("close outgoing");
+    h.close(inc).expect("close incoming");
+    assert!(h.reader(out).is_none(), "a closed stream has no reader");
+    assert!(h.incoming_reader(inc).is_none());
+    {
+        let state = h.state.lock().expect("state");
+        let entry = state.entries.get(&out).expect("entry");
+        assert!(entry.retired());
+        assert!(entry
+            .out
+            .as_ref()
+            .expect("out")
+            .rx
+            .lock()
+            .expect("rx")
+            .is_none());
+        let entry = state.entries.get(&inc).expect("entry");
+        assert!(entry.retired());
+        assert!(entry
+            .input
+            .as_ref()
+            .expect("in")
+            .rx
+            .lock()
+            .expect("rx")
+            .is_none());
+    }
+    for _ in 0..200 {
+        let (w, id) = h.open_outgoing();
+        h.close(id).expect("close");
+        drop(w);
+    }
+    let held = h.state.lock().expect("state").entries.len();
+    assert!(
+        held <= 2 * SWEEP_FLOOR + 2,
+        "closed unread streams stay in the table: {held}"
+    );
+}
+#[tokio::test]
 async fn unknown_and_once_only_stream_ids() {
     let h = StreamHub::new(512, 256);
     err(h.ack(StreamId(99), 1), ErrorCode::NotFound);
