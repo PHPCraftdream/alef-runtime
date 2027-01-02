@@ -43,6 +43,10 @@ interface Head {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/** Releases the runtime resource of a streaming request; failures mean it is already gone. */
+const abortRequest = (request: number): Promise<void> =>
+  call('http.abort', { request }).then(() => undefined, () => undefined);
+
 /** Cookie storage shared by HTTP requests. */
 export class CookieJar {
   #id: number;
@@ -121,8 +125,25 @@ export const http = {
       return new HttpResponse(head);
     }
     const { request, upload: stream } = await call<{ request: number; upload: number }>('http.start', args, { signal });
-    await upload(stream, body, { signal });
-    return new HttpResponse(await call<Head>('http.response', { request }, { signal }));
+    let uploaded = false;
+    try {
+      await upload(stream, body, { signal });
+      uploaded = true;
+      return new HttpResponse(await call<Head>('http.response', { request }, { signal }));
+    } catch (error) {
+      if (signal?.aborted || uploaded) {
+        await abortRequest(request);
+        throw error;
+      }
+      // The upload failed: the server may have answered early (413, 401) and closed the body.
+      try {
+        return new HttpResponse(await call<Head>('http.response', { request }, { signal }));
+      } catch (responseError) {
+        await abortRequest(request);
+        if (signal?.aborted) throw responseError;
+        throw error;
+      }
+    }
   },
 
   /** Opens an empty cookie jar. */

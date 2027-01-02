@@ -79,18 +79,35 @@ impl Default for BrokerTrayConfig {
     }
 }
 
+/// Tooltip and menu labels of the broker tray.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrokerTrayLabels {
+    pub tooltip: String,
+    pub show_apps_label: String,
+    pub show_settings_label: String,
+    pub quit_label: String,
+}
+
 /// Shared stop state: an atomic flag plus a platform-armed wakeup. `exit()` from
 /// any thread unblocks the loop of `run` without waiting for a poll tick.
 #[derive(Default)]
 pub(crate) struct Shutdown {
     requested: AtomicBool,
     notify: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    pending_labels: Mutex<Option<BrokerTrayLabels>>,
+    relabel_notify: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Shutdown {
     /// Installs the platform wakeup; called once from the loop that will wait.
     pub(crate) fn arm(&self, notify: Box<dyn Fn() + Send + Sync>) {
         *self.notify.lock().expect("shutdown notify lock") = Some(notify);
+    }
+
+    /// Installs the wakeup run after labels are replaced; called once from the
+    /// loop that will wait.
+    pub(crate) fn arm_relabel(&self, notify: Box<dyn Fn() + Send + Sync>) {
+        *self.relabel_notify.lock().expect("relabel notify lock") = Some(notify);
     }
 
     pub(crate) fn requested(&self) -> bool {
@@ -103,6 +120,27 @@ impl Shutdown {
             notify();
         }
     }
+
+    /// Stores labels for the loop to pick up and wakes it; later calls replace
+    /// earlier ones before they are taken.
+    pub(crate) fn request_relabel(&self, labels: BrokerTrayLabels) {
+        *self.pending_labels.lock().expect("pending labels lock") = Some(labels);
+        if let Some(notify) = self
+            .relabel_notify
+            .lock()
+            .expect("relabel notify lock")
+            .as_ref()
+        {
+            notify();
+        }
+    }
+
+    pub(crate) fn take_labels(&self) -> Option<BrokerTrayLabels> {
+        self.pending_labels
+            .lock()
+            .expect("pending labels lock")
+            .take()
+    }
 }
 
 /// A `Clone + Send` stop handle for a running broker tray.
@@ -113,6 +151,12 @@ impl BrokerTrayHandle {
     /// Stops the tray. Idempotent; safe from any thread.
     pub fn exit(&self) {
         self.0.request();
+    }
+
+    /// Replaces the tooltip and menu labels. Safe from any thread; the latest
+    /// call wins if the loop has not picked up an earlier one.
+    pub fn relabel(&self, labels: BrokerTrayLabels) {
+        self.0.request_relabel(labels);
     }
 }
 
@@ -208,5 +252,43 @@ mod tests {
         assert!(tray.shutdown.requested());
         // Exit is idempotent and armed with no wakeup installed.
         handle.exit();
+    }
+
+    #[test]
+    fn relabel_stores_latest_labels_and_fires_callback() {
+        let mut config = BrokerTrayConfig::default();
+        config.icon_png = png();
+        let tray = BrokerTray::new(config).unwrap();
+        let handle = tray.handle();
+        let fires = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = fires.clone();
+        tray.shutdown.arm_relabel(Box::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }));
+        let first = BrokerTrayLabels {
+            tooltip: "First".to_owned(),
+            show_apps_label: "Apps 1".to_owned(),
+            show_settings_label: "Settings 1".to_owned(),
+            quit_label: "Quit 1".to_owned(),
+        };
+        handle.relabel(first.clone());
+        assert_eq!(fires.load(Ordering::SeqCst), 1);
+        assert_eq!(tray.shutdown.take_labels(), Some(first.clone()));
+        assert_eq!(tray.shutdown.take_labels(), None);
+
+        // Two rapid relabels coalesce to the latest labels.
+        let second = BrokerTrayLabels {
+            tooltip: "Second".to_owned(),
+            ..first.clone()
+        };
+        let third = BrokerTrayLabels {
+            tooltip: "Third".to_owned(),
+            ..first
+        };
+        handle.relabel(second);
+        handle.relabel(third.clone());
+        assert_eq!(fires.load(Ordering::SeqCst), 3);
+        assert_eq!(tray.shutdown.take_labels(), Some(third));
+        assert_eq!(tray.shutdown.take_labels(), None);
     }
 }

@@ -81,6 +81,7 @@ export async function on<T = unknown>(
   const off = (): void => {
     set.delete(handler);
     if (set.size === 0 && handlers.get(name) === set) handlers.delete(name);
+    options.signal?.removeEventListener('abort', off);
   };
   try {
     await open();

@@ -118,7 +118,7 @@ fn stop() -> Result<u8, Failure> {
     }
     admin_exchange(WarmAdminMsg::Shutdown(AdminShutdown))
         .map_err(|e| Failure::Runtime(format!("WARM_STOP_FAILED: {e}")))?;
-    wait_for(|| broker_status().is_err())?;
+    wait_for(|| is_stopped(broker_status()))?;
     println!("stopped");
     Ok(0)
 }
@@ -211,6 +211,13 @@ fn hello() -> Hello {
     }
 }
 
+/// Whether a status probe confirms the broker has stopped: `Ok(None)` means the
+/// endpoint is gone / connection refused, whereas `Ok(Some(_))` means still running
+/// and `Err(_)` is a transient/unexpected probe error.
+fn is_stopped(status: io::Result<Option<AdminStatusReply>>) -> bool {
+    matches!(status, Ok(None))
+}
+
 fn wait_for(mut ready: impl FnMut() -> bool) -> Result<(), Failure> {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -284,6 +291,20 @@ mod tests {
             granted_total: 3,
             running: 2,
         }
+    }
+
+    #[test]
+    fn stop_wait_accepts_ok_none_and_rejects_running_or_error() {
+        assert!(is_stopped(Ok(None)));
+        assert!(!is_stopped(Ok(Some(reply(12)))));
+        assert!(!is_stopped(Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "still shutting down"
+        ))));
+        assert!(!is_stopped(Err(io::Error::new(
+            ErrorKind::ConnectionRefused,
+            "transient"
+        ))));
     }
 
     #[test]

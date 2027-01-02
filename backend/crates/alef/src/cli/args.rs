@@ -2,6 +2,7 @@
 //! Command line of `alef`.
 use std::{ffi::OsString, path::PathBuf};
 
+use alef_broker::autostart::MARKER_ARG;
 use alef_core::security::consent::{Decision, Right};
 use url::Url;
 
@@ -308,13 +309,16 @@ fn text_of(argument: OsString, what: &str) -> Result<String, String> {
         .map_err(|_| format!("{what} is not valid text"))
 }
 
-/// Strict parser for `alef broker`: at most `--no-tray`; anything else is a usage error.
+/// Strict parser for `alef broker`: `--no-tray` and/or the autostart marker; anything else is a usage error.
 fn parse_broker(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut no_tray = false;
+    let mut autostart = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--no-tray") if !no_tray => no_tray = true,
             Some("--no-tray") => return Err("--no-tray is given twice".into()),
+            Some(MARKER_ARG) if !autostart => autostart = true,
+            Some(MARKER_ARG) => return Err(format!("{MARKER_ARG} is given twice").into()),
             _ => {
                 return Err(format!(
                     "broker: unknown argument {}",
@@ -324,6 +328,13 @@ fn parse_broker(mut args: impl Iterator<Item = OsString>) -> Result<Command, Str
         }
     }
     Ok(Command::Broker { no_tray })
+}
+
+/// Whether `arguments` (after argv[0]) invoke `alef broker` with the autostart marker,
+/// so the process releases any console opened for it at sign-in.
+pub fn is_broker_autostart(arguments: &[OsString]) -> bool {
+    arguments.first().is_some_and(|first| first == "broker")
+        && arguments.iter().skip(1).any(|arg| arg == MARKER_ARG)
 }
 
 /// Strict parser for the internal `alef warm-spare`; never advertised in `--help`.

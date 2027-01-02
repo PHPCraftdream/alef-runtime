@@ -73,6 +73,93 @@ async fn a_failure_of_the_connection_is_the_network_and_says_what_failed() {
 }
 
 #[tokio::test]
+async fn an_aborted_start_removes_the_resource_and_cuts_the_connection() {
+    let server = Server::start().await;
+    let app = app(&[server.scope()]).await;
+    let started = app
+        .call("http.start", json!({ "url": server.url("/slow") }))
+        .await
+        .unwrap();
+    app.session()
+        .streams()
+        .incoming_writer(alef_core::ids::StreamId(
+            started["upload"].as_u64().unwrap(),
+        ))
+        .expect("an incoming stream")
+        .end();
+    assert!(
+        until(|| server.requests().len() == 1).await,
+        "the request did not arrive"
+    );
+    app.call("http.abort", json!({ "request": started["request"] }))
+        .await
+        .unwrap();
+    assert!(
+        until(|| server.cut().contains(&"/slow".to_owned())).await,
+        "an aborted request was left on the connection"
+    );
+    let answer = app
+        .call("http.response", json!({ "request": started["request"] }))
+        .await;
+    assert_eq!(code(answer), ErrorCode::NotFound, "the resource is gone");
+    let again = app
+        .call("http.abort", json!({ "request": started["request"] }))
+        .await;
+    assert_eq!(
+        code(again),
+        ErrorCode::NotFound,
+        "an aborted request is removed once"
+    );
+}
+
+#[tokio::test]
+async fn an_abort_needs_the_net_http_permission() {
+    let server = Server::start().await;
+    let allowed = app(&[server.scope()]).await;
+    let started = allowed
+        .call("http.start", json!({ "url": server.url("/slow") }))
+        .await
+        .unwrap();
+    let none = Fixture::new(None, &[]).await;
+    let refused = none
+        .call("http.abort", json!({ "request": started["request"] }))
+        .await;
+    assert_eq!(code(refused), ErrorCode::PermissionDenied);
+    allowed
+        .call("http.abort", json!({ "request": started["request"] }))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_normal_start_and_response_roundtrip_still_works() {
+    let server = Server::start().await;
+    let app = app(&[server.scope()]).await;
+    let started = app
+        .call(
+            "http.start",
+            json!({ "url": server.url("/sum"), "method": "POST" }),
+        )
+        .await
+        .unwrap();
+    let writer = app
+        .session()
+        .streams()
+        .incoming_writer(alef_core::ids::StreamId(
+            started["upload"].as_u64().unwrap(),
+        ))
+        .expect("an incoming stream");
+    writer.write(Bytes::from_static(b"hello")).await.unwrap();
+    writer.end();
+    let head = app
+        .call("http.response", json!({ "request": started["request"] }))
+        .await
+        .unwrap();
+    assert_eq!(head["status"], 200);
+    assert_eq!(body_of(&app, &head).await, b"1617");
+}
+
+#[tokio::test]
 async fn a_stream_the_page_breaks_while_it_writes_fails_the_request() {
     let server = Server::start().await;
     let app = app(&[server.scope()]).await;

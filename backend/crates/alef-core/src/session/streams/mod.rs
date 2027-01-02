@@ -5,7 +5,7 @@ use crate::{
     ids::StreamId,
     protocol::{
         credit::{chunk, AcquireError, CreditGate},
-        frame::Frame,
+        frame::{self, Frame},
     },
 };
 use bytes::Bytes;
@@ -21,13 +21,48 @@ fn closed() -> AlefError {
 fn not_found() -> AlefError {
     AlefError::new(ErrorCode::NotFound, "stream not found")
 }
+/// A queued frame; JSON payloads are stored already serialized.
+enum Outbound {
+    Json(Bytes),
+    Binary(Bytes),
+    End,
+    Error(AlefError),
+}
+impl Outbound {
+    fn terminal(&self) -> bool {
+        matches!(self, Self::End | Self::Error(_))
+    }
+    /// Converts to a `Frame` for frame-level readers.
+    fn into_frame(self) -> Frame {
+        match self {
+            Self::Json(payload) => {
+                Frame::Json(serde_json::from_slice(&payload).expect("queued JSON frame is valid"))
+            }
+            Self::Binary(payload) => Frame::Binary(payload),
+            Self::End => Frame::End,
+            Self::Error(error) => Frame::Error(error),
+        }
+    }
+    /// Wire kind and payload bytes; JSON and binary payloads are not copied.
+    fn into_wire(self) -> (u8, Bytes) {
+        match self {
+            Self::Json(payload) => (frame::KIND_JSON, payload),
+            Self::Binary(payload) => (frame::KIND_BINARY, payload),
+            Self::End => (frame::KIND_END, Bytes::new()),
+            Self::Error(error) => (
+                frame::KIND_ERROR,
+                Bytes::from(serde_json::to_vec(&error).expect("serialize AlefError")),
+            ),
+        }
+    }
+}
 struct Outgoing {
     id: StreamId,
     gate: CreditGate,
     /// `None` once terminal; the lock makes "check terminal + enqueue" atomic against termination.
-    tx: Mutex<Option<mpsc::UnboundedSender<Frame>>>,
+    tx: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
     closed: Notify,
-    rx: Mutex<Option<mpsc::UnboundedReceiver<Frame>>>,
+    rx: Mutex<Option<mpsc::UnboundedReceiver<Outbound>>>,
     chunk: usize,
     /// Set by a terminal that discards pending frames; the reader skips what was queued before it.
     discard_pending: std::sync::atomic::AtomicBool,
@@ -36,7 +71,7 @@ impl Outgoing {
     fn is_terminal(&self) -> bool {
         self.tx.lock().expect("outgoing mutex poisoned").is_none()
     }
-    fn push(&self, frame: Frame) -> Result<(), AlefError> {
+    fn push(&self, frame: Outbound) -> Result<(), AlefError> {
         let tx = self.tx.lock().expect("outgoing mutex poisoned");
         tx.as_ref()
             .ok_or_else(closed)?
@@ -44,7 +79,7 @@ impl Outgoing {
             .map_err(|_| closed())
     }
     /// Queues the terminal frame once; later pushes fail with Closed.
-    fn terminate(&self, frame: Frame) {
+    fn terminate(&self, frame: Outbound) {
         if let Some(tx) = self.tx.lock().expect("outgoing mutex poisoned").take() {
             self.gate.close();
             let _ = tx.send(frame);
@@ -55,7 +90,7 @@ impl Outgoing {
     /// Queues the terminal frame once and marks every frame queued before it as discardable: a
     /// canceled media relay ends the stream with `End`, and the reader skips the torn payload
     /// instead of delivering it.
-    fn terminate_discarding_pending(&self, frame: Frame) {
+    fn terminate_discarding_pending(&self, frame: Outbound) {
         if let Some(tx) = self.tx.lock().expect("outgoing mutex poisoned").take() {
             self.discard_pending
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -68,6 +103,11 @@ impl Outgoing {
     fn is_discarding_pending(&self) -> bool {
         self.discard_pending
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Drops the receiver of a stream the page closed before taking it.
+    fn drop_reader(&self) {
+        self.rx.lock().expect("outgoing mutex poisoned").take();
     }
 }
 struct Incoming {
@@ -84,6 +124,10 @@ struct Incoming {
 impl Incoming {
     fn is_terminal(&self) -> bool {
         self.tx.lock().expect("incoming mutex poisoned").is_none()
+    }
+    /// Drops the receiver of a stream the page closed before taking it.
+    fn drop_reader(&self) {
+        self.rx.lock().expect("incoming mutex poisoned").take();
     }
     /// Terminates once; the reason is stored before the channel closes so the reader always sees it.
     fn terminate(&self, reason: Option<AlefError>) {
@@ -113,9 +157,9 @@ struct Entry {
     taken: bool,
 }
 impl Entry {
-    /// Nothing can reach the stream any more: it has ended and its reader was handed out, so the
-    /// frames that are left live in the channel of the reader, not here; a writer that is still
-    /// held fails on it with `Closed` whether the entry is there or not.
+    /// Nothing can reach the stream any more: it has ended and no reader can take its frames, so
+    /// the frames that are left live in the channel of the reader, not here; a writer that is
+    /// still held fails on it with `Closed` whether the entry is there or not.
     fn retired(&self) -> bool {
         self.taken
             && self.out.as_ref().is_none_or(|o| o.is_terminal())
@@ -184,7 +228,7 @@ impl StreamHub {
             discard_pending: std::sync::atomic::AtomicBool::new(false),
         });
         if h.closed {
-            o.terminate(Frame::Error(closed()));
+            o.terminate(Outbound::Error(closed()));
         }
         h.admit(
             id,
@@ -318,15 +362,24 @@ impl StreamHub {
     }
     /// Cancels an outgoing or incoming stream after buffered frames; unknown ids return NotFound.
     pub fn close(&self, id: StreamId) -> Result<(), AlefError> {
-        let h = self.state.lock().expect("hub mutex poisoned");
-        let entry = h.entries.get(&id);
-        if let Some(o) = entry.and_then(|e| e.out.as_ref()) {
-            o.terminate(Frame::Error(closed()));
-            return Ok(());
-        }
-        if let Some(i) = entry.and_then(|e| e.input.as_ref()) {
-            i.terminate(Some(closed()));
-            return Ok(());
+        let mut h = self.state.lock().expect("hub mutex poisoned");
+        if let Some(e) = h.entries.get_mut(&id) {
+            if let Some(o) = &e.out {
+                o.terminate(Outbound::Error(closed()));
+                if !e.taken {
+                    o.drop_reader();
+                    e.taken = true;
+                }
+                return Ok(());
+            }
+            if let Some(i) = &e.input {
+                i.terminate(Some(closed()));
+                if !e.taken {
+                    i.drop_reader();
+                    e.taken = true;
+                }
+                return Ok(());
+            }
         }
         if h.is_over(id) {
             return Ok(());
@@ -339,7 +392,7 @@ impl StreamHub {
         h.closed = true;
         for e in h.entries.values() {
             if let Some(o) = &e.out {
-                o.terminate(Frame::Error(closed()));
+                o.terminate(Outbound::Error(closed()));
             }
             if let Some(i) = &e.input {
                 i.terminate(Some(closed()));
@@ -383,19 +436,24 @@ impl StreamWriter {
             notified.set(self.o.closed.notified());
         }
     }
-    /// Serializes JSON, acquires payload credit, then queues it.
+    /// Acquires payload credit for already-serialized JSON bytes, then queues them without copying.
+    pub async fn send_json_bytes(&self, payload: Bytes) -> Result<(), AlefError> {
+        self.acquire(payload.len()).await?;
+        self.o.push(Outbound::Json(payload))
+    }
+    /// Serializes JSON once, acquires payload credit, then queues the bytes.
     pub async fn send_json(&self, v: serde_json::Value) -> Result<(), AlefError> {
-        let n = serde_json::to_vec(&v)
-            .map_err(|e| AlefError::new(ErrorCode::InvalidArgument, e.to_string()))?
-            .len();
-        self.acquire(n).await?;
-        self.o.push(Frame::Json(v))
+        let payload = Bytes::from(
+            serde_json::to_vec(&v)
+                .map_err(|e| AlefError::new(ErrorCode::InvalidArgument, e.to_string()))?,
+        );
+        self.send_json_bytes(payload).await
     }
     /// Sends binary in credit-controlled chunks.
     pub async fn send_binary(&self, b: Bytes) -> Result<(), AlefError> {
         for p in chunk(b, self.o.chunk) {
             self.acquire(p.len()).await?;
-            self.o.push(Frame::Binary(p))?;
+            self.o.push(Outbound::Binary(p))?;
         }
         Ok(())
     }
@@ -410,33 +468,47 @@ impl StreamWriter {
             }
         })
     }
+    /// Enqueues terminal Error with an explicit reason.
+    pub fn fail(mut self, err: AlefError) {
+        self.done = true;
+        self.o.terminate(Outbound::Error(err));
+    }
     /// Enqueues terminal End without credit.
     pub fn end(mut self) {
         self.done = true;
-        self.o.terminate(Frame::End)
+        self.o.terminate(Outbound::End)
     }
     /// Enqueues terminal `End` and drops the frames queued before it (a canceled media relay).
     pub fn end_discarding_pending(mut self) {
         self.done = true;
-        self.o.terminate_discarding_pending(Frame::End)
+        self.o.terminate_discarding_pending(Outbound::End)
     }
     /// Enqueues terminal Error.
     pub fn error(mut self, e: AlefError) {
         self.done = true;
-        self.o.terminate(Frame::Error(e))
+        self.o.terminate(Outbound::Error(e))
     }
 }
 impl Drop for StreamWriter {
     fn drop(&mut self) {
         if !self.done {
-            self.o.terminate(Frame::Error(closed()));
+            self.o.terminate(Outbound::Error(closed()));
         }
     }
+}
+/// One outgoing frame split into a 5-byte header chunk and a payload chunk for the wire.
+pub(crate) struct WireFrame {
+    /// The 5-byte header (kind and little-endian payload length).
+    pub(crate) header: Bytes,
+    /// Payload bytes; JSON is already serialized and binary is shared.
+    pub(crate) payload: Bytes,
+    /// Whether this frame terminates the stream.
+    pub(crate) terminal: bool,
 }
 /// Reader for outgoing frames.
 pub struct StreamReader {
     id: StreamId,
-    rx: mpsc::UnboundedReceiver<Frame>,
+    rx: mpsc::UnboundedReceiver<Outbound>,
     outgoing: Arc<Outgoing>,
     delivered: bool,
 }
@@ -445,22 +517,52 @@ impl StreamReader {
     pub fn id(&self) -> StreamId {
         self.id
     }
+    /// Receives the next queued frame, skipping pending frames behind a discarding terminal.
+    async fn recv_outbound(&mut self) -> Option<Outbound> {
+        let mut item = self.rx.recv().await;
+        // A terminal that discards pending frames hides everything queued before it.
+        if self.outgoing.is_discarding_pending() {
+            while matches!(&item, Some(seen) if !seen.terminal()) {
+                item = self.rx.recv().await;
+            }
+        }
+        let terminal = match &item {
+            None => true,
+            Some(seen) => seen.terminal(),
+        };
+        if terminal {
+            self.delivered = true;
+        }
+        item
+    }
     /// Reads next frame, then returns None after terminal delivery.
     pub async fn next_frame(&mut self) -> Option<Frame> {
         if self.delivered {
             return None;
         }
-        let mut frame = self.rx.recv().await;
-        // A terminal that discards pending frames hides everything queued before it.
-        if self.outgoing.is_discarding_pending() {
-            while matches!(&frame, Some(seen) if !matches!(seen, Frame::End | Frame::Error(_))) {
-                frame = self.rx.recv().await;
-            }
+        self.recv_outbound().await.map(Outbound::into_frame)
+    }
+    /// Reads next frame as a header chunk and a payload chunk for the wire.
+    pub(crate) async fn next_wire(&mut self) -> Option<WireFrame> {
+        if self.delivered {
+            return None;
         }
-        if matches!(frame, Some(Frame::End | Frame::Error(_)) | None) {
-            self.delivered = true;
+        let item = self.recv_outbound().await?;
+        let terminal = item.terminal();
+        let (kind, payload) = item.into_wire();
+        let header = frame::header(kind, payload.len());
+        Some(WireFrame {
+            header,
+            payload,
+            terminal,
+        })
+    }
+}
+impl Drop for StreamReader {
+    fn drop(&mut self) {
+        if !self.delivered {
+            self.outgoing.terminate(Outbound::Error(closed()));
         }
-        frame
     }
 }
 /// Page-to-runtime stream writer.

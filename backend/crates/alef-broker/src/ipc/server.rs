@@ -105,6 +105,29 @@ pub struct Server {
     idle: Duration,
 }
 
+/// Pause between accept retries when the OS reports transient resource exhaustion
+/// (e.g. EMFILE/ENFILE on Unix, ERROR_NO_DATA/ERROR_NO_SYSTEM_RESOURCES on Windows).
+const ACCEPT_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+
+fn is_resource_pressure(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(
+        e.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS)
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        e.raw_os_error(),
+        // ERROR_NO_DATA (232), ERROR_NOT_ENOUGH_MEMORY (8), ERROR_NO_SYSTEM_RESOURCES (1450)
+        Some(232 | 8 | 1450)
+    ) {
+        return true;
+    }
+    e.kind() == ErrorKind::OutOfMemory
+}
+
 impl Server {
     /// Bind the platform endpoint for `ep`. Unix: private dir + 0600 socket.
     /// Windows: FIRST_INSTANCE pipe with the current user's DACL.
@@ -142,8 +165,39 @@ impl Server {
         expected: Option<ExpectedIdentity>,
         handler: Arc<dyn Handler>,
     ) {
+        let _ = self.serve(token, expected, handler);
+    }
+
+    /// Like [`Server::run`], but reports a fatal accept error to the caller
+    /// (the caller is expected to shut the broker down).
+    pub fn serve(
+        &self,
+        token: Arc<Token>,
+        expected: Option<ExpectedIdentity>,
+        handler: Arc<dyn Handler>,
+    ) -> io::Result<()> {
+        self.serve_with_listener(
+            &*self.inner.listener,
+            token,
+            expected,
+            handler,
+            ACCEPT_RETRY_BACKOFF,
+        )
+    }
+
+    /// Accept loop over an explicit listener and retry backoff (tests drive a
+    /// scripted listener). Transient and resource-pressure errors are retried;
+    /// anything else is fatal and returned to the caller.
+    fn serve_with_listener(
+        &self,
+        listener: &dyn Listener,
+        token: Arc<Token>,
+        expected: Option<ExpectedIdentity>,
+        handler: Arc<dyn Handler>,
+        backoff: Duration,
+    ) -> io::Result<()> {
         while !self.inner.stopping.load(Ordering::SeqCst) {
-            match self.inner.listener.accept() {
+            match listener.accept() {
                 Ok(conn) => {
                     if self.inner.stopping.load(Ordering::SeqCst) {
                         continue; // wake-dummy or race with stop
@@ -183,6 +237,9 @@ impl Server {
                     }
                 }
                 Err(e) => {
+                    if self.inner.stopping.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
                     // wake-dummy disconnects, accept gets a transient error.
                     if matches!(
                         e.kind(),
@@ -193,15 +250,23 @@ impl Server {
                     ) {
                         continue;
                     }
-                    if self.inner.stopping.load(Ordering::SeqCst) {
-                        break;
+                    // Transient exhaustion (EMFILE/ENFILE, ERROR_NO_DATA, ...):
+                    // pause briefly and keep the listener alive.
+                    if is_resource_pressure(&e) {
+                        if !backoff.is_zero() {
+                            std::thread::sleep(backoff);
+                        } else {
+                            std::thread::yield_now();
+                        }
+                        continue;
                     }
                     // Unknown accept error: fail the loop, but never the
                     // already-accepted connections (they run on their threads).
-                    break;
+                    return Err(e);
                 }
             }
         }
+        Ok(())
     }
 
     /// Signal the accept loop to stop and wake the pending accept.
@@ -733,5 +798,93 @@ mod tests {
         server.stop();
         join_bounded("accept loop", loop_handle);
         server.join();
+    }
+
+    /// A listener that yields a scripted sequence of accept results.
+    struct ScriptedListener {
+        queue: Mutex<std::collections::VecDeque<io::Result<Box<dyn Conn>>>>,
+        calls: AtomicUsize,
+    }
+
+    impl ScriptedListener {
+        fn new(errors: Vec<io::Error>) -> Self {
+            Self {
+                queue: Mutex::new(errors.into_iter().map(Err).collect()),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Listener for ScriptedListener {
+        fn accept(&self) -> io::Result<Box<dyn Conn>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.queue
+                .lock()
+                .expect("scripted queue mutex")
+                .pop_front()
+                .unwrap_or_else(|| Err(io::Error::new(ErrorKind::PermissionDenied, "exhausted")))
+        }
+
+        fn wake(&self) {}
+    }
+
+    #[cfg(unix)]
+    fn resource_pressure_error() -> io::Error {
+        io::Error::from_raw_os_error(libc::EMFILE)
+    }
+
+    #[cfg(windows)]
+    fn resource_pressure_error() -> io::Error {
+        // ERROR_NO_DATA (232)
+        io::Error::from_raw_os_error(232)
+    }
+
+    #[test]
+    fn accept_loop_recovers_from_transient_and_resource_errors() {
+        let mock = Arc::new(ScriptedListener::new(vec![
+            io::Error::new(ErrorKind::ConnectionReset, "client vanished"),
+            resource_pressure_error(),
+            io::Error::new(ErrorKind::PermissionDenied, "sentinel"),
+        ]));
+        let tmp = tempfile::tempdir().unwrap();
+        let ep = Endpoint::for_session(tmp.path(), "accept-recovers");
+        let server = Server::bind(&ep).expect("bind");
+        let err = server
+            .serve_with_listener(
+                mock.as_ref(),
+                test_token(8),
+                None,
+                Arc::new(EchoHandler),
+                Duration::from_millis(1),
+            )
+            .expect_err("fatal sentinel error must be returned");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(mock.calls(), 3);
+    }
+
+    #[test]
+    fn accept_loop_returns_fatal_error() {
+        let mock = Arc::new(ScriptedListener::new(vec![io::Error::new(
+            ErrorKind::PermissionDenied,
+            "fatal",
+        )]));
+        let tmp = tempfile::tempdir().unwrap();
+        let ep = Endpoint::for_session(tmp.path(), "accept-fatal");
+        let server = Server::bind(&ep).expect("bind");
+        let err = server
+            .serve_with_listener(
+                mock.as_ref(),
+                test_token(9),
+                None,
+                Arc::new(EchoHandler),
+                Duration::from_millis(1),
+            )
+            .expect_err("fatal error must be returned");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(mock.calls(), 1);
     }
 }

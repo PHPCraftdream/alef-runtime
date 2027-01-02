@@ -490,6 +490,84 @@ async fn rows_come_in_batches_in_order_and_what_cuts_the_stream_frees_the_connec
 }
 
 #[tokio::test]
+async fn a_row_over_the_stream_frame_limit_fails_the_stream_with_its_reason() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = fixture_in(directory.path(), Decision::Allow).await;
+    let db = open(&app, &directory.path().join("wide.db"), json!({})).await;
+    // 900 000 bytes of BLOB, base64 in JSON: more than the 768 KiB a frame may carry.
+    let started = app
+        .call(
+            "sqlite.iterate",
+            json!({ "db": db, "sql": "SELECT zeroblob(900000) AS b" }),
+        )
+        .await
+        .unwrap();
+    let id = stream_of(&started);
+    let session = app.session();
+    let mut reader = session.streams().reader(id).unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(20), reader.next_frame())
+        .await
+        .expect("the stream stalled")
+        .expect("an error frame, not a bare end");
+    match frame {
+        Frame::Error(error) => {
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert_eq!(error.message, "row exceeds stream frame limit");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn small_rows_come_in_batches_and_end_cleanly() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = fixture_in(directory.path(), Decision::Allow).await;
+    let db = open(&app, &directory.path().join("small.db"), json!({})).await;
+    exec(&app, db, "CREATE TABLE t (n INTEGER)", Value::Null).await;
+    exec(
+        &app,
+        db,
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1200) INSERT INTO t SELECT x FROM c",
+        Value::Null,
+    )
+    .await;
+    let started = app
+        .call(
+            "sqlite.iterate",
+            json!({ "db": db, "sql": "SELECT n FROM t ORDER BY n" }),
+        )
+        .await
+        .unwrap();
+    let id = stream_of(&started);
+    let session = app.session();
+    let mut reader = session.streams().reader(id).unwrap();
+    let mut numbers = Vec::new();
+    let mut frames = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), reader.next_frame())
+            .await
+            .expect("the stream stalled")
+        {
+            Some(Frame::Json(batch)) => {
+                frames += 1;
+                session.streams().ack(id, batch.to_string().len()).unwrap();
+                numbers.extend(
+                    batch
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| row["n"].as_i64().unwrap()),
+                );
+            }
+            Some(Frame::End) => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(frames >= 2, "the rows came in batches: {frames}");
+    assert_eq!(numbers, (1..=1200).collect::<Vec<i64>>());
+}
+
+#[tokio::test]
 async fn a_transaction_is_begin_and_commit_or_rollback() {
     let directory = tempfile::tempdir().unwrap();
     let app = fixture_in(directory.path(), Decision::Allow).await;
