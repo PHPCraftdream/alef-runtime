@@ -94,6 +94,7 @@ impl App {
         if let Some(state) = self.windows.first() {
             state.servo.spin_event_loop();
         }
+        crate::bridge::assets::origin::poll_pending();
         if let Some(delegate) = &self.bridge_devtools {
             delegate.poll();
             if delegate.server_started() {
@@ -165,6 +166,7 @@ impl App {
         self.handle.detach();
         self.requests.close();
         while self.requests.try_recv().is_ok() {}
+        crate::bridge::assets::origin::clear_pending();
         self.windows.clear();
     }
 }
@@ -174,6 +176,10 @@ impl ApplicationHandler<Wake> for App {
         if self.started {
             return;
         }
+        let proxy = self.waker.0.clone();
+        crate::bridge::assets::origin::set_waker(std::sync::Arc::new(move || {
+            let _ = proxy.send_event(Wake);
+        }));
         let icon = image::load_from_memory(&self.icon_png)
             .map_err(io::Error::other)
             .and_then(|icon| {

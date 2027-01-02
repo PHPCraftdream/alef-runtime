@@ -22,9 +22,55 @@ use std::{
     path::Path,
 };
 
+/// Concurrent disk reads; bounds both blocking threads and in-memory asset buffers.
+const DISK_RUNNING: usize = 4;
+/// Requests waiting for a running disk read before rejecting with `WouldBlock`.
+const DISK_WAITING: usize = 256;
+
+struct DiskAdmission {
+    admissions: std::sync::Arc<tokio::sync::Semaphore>,
+    places: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl DiskAdmission {
+    fn new() -> Self {
+        Self {
+            admissions: std::sync::Arc::new(tokio::sync::Semaphore::new(DISK_RUNNING)),
+            places: std::sync::Arc::new(tokio::sync::Semaphore::new(DISK_WAITING)),
+        }
+    }
+
+    async fn admit(&self) -> io::Result<tokio::sync::OwnedSemaphorePermit> {
+        let permit = match self.admissions.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let _place = self.places.clone().try_acquire_owned().map_err(|_| {
+                    io::Error::new(io::ErrorKind::WouldBlock, "Disk asset admission limit")
+                })?;
+                self.admissions
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(io::Error::other)?
+            }
+        };
+        Ok(permit)
+    }
+
+    #[cfg(test)]
+    fn free_admissions(&self) -> usize {
+        self.admissions.available_permits()
+    }
+}
+
+pub(crate) struct DiskSource {
+    directory: File,
+    admissions: DiskAdmission,
+}
+
 /// Kept separate from protocol routing so a future archive implements the same lookup contract.
 pub(crate) enum Source {
-    Disk(File),
+    Disk(DiskSource),
     Archive(std::sync::Arc<archive::Archive>),
 }
 
@@ -187,15 +233,18 @@ impl Source {
         }
         // Check the entire public tree before startup, including unused collision/link entries.
         audit(&directory, 0)?;
-        Ok(Self::Disk(directory))
+        Ok(Self::Disk(DiskSource {
+            directory,
+            admissions: DiskAdmission::new(),
+        }))
     }
 
     pub(super) fn read(&self, path: &str) -> io::Result<(Vec<u8>, String)> {
         let parts = pathname(path)?;
         let bytes = match self {
             Self::Archive(archive) => archive.read(&parts)?,
-            Self::Disk(root) => {
-                let mut directory = root.try_clone()?;
+            Self::Disk(disk) => {
+                let mut directory = disk.directory.try_clone()?;
                 for part in &parts[..parts.len() - 1] {
                     directory = child(&directory, part, true)?;
                 }
@@ -254,7 +303,7 @@ pub(super) async fn read_asset(
     // worker owns the permit even if its async caller is cancelled; its result keeps owning it.
     let permit = match source.as_ref() {
         Source::Archive(archive) => Some(archive.admit().await?),
-        Source::Disk(_) => None,
+        Source::Disk(disk) => Some(disk.admissions.admit().await?),
     };
     tokio::task::spawn_blocking(move || {
         let (bytes, mime) = source.read(&path)?;
