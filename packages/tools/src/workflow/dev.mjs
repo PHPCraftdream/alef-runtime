@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { spawn } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
+import net from 'node:net';
+import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { readProject } from './project.mjs';
 import { killTree, startCommand, validateTimeout } from './process.mjs';
@@ -65,6 +67,21 @@ export function devtoolsArg(devtools) {
   return [];
 }
 
+/** Whether something listens already where the dev server is to appear. */
+function occupied(url) {
+  const { hostname, port, protocol } = new URL(url);
+  return new Promise(resolve => {
+    const socket = net.connect({ host: hostname.replace(/^\[|\]$/g, ''), port: Number(port) || (protocol === 'https:' ? 443 : 80) });
+    const done = answer => { socket.destroy(); resolve(answer); };
+    socket.setTimeout(1000, () => done(false));
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+  });
+}
+
+/** The exit code of a process ended by a signal, as a shell reports it. */
+const signalCode = name => 128 + (osConstants.signals[name] ?? 0);
+
 /** Start the dev command, wait for devUrl, then run the runtime until it exits. */
 export async function dev(dir = process.cwd(), options = {}) {
   const readyTimeoutMs = options.readyTimeoutMs ?? 60000;
@@ -72,6 +89,10 @@ export async function dev(dir = process.cwd(), options = {}) {
   const project = await readProject(dir);
   if (!project.dev) throw new Error('package.json: no dev command or scripts.dev');
   if (!project.devUrl) throw new Error('package.json: a dev command without alef-runtime.devUrl is not supported');
+  // The runtime gives the page at devUrl the rights of the application: it must be our server's.
+  if (await occupied(project.devUrl)) {
+    throw new Error(`Something already listens at ${project.devUrl}: stop it or choose another alef-runtime.devUrl`);
+  }
   const devProcess = own(startCommand(project.dev, { cwd: project.root, stdio: options.devStdio ?? 'inherit' }));
   let devFailure; let devExit;
   devProcess.once('error', error => { devFailure = error; });
@@ -83,10 +104,11 @@ export async function dev(dir = process.cwd(), options = {}) {
   const interruptedError = () => new Error(`Interrupted by ${interrupted}`);
   const onSignal = name => {
     interrupted ??= name;
-    process.exitCode ??= name === 'SIGINT' ? 130 : 143;
+    process.exitCode ??= signalCode(name);
     rejectWait?.(interruptedError());
   };
-  process.on('SIGINT', onSignal); process.on('SIGTERM', onSignal);
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  for (const name of signals) process.on(name, onSignal);
   let cancel; // deferred rejection raced against the current await
   const cancellable = promise => {
     cancel = new Promise((_, reject) => { rejectWait = reject; });
@@ -102,7 +124,8 @@ export async function dev(dir = process.cwd(), options = {}) {
       let answered = false;
       try {
         const response = await fetch(project.devUrl, { signal: AbortSignal.timeout(1000) });
-        answered = true; response.body?.cancel().catch(() => {});
+        // A 404 or a 500 is a server that is not ready to give the page yet.
+        answered = response.ok; response.body?.cancel().catch(() => {});
       } catch { /* not ready yet; keep polling */ }
       if (answered) break;
       if (Date.now() >= deadline) throw new Error(`Dev server at ${project.devUrl} was not ready within ${readyTimeoutMs} ms`);
@@ -122,7 +145,9 @@ export async function dev(dir = process.cwd(), options = {}) {
       code = await cancellable(new Promise((resolve, reject) => {
         runtime.child.once('error', error => { runtimeFailure = error; reject(error); });
         // When interrupted, the rejection path wins: never resolve with a null code.
-        runtime.child.once('exit', exitCode => { if (!runtimeFailure && !interrupted) resolve(exitCode); });
+        runtime.child.once('exit', (exitCode, signal) => {
+          if (!runtimeFailure && !interrupted) resolve(exitCode ?? signalCode(signal));
+        });
         devProcess.once('exit', (exitCode, signal) => {
           if (!runtimeFailure && !interrupted && runtime.child.exitCode === null) {
             reject(new Error(`Dev server died while the runtime was running (exit ${exitCode}, signal ${signal ?? 'none'})`));
@@ -138,7 +163,7 @@ export async function dev(dir = process.cwd(), options = {}) {
   } catch (error) {
     failure = error;
   } finally {
-    for (const name of ['SIGINT', 'SIGTERM']) process.removeListener(name, onSignal);
+    for (const name of signals) process.removeListener(name, onSignal);
     rejectWait = undefined; // further signals only record state; cleanup runs once below
     await Promise.allSettled([stop(devProcess), stop(runtime.child)]);
   }

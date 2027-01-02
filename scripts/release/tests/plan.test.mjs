@@ -131,12 +131,57 @@ test('the_build_matrix_comes_from_the_plan_and_has_no_include_of_its_own', () =>
 });
 
 test('real_mode_fails_before_any_publishing_without_the_npm_token', () => {
-  const block = planBlock();
+  const block = publishBlock();
+  const start = block.indexOf('Real publishing needs NPM_TOKEN');
+  assert.notEqual(start, -1, 'the token guard step is missing from npm-publish');
+  const step = block.slice(start);
   // the guard step exists only in real mode and refuses to continue without the token
-  const step = block.slice(block.indexOf('Real mode needs NPM_TOKEN'));
-  assert.match(step, /if: steps\.plan\.outputs\.real == 'true'/);
+  assert.match(step, /if: needs\.plan\.outputs\.real == 'true'/);
   assert.match(step, /\[ -z "\$NPM_TOKEN" \]/);
   assert.match(step, /exit 1/);
+  // the plan job must stay secret-free: no token guard and no secrets there
+  assert.doesNotMatch(planBlock(), /secrets\.|NPM_TOKEN/);
+});
+
+test('real_publishing_waits_for_a_green_ci_run_of_the_same_commit', () => {
+  const block = publishBlock();
+  assert.match(block, /actions\/workflows\/ci\.yml\/runs\?head_sha=\$HEAD_SHA/);
+  const ci = block.indexOf('actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA');
+  const stepStart = block.lastIndexOf('- name:', ci);
+  const step = block.slice(stepStart, block.indexOf('Build @alef-runtime/api dist'));
+  assert.match(step, /HEAD_SHA: \$\{\{ github\.sha \}\}/);
+  assert.match(step, /if: needs\.plan\.outputs\.real == 'true'/);
+  assert.match(step, /conclusion/);
+  assert.match(step, /success/);
+  assert.match(step, /exit 1/);
+  assert.ok(stepStart < block.indexOf('Publish (real)'), 'the wait step precedes real publishing');
+});
+
+test('the_github_release_needs_npm_publish_to_finish_first', () => {
+  assert.match(releaseBlock(), /needs: \[plan, build, npm-publish\]/);
+});
+
+test('the_publishing_job_builds_the_mcp_dist_before_any_publish', () => {
+  const block = publishBlock();
+  const build = block.indexOf('node packages/mcp/build.mjs');
+  const publish = block.indexOf('publish-package.mjs');
+  assert.notEqual(build, -1, 'mcp build step missing');
+  assert.notEqual(publish, -1, 'publish-package invocation missing');
+  assert.ok(build < publish, 'mcp dist must be built before publishing');
+});
+
+test('the_release_build_shares_no_sccache_with_ci_or_mutation', () => {
+  assert.doesNotMatch(yaml, /sccache/i);
+  const block = buildBlock();
+  assert.match(block, /key: release-cargo-target-\$\{\{ matrix\.name \}\}-\$\{\{ github\.event\.repository\.name \}\}-\$\{\{ hashFiles\('backend\/Cargo\.lock'\) \}\}/);
+  assert.doesNotMatch(block, /restore-keys:/);
+  assert.match(block, /name: Cache cargo registry/);
+  assert.match(block, /key: cargo-registry-/);
+});
+
+test('the_publishing_job_installs_without_running_lifecycle_scripts', () => {
+  assert.match(publishBlock(), /run: npm ci --ignore-scripts/);
+  assert.match(buildBlock(), /run: npm ci\n/);
 });
 
 test('the_dry_run_publish_step_sees_no_secret_and_the_real_one_uses_the_token', () => {
@@ -259,4 +304,11 @@ test('the_dist_profile_strips_and_uses_thin_lto_while_plain_release_stays_untouc
 test('the_real_packages_all_declare_one_version', () => {
   const root = fileURLToPath(new URL('../../../', import.meta.url));
   assert.equal(checkVersions(collectPackages(root)), '0.1.0');
+});
+
+test('a_rerun_of_the_release_job_uploads_to_the_release_that_exists', () => {
+  const release = releaseBlock();
+  assert.match(release, /if gh release view "\$TAG"/);
+  assert.match(release, /gh release upload "\$TAG" --clobber/);
+  assert.match(release, /else\n\s+gh release create "\$TAG"/);
 });

@@ -538,15 +538,21 @@ fn data_stats_defaults_are_empty() {
 }
 
 #[test]
-fn a_held_shared_lock_makes_the_import_see_a_running_application() {
+fn a_held_shared_lock_makes_the_import_and_export_see_a_running_application() {
     let scratch = Scratch::new("lock");
     let data = scratch.path().join("data");
-    fs::create_dir_all(&data).unwrap();
-    assert!(!super::data_lock_held(&data));
+    write_file(&data.join("a.txt"), b"original");
+    assert!(super::try_exclusive(&data).unwrap().is_some());
     let held = super::hold_running(&data).unwrap();
-    assert!(super::data_lock_held(&data));
+    assert!(super::try_exclusive(&data).unwrap().is_none());
+    let dest = scratch.path().join("out.zip");
+    let error = export_app_data(&data, "org.example.app", &dest).unwrap_err();
+    assert!(error.contains("appears to be running"), "error: {error}");
+    assert!(!dest.exists());
     drop(held);
-    assert!(!super::data_lock_held(&data));
+    assert!(super::try_exclusive(&data).unwrap().is_some());
+    export_app_data(&data, "org.example.app", &dest).unwrap();
+    assert!(dest.is_file());
 }
 
 #[test]
@@ -560,4 +566,197 @@ fn the_web_profile_stays_with_the_application_through_an_import() {
     import_never_running(&data, &dest).unwrap();
     assert_eq!(fs::read(data.join("a.txt")).unwrap(), b"original");
     assert_eq!(fs::read(data.join("servo/cookies")).unwrap(), b"kept");
+}
+
+#[test]
+fn identity_dirs_match_launch_namespace_for_packages_and_directories() {
+    use alef_core::security::{authority::Authority, consent::Identity};
+
+    let scratch = Scratch::new("identity-dirs");
+    let bases = (
+        scratch.path().join("data"),
+        scratch.path().join("config"),
+        scratch.path().join("cache"),
+    );
+    let dir_id = Identity {
+        app_id: "org.example.app".into(),
+        signer: Some("dir:/tmp/app".into()),
+    };
+    let (d, c, k) = super::identity_dirs_with_bases(&dir_id, bases.clone()).unwrap();
+    assert_eq!(d, bases.0.join("org.example.app"));
+    assert_eq!(c, bases.1.join("org.example.app"));
+    assert_eq!(k, bases.2.join("org.example.app"));
+
+    let legacy_id = Identity {
+        app_id: "org.example.app".into(),
+        signer: None,
+    };
+    let (d, _, _) = super::identity_dirs_with_bases(&legacy_id, bases.clone()).unwrap();
+    assert_eq!(d, bases.0.join("org.example.app"));
+
+    let fp_a = "a".repeat(64);
+    let pkg_a = Identity {
+        app_id: "org.example.app".into(),
+        signer: Some(format!("pkg-signed:{fp_a}")),
+    };
+    let token_a = Authority::SignedPackage {
+        fingerprint: fp_a.clone(),
+    }
+    .package_token("org.example.app")
+    .unwrap();
+    let (d, c, k) = super::identity_dirs_with_bases(&pkg_a, bases.clone()).unwrap();
+    assert_eq!(d, bases.0.join("alef-packages").join(&token_a));
+    assert_eq!(c, bases.1.join("alef-packages").join(&token_a));
+    assert_eq!(k, bases.2.join("alef-packages").join(&token_a));
+    assert_ne!(d, bases.0.join("org.example.app"));
+
+    let fp_b = "b".repeat(64);
+    let pkg_b = Identity {
+        app_id: "org.example.app".into(),
+        signer: Some(format!("pkg-signed:{fp_b}")),
+    };
+    let (d_b, _, _) = super::identity_dirs_with_bases(&pkg_b, bases.clone()).unwrap();
+    assert_ne!(d, d_b);
+
+    let digest = "c".repeat(64);
+    let unsigned = Identity {
+        app_id: "org.example.app".into(),
+        signer: Some(format!("pkg-unsigned:{digest}")),
+    };
+    let token_u = Authority::UnsignedPackage {
+        archive_digest: digest,
+    }
+    .package_token("org.example.app")
+    .unwrap();
+    let (d_u, _, _) = super::identity_dirs_with_bases(&unsigned, bases.clone()).unwrap();
+    assert_eq!(d_u, bases.0.join("alef-packages").join(&token_u));
+
+    let bad = Identity {
+        app_id: "org.example.app".into(),
+        signer: Some("pkg-signed:not-hex".into()),
+    };
+    assert!(super::identity_dirs_with_bases(&bad, bases).is_err());
+}
+
+#[test]
+fn export_rejects_unimportable_names_and_case_collisions() {
+    let valid = vec![
+        ("a/b.txt".to_owned(), PathBuf::new()),
+        ("notes.md".to_owned(), PathBuf::new()),
+    ];
+    assert!(super::check_export_paths(&valid).is_ok());
+
+    let collision = vec![
+        ("a.txt".to_owned(), PathBuf::new()),
+        ("A.txt".to_owned(), PathBuf::new()),
+    ];
+    let error = super::check_export_paths(&collision).unwrap_err();
+    assert!(error.contains("differ only in case"), "error: {error}");
+
+    for name in [MANIFEST_NAME, "ALEF-DATA.KTAV"] {
+        let error = super::check_export_paths(&[(name.to_owned(), PathBuf::new())]).unwrap_err();
+        assert!(error.contains("manifest"), "error: {error}");
+    }
+
+    for name in [
+        "a:b.txt", "a.txt.", "a.txt ", "con.txt", "a\\b.txt", "servo/x",
+    ] {
+        assert!(
+            super::check_export_paths(&[(name.to_owned(), PathBuf::new())]).is_err(),
+            "accepted {name:?}"
+        );
+    }
+
+    assert_eq!(super::MAX_FILES, 65_533);
+    assert_eq!(super::MAX_FILE, u32::MAX as u64 - 1);
+}
+
+#[test]
+fn check_path_rejects_windows_streams_trailing_dots_spaces_and_servo() {
+    for bad in [
+        "name.txt:stream",
+        "dir/a.txt:ads",
+        "a.txt.",
+        "dir/a.txt.",
+        "a.txt ",
+        "dir/b.txt ",
+        "servo/cookies",
+        "SERVO/cookies",
+        "Servo./x",
+    ] {
+        assert!(super::check_path(bad).is_err(), "accepted {bad:?}");
+    }
+    for ok in ["name.txt", "dir/sub/file-1_2.sqlite", "servo-notes/ok.txt"] {
+        assert!(super::check_path(ok).is_ok(), "rejected {ok:?}");
+    }
+}
+
+#[test]
+fn import_holds_exclusive_lock_until_it_finishes() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let scratch = Scratch::new("lock-held");
+    let data = scratch.path().join("data");
+    write_file(&data.join("a.txt"), b"original");
+    let dest = export(&data, "org.example.app", &scratch, "lock-held");
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let data_for_thread = data.clone();
+    let dest_for_thread = dest.clone();
+    let handle = std::thread::spawn(move || {
+        super::import_with(
+            &data_for_thread,
+            "org.example.app",
+            &dest_for_thread,
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                false
+            },
+        )
+    });
+
+    entered_rx.recv().unwrap();
+    assert!(super::try_exclusive(&data).unwrap().is_none());
+    let blocked = super::hold_running(&data).unwrap_err();
+    assert_eq!(blocked.kind(), std::io::ErrorKind::WouldBlock);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let wait_err = rt
+        .block_on(super::hold_running_for(
+            &data,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+        ))
+        .unwrap_err();
+    assert_eq!(wait_err.kind(), std::io::ErrorKind::WouldBlock);
+
+    release_tx.send(()).unwrap();
+    handle.join().unwrap().unwrap();
+
+    assert!(super::try_exclusive(&data).unwrap().is_some());
+    let acquired = rt
+        .block_on(super::hold_running_for(
+            &data,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+        ))
+        .unwrap();
+    drop(acquired);
+}
+
+#[test]
+fn the_total_of_an_export_stops_where_an_import_would_refuse() {
+    assert_eq!(super::within_total(0, 1), Ok(1));
+    assert_eq!(
+        super::within_total(super::MAX_TOTAL - 1, 1),
+        Ok(super::MAX_TOTAL)
+    );
+    assert!(super::within_total(super::MAX_TOTAL, 1).is_err());
+    assert!(super::within_total(1, u64::MAX).is_err());
 }

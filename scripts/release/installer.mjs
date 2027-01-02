@@ -79,15 +79,30 @@ Section "Install"
   File /oname=alef.cmd bin\\alef.cmd
   SetOutPath "$INSTDIR"
   ; User PATH (HKCU), only once.
+  ClearErrors
   ReadRegStr $R0 HKCU "Environment" "Path"
+  IfErrors path_skipped 0
   StrCpy $R1 "$LOCALAPPDATA\\alef\\bin"
   \${StrStr} $R2 "$R0" "$R1"
   StrCmp $R2 "" 0 path_done
+  StrLen $R3 "$R0"
+  IntCmp $R3 1023 path_skipped path_within_limit path_skipped
+path_within_limit:
   StrCmp $R0 "" 0 path_append
   WriteRegExpandStr HKCU "Environment" "Path" "$R1"
   Goto path_done
 path_append:
+  StrLen $R4 "$R1"
+  IntOp $R4 $R3 + $R4
+  IntOp $R4 $R4 + 1
+  IntCmp $R4 1024 path_skipped path_append_ok path_skipped
+path_append_ok:
   WriteRegExpandStr HKCU "Environment" "Path" "$R0;$R1"
+  Goto path_done
+path_skipped:
+  DetailPrint "Alef: user PATH is too long or unreadable; skipping."
+  MessageBox MB_ICONEXCLAMATION|MB_OK "Alef: the user PATH was not changed (it is too long or unreadable). Add $LOCALAPPDATA\\alef\\bin to PATH manually." /SD IDOK
+  Goto path_done
 path_done:
   ; .alef file association (per-user), version-independent command.
   WriteRegStr HKCU "Software\\Classes\\.alef" "" "Alef.Package"
@@ -105,7 +120,7 @@ path_done:
   WriteRegDWORD HKCU "${arp}" "NoRepair" 1
   WriteUninstaller "uninstall.exe"
   ; Broadcast so new processes pick up the changed PATH.
-  SendMessage 0xFFFF 0x001A 0 "STR:Environment"
+  SendMessage 0xFFFF 0x001A 0 "STR:Environment" /TIMEOUT=2000
 SectionEnd
 
 ; Optional, unchecked by default: keep spare runtime processes (broker autostart at login)
@@ -158,12 +173,22 @@ find_done:
   RMDir "$LOCALAPPDATA\\alef\\runtimes"
   Delete "$LOCALAPPDATA\\alef\\bin\\alef.cmd"
   RMDir "$LOCALAPPDATA\\alef\\bin"
+  ClearErrors
   ReadRegStr $R2 HKCU "Environment" "Path"
+  IfErrors un_path_skipped 0
+  StrLen $R5 "$R2"
+  IntCmp $R5 1023 un_path_skipped un_path_checked un_path_skipped
+un_path_checked:
   \${UnStrRep} $R3 "$R2" ";$LOCALAPPDATA\\alef\\bin" ""
   \${UnStrRep} $R3 "$R3" "$LOCALAPPDATA\\alef\\bin;" ""
   \${UnStrRep} $R3 "$R3" "$LOCALAPPDATA\\alef\\bin" ""
   WriteRegExpandStr HKCU "Environment" "Path" "$R3"
-  SendMessage 0xFFFF 0x001A 0 "STR:Environment"
+  SendMessage 0xFFFF 0x001A 0 "STR:Environment" /TIMEOUT=2000
+  Goto un_path_done
+un_path_skipped:
+  DetailPrint "Alef: user PATH is too long or unreadable; skipping."
+  MessageBox MB_ICONEXCLAMATION|MB_OK "Alef: the user PATH was not changed (it is too long or unreadable). Remove $LOCALAPPDATA\\alef\\bin from PATH manually." /SD IDOK
+un_path_done:
   DeleteRegKey HKCU "Software\\Classes\\Alef.Package\\shell\\open\\command"
   DeleteRegKey HKCU "Software\\Classes\\Alef.Package\\shell\\open"
   DeleteRegKey HKCU "Software\\Classes\\Alef.Package\\shell"

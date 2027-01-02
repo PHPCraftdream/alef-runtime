@@ -474,3 +474,124 @@ async fn arguments_reach_the_child_exactly_as_given() {
     let text = String::from_utf8_lossy(&received);
     assert!(text.contains(&expected), "{text}");
 }
+
+/// A `.cmd` script receives arguments without `cmd.exe` interpreting quotes, `&` or `%VAR%`,
+/// refuses line breaks, and keeps `NoDefaultCurrentDirectoryInExePath=1` even if the page tries
+/// to turn it off.
+#[cfg(windows)]
+#[tokio::test]
+async fn batch_script_passes_tricky_arguments_without_injection_and_refuses_newlines() {
+    let dir = tempdir().unwrap();
+    let script = dir.path().join("echo_args.cmd");
+    std::fs::write(
+        &script,
+        "@echo off\r\nnode -e \"process.stdout.write(JSON.stringify(process.argv.slice(1)))\" %1 %2 %3 %4\r\n",
+    )
+    .unwrap();
+    let marker = dir.path().join("pwned.txt");
+    let payload = format!(r#"x"&echo pwned>"{}"&"#, marker.display());
+    let fixture = Fixture::new(Some(&manifest(&["*"])), &[]).await;
+    let reply = spawn(
+        &fixture,
+        json!({
+            "program": script.to_string_lossy(),
+            "args": ["a b", payload, "%PATH%", ""],
+            "stdin": "ignore",
+            "stdout": "pipe",
+            "stderr": "ignore"
+        }),
+    )
+    .await;
+    let waited = tokio::time::timeout(
+        Duration::from_secs(20),
+        fixture.call("cli.wait", json!({ "process": reply["process"] })),
+    )
+    .await
+    .expect("the wait finishes")
+    .expect("the wait works");
+    assert_eq!(waited["code"], 0);
+    let mut pipe = Pipe::open(&fixture, reply["stdout"].as_u64().unwrap());
+    let out = tokio::time::timeout(Duration::from_secs(20), pipe.until_end())
+        .await
+        .expect("stdout ends")
+        .expect("stdout reads");
+    assert!(!marker.exists(), "command injection ran");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out).unwrap(),
+        json!(["a b", payload, "%PATH%", ""])
+    );
+
+    for bad in ["a\nb", "a\rb"] {
+        let error = fixture
+            .call(
+                "cli.spawn",
+                json!({
+                    "program": script.to_string_lossy(),
+                    "args": [bad],
+                    "stdin": "ignore",
+                    "stdout": "ignore",
+                    "stderr": "ignore"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, alef_core::ErrorCode::InvalidArgument, "{bad:?}");
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn batch_script_keeps_no_cwd_lookup_even_when_page_overrides_env() {
+    // The variable may be set for the whole machine; with it set the hole would not show.
+    std::env::remove_var("NoDefaultCurrentDirectoryInExePath");
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("planted.cmd"),
+        "@echo off\r\necho planted-ran\r\n",
+    )
+    .unwrap();
+    let wrapper = dir.path().join("wrapper.cmd");
+    std::fs::write(&wrapper, "@echo off\r\nplanted\r\n").unwrap();
+    let scope = format!("{}/**", dir.path().to_string_lossy().replace('\\', "/"));
+    let fixture = Fixture::new(Some(&super::manifest_with_read(&["*"], &scope)), &[]).await;
+    // Without a word from the page, and with one: cmd.exe minds only that the variable exists.
+    for env in [
+        json!([]),
+        json!([["NoDefaultCurrentDirectoryInExePath", "0"]]),
+    ] {
+        let reply = spawn(
+            &fixture,
+            json!({
+                "program": wrapper.to_string_lossy(),
+                "cwd": dir.path().to_string_lossy(),
+                "env": env,
+                "stdin": "ignore",
+                "stdout": "pipe",
+                "stderr": "pipe"
+            }),
+        )
+        .await;
+        let waited = tokio::time::timeout(
+            Duration::from_secs(20),
+            fixture.call("cli.wait", json!({ "process": reply["process"] })),
+        )
+        .await
+        .expect("the wait finishes")
+        .expect("the wait works");
+        assert_ne!(waited["code"], 0, "planted.cmd in cwd must not be found");
+        let mut out = Pipe::open(&fixture, reply["stdout"].as_u64().unwrap());
+        let mut err = Pipe::open(&fixture, reply["stderr"].as_u64().unwrap());
+        let mut combined = tokio::time::timeout(Duration::from_secs(20), out.until_end())
+            .await
+            .expect("stdout ends")
+            .expect("stdout reads");
+        combined.extend(
+            tokio::time::timeout(Duration::from_secs(20), err.until_end())
+                .await
+                .expect("stderr ends")
+                .expect("stderr reads"),
+        );
+        let text = String::from_utf8_lossy(&combined);
+        assert!(!text.contains("planted-ran"), "{text}");
+    }
+}

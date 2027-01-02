@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Authorization for capabilities delegated to AI builtins.
 use super::{super::manifest::AiPermissions, *};
+use crate::security::scope::path::network_share;
 
 #[derive(Debug, Clone)]
 pub(super) struct BuiltinScope {
@@ -12,6 +13,7 @@ pub(super) struct BuiltinScope {
 pub(super) fn parse(
     ai: Option<&AiPermissions>,
     vars: &PathVars,
+    home: Option<&[String]>,
 ) -> Result<Vec<BuiltinScope>, AlefError> {
     ai.into_iter()
         .flat_map(|ai| &ai.builtin)
@@ -25,10 +27,16 @@ pub(super) fn parse(
             if raw.starts_with("$DISKS") {
                 return Err(invalid("$DISKS is not given to AI builtins"));
             }
+            let pattern = super::path_pattern(raw, vars)?;
+            if pattern.widened_to_root_or_home(home, &parts(&vars.home)) {
+                return Err(invalid(format!(
+                    "path scope resolves to a disk root or home directory: {raw}"
+                )));
+            }
             Ok(BuiltinScope {
                 name: name.clone(),
                 raw: raw.clone(),
-                pattern: super::path_pattern(raw, vars)?,
+                pattern,
             })
         })
         .collect()
@@ -95,6 +103,19 @@ pub(super) fn authorize_path(
     target: &str,
 ) -> Result<Authorized, AlefError> {
     let permission = format!("ai.builtin.{name}");
+    if let Some(share) = network_share(Path::new(target)) {
+        let allowed = set.builtin.iter().any(|entry| {
+            entry.name == name
+                && entry.pattern.reaches_network(&share)
+                && set
+                    .decided_by_user()
+                    .decision(&Right::scoped(&permission, &entry.raw))
+                    != Decision::Deny
+        });
+        if !allowed {
+            return Err(refusal_builtin(name));
+        }
+    }
     let resolved = canonical(Path::new(target)).ok_or_else(|| refusal_builtin(name))?;
     let components = parts(&resolved);
     if set.is_protected(&resolved, &components) {
