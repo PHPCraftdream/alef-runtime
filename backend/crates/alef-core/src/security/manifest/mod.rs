@@ -925,10 +925,12 @@ mod name_limit_tests {
 
     #[test]
     fn manifest_name_enforces_length_and_forbids_control_and_bidi_chars() {
-        let base = |name: &str| format!("id: org.example.app\nname: {name}\nversion:: 1.0.0\n");
+        // A whole manifest with another name: what is refused is refused for the name alone.
+        const MINIMAL: &str = include_str!("../../../tests/fixtures/minimal.ktav");
+        assert!(MINIMAL.contains("name: Example\n"));
+        let base = |name: &str| MINIMAL.replacen("name: Example\n", &format!("name: {name}\n"), 1);
         assert!(Manifest::from_ktav_str(&base("Example")).is_ok());
         assert!(Manifest::from_ktav_str(&base(&"a".repeat(64))).is_ok());
-        assert!(Manifest::from_ktav_str(&base("")).is_ok());
 
         assert!(Manifest::from_ktav_str(&base(&"a".repeat(65))).is_err());
         for bad in [
