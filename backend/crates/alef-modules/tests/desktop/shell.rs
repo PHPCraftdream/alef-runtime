@@ -509,3 +509,87 @@ fn the_system_trash_takes_a_file_and_a_folder() {
     assert!(!file.exists(), "the file left its place");
     assert!(!folder.exists(), "the folder left its place");
 }
+
+#[cfg(any(unix, windows))]
+fn directory_link(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("a directory symlink");
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("cmd mklink /J must be available on Windows");
+        assert!(made.success(), "a junction could not be made");
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn trashing_a_link_sends_the_link_and_not_what_it_leads_to() {
+    let fixture = Fixture::new(Some(&open_manifest(true, true)), &[]).await;
+    let directory = workdir(&fixture);
+    let archive = directory.path().join("archive");
+    fs::create_dir(&archive).unwrap();
+    fs::write(archive.join("kept.txt"), "k").unwrap();
+    let link = directory.path().join("old");
+    directory_link(&link, &archive);
+    fixture
+        .call("shell.trash", json!({ "path": link.to_string_lossy() }))
+        .await
+        .expect("trash the link");
+    let entry = Path::new(&text(directory.path())).join("old");
+    let entry = entry.to_string_lossy().into_owned();
+    assert_ne!(entry, text(&archive));
+    assert_eq!(
+        asked(&fixture),
+        [ShellRequest {
+            operation: "trash",
+            target: entry
+        }],
+        "the desktop gets the link, not the folder it leads to"
+    );
+    fixture
+        .call("shell.trash", json!({ "path": archive.to_string_lossy() }))
+        .await
+        .expect("trashing the folder itself still works");
+    assert_eq!(
+        asked(&fixture).last().unwrap().target,
+        text(&archive),
+        "a plain path reaches the desktop as before"
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn trashing_a_dangling_link_sends_the_link() {
+    let fixture = Fixture::new(Some(&open_manifest(true, true)), &[]).await;
+    let directory = workdir(&fixture);
+    let gone = directory.path().join("gone");
+    fs::create_dir(&gone).unwrap();
+    let link = directory.path().join("broken");
+    directory_link(&link, &gone);
+    fs::remove_dir(&gone).unwrap();
+    assert!(
+        fs::symlink_metadata(&link).is_ok(),
+        "the dangling link is still an entry"
+    );
+    fixture
+        .call("shell.trash", json!({ "path": link.to_string_lossy() }))
+        .await
+        .expect("a dangling link exists as an entry");
+    assert_eq!(
+        asked(&fixture),
+        [ShellRequest {
+            operation: "trash",
+            target: Path::new(&text(directory.path()))
+                .join("broken")
+                .to_string_lossy()
+                .into_owned()
+        }]
+    );
+}

@@ -60,6 +60,15 @@ impl Grants {
             .iter()
             .any(|grant| grant.allows(candidate))
     }
+
+    /// Whether any read or write grant names the Windows network share `share` (`\\server\share`).
+    pub(crate) fn reaches_share(&self, write: bool, share: &str) -> bool {
+        let list = if write { &self.write } else { &self.read };
+        list.read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|grant| grant.parts.first().is_some_and(|first| same(first, share)))
+    }
 }
 
 fn add(list: &RwLock<Vec<Grant>>, path: &Path) -> Result<(), AlefError> {

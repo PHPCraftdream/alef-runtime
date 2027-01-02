@@ -315,12 +315,12 @@ async function freePort() {
     server.listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => resolve(port)); });
   });
 }
-async function devProject(dir, port, { devUrlPort, dieAfterMs } = {}) {
+async function devProject(dir, port, { devUrlPort, dieAfterMs, status = 200 } = {}) {
   const exit = dieAfterMs === undefined ? '' : `setTimeout(() => process.exit(3), ${dieAfterMs});\n`;
   await writeFile(path.join(dir, 'fake-dev.mjs'),
     `import http from 'node:http';import{appendFile,writeFile} from 'node:fs/promises';\n` +
     `await writeFile(${JSON.stringify(path.join(dir, 'dev-pid.txt'))},String(process.pid));\n` +
-    `http.createServer((q,s)=>{appendFile(${JSON.stringify(path.join(dir, 'dev-log.txt'))},'hit\\n').catch(()=>{});s.end('ok');})` +
+    `http.createServer((q,s)=>{appendFile(${JSON.stringify(path.join(dir, 'dev-log.txt'))},'hit\\n').catch(()=>{});s.statusCode=${status};s.end('ok');})` +
     `.listen(${port},'127.0.0.1');\n${exit}`);
   await writeFile(path.join(dir, 'package.json'), JSON.stringify({ 'alef-runtime': {
     dev: `"${process.execPath}" fake-dev.mjs`, devUrl: `http://127.0.0.1:${devUrlPort ?? port}`,
@@ -358,6 +358,14 @@ async function runtimeShim(root) {
     `  const last = args.indexOf(process.env.FAKE_RUNTIME_ASSERT_LAST);
 ` +
     `  if (last !== -1 && (separator === -1 || separator > last)) process.exit(9);
+` +
+    `}
+` +
+    `if (process.env.FAKE_RUNTIME_SIGNAL) {
+` +
+    `  process.kill(process.pid, process.env.FAKE_RUNTIME_SIGNAL);
+` +
+    `  await new Promise(resolve => setTimeout(resolve, 5000));
 ` +
     `}
 ` +
@@ -423,6 +431,37 @@ test('dev resolves the runtime exit code and kills the dev server when the runti
   finally { delete process.env.FAKE_RUNTIME_EXIT; }
   await assertDead(await devPid(dir));
   assert.deepEqual(ownedPids(), []);
+}));
+
+test('dev refuses a url something else already listens on', bounded, () => scratch(async ({ dir }) => {
+  const port = await freePort();
+  await devProject(dir, port);
+  const foreign = net.createServer(socket => socket.destroy());
+  await new Promise(resolve => foreign.listen(port, '127.0.0.1', resolve));
+  try {
+    await assert.rejects(dev(dir, { alefBin: 'never-run', devStdio: 'ignore' }), /already listens/);
+  } finally { await new Promise(resolve => foreign.close(resolve)); }
+  await assert.rejects(readFile(path.join(dir, 'dev-pid.txt')), /ENOENT/);
+  assert.deepEqual(ownedPids(), []);
+}));
+
+test('dev does not take an error page for a ready server', bounded, () => scratch(async ({ dir, root }) => {
+  const port = await freePort();
+  await devProject(dir, port, { status: 404 });
+  const { shim } = await runtimeShim(root);
+  await assert.rejects(dev(dir, { alefBin: shim, devStdio: 'ignore', readyTimeoutMs: 1500 }), /not ready within 1500 ms/);
+  await assertDead(await devPid(dir));
+  assert.deepEqual(ownedPids(), []);
+}));
+
+test('dev reports a runtime killed by a signal as a failure', { ...bounded, skip: process.platform === 'win32' }, () => scratch(async ({ dir, root }) => {
+  const port = await freePort();
+  await devProject(dir, port);
+  const { shim } = await runtimeShim(root);
+  process.env.FAKE_RUNTIME_SIGNAL = 'SIGKILL';
+  try { assert.deepEqual(await dev(dir, { alefBin: shim, devStdio: 'ignore' }), { code: 137 }); }
+  finally { delete process.env.FAKE_RUNTIME_SIGNAL; }
+  await assertDead(await devPid(dir));
 }));
 
 test('dev kills the runtime and reports the reason when the dev server dies first', bounded, () => scratch(async ({ dir, root }) => {

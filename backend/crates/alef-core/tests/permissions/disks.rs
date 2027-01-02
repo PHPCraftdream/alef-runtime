@@ -200,3 +200,94 @@ fn starting_programs_is_a_red_right_of_its_own() {
         assert_eq!(checked.is_ok(), asked);
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn unc_path_without_matching_scope_is_denied_immediately_and_disks_stays_allowed() {
+    let root = tempfile::tempdir().unwrap();
+    let target = r"\\alef-nonexistent-host-334.invalid\share\secret.txt";
+    let verbatim_unc = r"\\?\UNC\alef-nonexistent-host-334.invalid\share\secret.txt";
+
+    // Closed manifest (no fs scopes): denied immediately without network I/O.
+    let closed = set(root.path(), json!({"fs": {"read": [], "write": []}}));
+    // Local-only scope: also denied immediately without network I/O.
+    let local_only = set(
+        root.path(),
+        json!({"fs": {"read": [format!("{}/**", root.path().display())], "write": []}}),
+    );
+    // $DISKS/** explicitly denied by user: also denied without network I/O.
+    let disks_denied = disks(root.path()).with_consent(consent(&[(
+        Right::scoped("fs.read", DISKS),
+        Decision::Deny,
+    )]));
+
+    for set in [&closed, &local_only, &disks_denied] {
+        for path in [target, verbatim_unc] {
+            for permission in [Permission::FsRead, Permission::FsWrite] {
+                let error = set
+                    .check(permission, Some(path), &Grants::new())
+                    .expect_err("UNC path must be denied");
+                assert_eq!(error.code, ErrorCode::PermissionDenied, "{path:?}");
+            }
+        }
+    }
+
+    // AI builtin with local-only scope also denies UNC immediately without network I/O.
+    let builtin = set(
+        root.path(),
+        json!({
+            "ai": {
+                "roles": [],
+                "tools": [],
+                "builtin": [{
+                    "name": "fs.read",
+                    "scopes": [format!("{}/allowed/**", root.path().display())]
+                }]
+            }
+        }),
+    );
+    let error = builtin
+        .authorize_ai_builtin_path("fs.read", target)
+        .expect_err("builtin UNC path must be denied");
+    assert_eq!(error.code, ErrorCode::PermissionDenied);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_short_name_for_dot_rush_is_denied_for_entry_ops() {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetShortPathNameW(long: *const u16, short: *mut u16, length: u32) -> u32;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dot_rush = root.path().join(".rush");
+    fs::create_dir_all(&dot_rush).unwrap();
+    fs::write(dot_rush.join("rush.db"), b"secret").unwrap();
+    let wide: Vec<u16> = dot_rush.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buf = [0u16; 32768];
+    // SAFETY: NUL-terminated input and writable output buffer with supplied length.
+    let len =
+        unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    assert!(len > 0 && len < buf.len());
+    let full = String::from_utf16(&buf[..len]).unwrap();
+    let short = full.rsplit('\\').next().unwrap();
+    if short == ".rush" {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "8.3 short names must be available on the CI volume"
+        );
+        return;
+    }
+    let set = disks(root.path());
+    let target = root.path().join(short);
+    let error = set
+        .authorize_at(
+            Permission::FsWrite,
+            target.to_str(),
+            &Grants::new(),
+            Reach::Entry,
+        )
+        .expect_err("short name for .rush must be denied");
+    assert_eq!(error.code, ErrorCode::PermissionDenied);
+}

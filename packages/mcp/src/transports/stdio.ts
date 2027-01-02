@@ -20,30 +20,39 @@ export function stdio(streams: Streams, maxBytes = 1024 * 1024): Transport {
       if (started) throw new Error('stdio was started already.');
       started = true;
       void (async () => {
-        let pending = new Uint8Array(0);
+        // One growing buffer: each chunk is copied and scanned once, however long the line is.
+        let buffer = new Uint8Array(4096);
+        let length = 0;
         try {
           for (;;) {
             const { done, value } = await reader.read();
             if (done) {
-              if (pending.length) throw new Error('stdio ended with an incomplete message.');
+              if (length) throw new Error('stdio ended with an incomplete message.');
               end(); break;
             }
-            const joined = new Uint8Array(pending.length + value.length);
-            joined.set(pending); joined.set(value, pending.length);
+            if (length + value.length > buffer.length) {
+              const grown = new Uint8Array(Math.max(buffer.length * 2, length + value.length));
+              grown.set(buffer.subarray(0, length));
+              buffer = grown;
+            }
+            buffer.set(value, length);
+            let scanned = length;
+            length += value.length;
+            const filled = buffer.subarray(0, length);
             let start = 0;
-            for (let index = 0; index < joined.length; index++) {
-              if (joined[index] !== 10) continue;
+            for (let index = filled.indexOf(10, scanned); index >= 0; index = filled.indexOf(10, scanned)) {
               if (index - start > maxBytes) throw new Error('stdio message is too large.');
-              const text = new TextDecoder('utf-8', { fatal: true }).decode(joined.subarray(start, index)).replace(/\r$/, '');
+              const text = new TextDecoder('utf-8', { fatal: true }).decode(filled.subarray(start, index)).replace(/\r$/, '');
               start = index + 1;
+              scanned = start;
               if (!text.trim()) continue;
               try { receive(JSON.parse(text)); } catch (error) {
                 if (!(error instanceof SyntaxError)) throw error;
                 await writer.write(encoder.encode(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error.' } })}\n`));
               }
             }
-            pending = joined.slice(start);
-            if (pending.length > maxBytes) throw new Error('stdio message is too large.');
+            if (start) { buffer.copyWithin(0, start, length); length -= start; }
+            if (length > maxBytes) throw new Error('stdio message is too large.');
           }
         } catch (error) { if (!closed) end(error); }
         finally { reader.releaseLock(); }

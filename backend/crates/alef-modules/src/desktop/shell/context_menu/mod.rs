@@ -30,12 +30,16 @@ use super::{existing, ShellBackend};
 use alef_core::{
     ids::ResourceId,
     registry::{command::Reply, dispatch::Registry},
-    security::{consent::Decision, permissions::Permission},
+    security::{
+        consent::Decision,
+        permissions::{Permission, Reach},
+    },
     AlefError, ErrorCode,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    fs,
     future::Future,
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -84,6 +88,7 @@ enum Backend {
 struct State {
     closed: bool,
     substituted: bool,
+    entries: Vec<PathBuf>,
     paths: Vec<PathBuf>,
     originals: Vec<String>,
     items: Vec<ContextMenuItem>,
@@ -119,31 +124,58 @@ fn denied() -> AlefError {
 fn authorized(
     ctx: &alef_core::registry::context::CallContext,
     paths: &[String],
-) -> Result<(Vec<PathBuf>, bool), AlefError> {
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>, bool), AlefError> {
     let mut substituted =
         ctx.permissions
             .check(Permission::ShellContextMenu, None, &ctx.grants())?
             == Decision::Substitute;
-    let mut canonical = Vec::with_capacity(paths.len());
+    let mut entries = Vec::with_capacity(paths.len());
+    let mut targets = Vec::with_capacity(paths.len());
     for path in paths {
-        let (resolved, decision) =
-            ctx.permissions
-                .authorize(Permission::FsRead, Some(path), &ctx.grants())?;
-        if decision == Decision::Substitute {
+        let entry = ctx.permissions.authorize_at(
+            Permission::FsRead,
+            Some(path),
+            &ctx.grants(),
+            Reach::Entry,
+        )?;
+        let entry_path = entry.path;
+        if entry.decision == Decision::Substitute {
             substituted = true;
-        } else {
-            existing(&resolved)?;
         }
-        canonical.push(resolved);
+        entries.push(entry_path.clone());
+        let target = match ctx
+            .permissions
+            .authorize(Permission::FsRead, Some(path), &ctx.grants())
+        {
+            Ok((resolved, decision)) => {
+                if decision == Decision::Substitute {
+                    substituted = true;
+                }
+                if decision != Decision::Substitute {
+                    existing(&resolved)?;
+                }
+                resolved
+            }
+            Err(_)
+                if fs::symlink_metadata(&entry_path).is_ok()
+                    && matches!(fs::metadata(&entry_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                // A dangling link has no reachable target, yet it still exists as an entry.
+                existing(&entry_path)?;
+                entry_path
+            }
+            Err(err) => return Err(err),
+        };
+        targets.push(target);
     }
-    if canonical.is_empty() {
+    if entries.is_empty() {
         return Err(AlefError::new(
             ErrorCode::InvalidArgument,
             "context menu requires at least one path",
         ));
     }
-    rules::same_parent(&canonical)?;
-    Ok((canonical, substituted))
+    rules::same_parent(&entries)?;
+    Ok((entries, targets, substituted))
 }
 
 type MenuOpener = Arc<
@@ -264,6 +296,17 @@ fn invocation_closed() -> AlefError {
         "session closed during context menu invocation",
     )
 }
+#[cfg(any(windows, test))]
+fn is_delete_verb(verb: Option<&str>) -> bool {
+    verb.is_some_and(|v| {
+        v.eq_ignore_ascii_case("delete")
+            || v.eq_ignore_ascii_case("deleteall")
+            || v.eq_ignore_ascii_case("trash")
+            || v.eq_ignore_ascii_case("recycle")
+            || v.eq_ignore_ascii_case("cut")
+            || v.eq_ignore_ascii_case("movetotrash")
+    })
+}
 fn invoke_state(
     state: Arc<Mutex<State>>,
     id: String,
@@ -291,8 +334,24 @@ fn invoke_state(
     }
     let spec = rules::parse_id(&id)?;
     validate_item(&s.items, &id)?;
+    let entries = s.entries.clone();
     let paths = s.paths.clone();
-    authorized_from(&permissions, &grants, &paths, false)?;
+    // Removing acts on the entries, so a dangling link needs no target; the rest act on the targets.
+    let removes = match &spec {
+        rules::InvokeSpec::Fallback("trash") => true,
+        #[cfg(windows)]
+        rules::InvokeSpec::WindowsOffset(offset) => matches!(&s.backend,
+            Some(Backend::Windows(menu)) if is_delete_verb(menu.verb(*offset).as_deref())),
+        _ => false,
+    };
+    if removes {
+        authorized_from(&permissions, &grants, &entries, true, Reach::Entry)?;
+        for entry in &entries {
+            permissions.check_tree(Permission::FsWrite, entry)?;
+        }
+    } else {
+        authorized_from(&permissions, &grants, &paths, false, Reach::Through)?;
+    }
     let check_paths = paths
         .iter()
         .cloned()
@@ -323,10 +382,7 @@ fn invoke_state(
                 paths.iter().try_for_each(|p| shell.open_path(p))
             }
             rules::InvokeSpec::Fallback("reveal") => shell.show_in_folder(&paths[0]),
-            rules::InvokeSpec::Fallback("trash") => {
-                authorized_from(&permissions, &grants, &paths, true)?;
-                paths.iter().try_for_each(|p| shell.trash(p))
-            }
+            rules::InvokeSpec::Fallback("trash") => entries.iter().try_for_each(|p| shell.trash(p)),
             rules::InvokeSpec::OpenWith(app) => {
                 rules::verb_refused("open-with", &check_paths, false)?;
                 paths.iter().try_for_each(|p| catalog::launch_with(p, &app))
@@ -343,10 +399,11 @@ fn authorized_from(
     g: &alef_core::security::permissions::Grants,
     paths: &[PathBuf],
     write: bool,
+    reach: Reach,
 ) -> Result<(), AlefError> {
     p.check(Permission::ShellContextMenu, None, g)?;
     for path in paths {
-        let (rechecked, d) = p.authorize(
+        let rechecked = p.authorize_at(
             if write {
                 Permission::FsWrite
             } else {
@@ -354,11 +411,12 @@ fn authorized_from(
             },
             Some(&path.to_string_lossy()),
             g,
+            reach,
         )?;
-        if rechecked != *path {
+        if rechecked.path != *path {
             return Err(denied());
         }
-        if d != Decision::Allow {
+        if rechecked.decision != Decision::Allow {
             return Err(denied());
         }
         existing(path)?;
@@ -408,6 +466,7 @@ fn register_with(
                     let state = Arc::new(Mutex::new(State {
                         closed: false,
                         substituted: false,
+                        entries: Vec::new(),
                         paths: Vec::new(),
                         originals: Vec::new(),
                         items: Vec::new(),
@@ -420,7 +479,7 @@ fn register_with(
                     // This transaction survives caller cancellation; on success the resource remains session-owned.
                     let result = async {
                         let ctx2 = ctx.clone();
-                        let (canonical, substituted) = permission_executor
+                        let (entries, canonical, substituted) = permission_executor
                             .submit(move || authorized(&ctx2, &paths))?
                             .result()
                             .await??;
@@ -443,7 +502,7 @@ fn register_with(
                                 let (items, backend) = if substituted {
                                     (Vec::new(), None)
                                 } else {
-                                    opener(&canonical, shell, extended)?
+                                    opener(&entries, shell, extended)?
                                 };
                                 let mut state =
                                     work_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -455,6 +514,7 @@ fn register_with(
                                         "menu closed during creation",
                                     ));
                                 }
+                                state.entries = entries;
                                 state.paths = canonical;
                                 state.originals = originals;
                                 state.items = items.clone();
