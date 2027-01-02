@@ -48,6 +48,19 @@ fn unbase64(what: &str, text: &str) -> Result<Vec<u8>, AlefError> {
         .map_err(|_| invalid(&format!("{what} is base64")))
 }
 
+/// Runs one of the heavy computations. The computation holds the turn itself: a request that is
+/// cancelled does not free it while the work goes on.
+async fn heavy<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, AlefError> + Send + 'static,
+) -> Result<T, AlefError> {
+    let turn = HEAVY.acquire().await;
+    blocking(move || {
+        let _turn = turn;
+        work()
+    })
+    .await
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, AlefError> + Send + 'static,
 ) -> Result<T, AlefError> {
@@ -407,9 +420,8 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), AlefError> {
             let iterations = pbkdf2_iterations(args.iterations)?;
             let salt = unbase64("the salt", &args.salt)?;
             let password = body(&ctx);
-            let _turn = HEAVY.acquire().await;
             bytes(
-                blocking(move || {
+                heavy(move || {
                     let mut out = vec![0; length];
                     pbkdf2::derive(hash.pbkdf2(), iterations, &salt, &password, &mut out);
                     Ok(out)
@@ -427,9 +439,8 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), AlefError> {
                 return Err(invalid("the salt of Argon2id is at least 8 bytes"));
             }
             let password = body(&ctx);
-            let _turn = HEAVY.acquire().await;
             bytes(
-                blocking(move || {
+                heavy(move || {
                     let mut out = vec![0; length];
                     argon2::Argon2::new(
                         argon2::Algorithm::Argon2id,
@@ -450,9 +461,8 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), AlefError> {
             let (params, length) = scrypt_setup(&args)?;
             let salt = unbase64("the salt", &args.salt)?;
             let password = body(&ctx);
-            let _turn = HEAVY.acquire().await;
             bytes(
-                blocking(move || {
+                heavy(move || {
                     let mut out = vec![0; length];
                     scrypt::scrypt(&password, &salt, &params, &mut out)
                         .map_err(|_| invalid("scrypt cannot hash with these arguments"))?;
@@ -666,5 +676,30 @@ mod tests {
         assert!(at(10, 8, 1, 1).is_ok());
         assert!(at(10, 8, 1, 1024).is_ok());
         refused(at(10, 8, 1, 1025), "a hash of 1025 bytes");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_hash_keeps_its_turn_until_the_work_ends() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let job = tokio::spawn(super::heavy(move || {
+            started_tx.send(()).expect("the test listens");
+            let _ = release_rx.recv();
+            Ok(())
+        }));
+        tokio::task::spawn_blocking(move || started_rx.recv().expect("the work starts"))
+            .await
+            .expect("join");
+        job.abort();
+        let _ = job.await;
+        assert!(
+            super::HEAVY.available_permits() < 2,
+            "the work still runs, so its turn is taken"
+        );
+        release_tx.send(()).expect("the work waits");
+        let _both = super::HEAVY
+            .acquire_many(2)
+            .await
+            .expect("the turn comes back");
     }
 }

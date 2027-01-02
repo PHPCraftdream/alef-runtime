@@ -20,6 +20,7 @@ use windows as native;
 
 pub use files::{FileList, FileOperation, MAX_GRANTED};
 
+use std::num::NonZeroUsize;
 use std::{
     fmt::Debug,
     io::Cursor,
@@ -29,6 +30,7 @@ use std::{
 use alef_core::{
     registry::{command::Reply, context::CallContext, dispatch::Registry},
     security::{consent::Decision, permissions::Permission},
+    session::executor::BlockingExecutor,
     AlefError, ErrorCode,
 };
 use bytes::Bytes;
@@ -36,6 +38,8 @@ use image::{ExtendedColorType, ImageEncoder, ImageFormat, Limits};
 
 /// The largest image the clipboard takes: 8192 by 8192 pixels, 256 MiB decoded.
 const MAX_SIDE: u32 = 8192;
+/// How many pictures are packed or unpacked at once: one of the largest takes 256 MiB unpacked.
+const IMAGE_JOBS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 const MAX_DECODED: u64 = 256 * 1024 * 1024;
 
 /// A picture of 8-bit RGBA pixels, row after row.
@@ -261,6 +265,14 @@ pub(crate) fn encode_png(image: &Image) -> Result<Vec<u8>, AlefError> {
     Ok(png)
 }
 
+/// The PNG of a picture of the clipboard; one larger than what can be written is refused.
+fn packed(image: &Image) -> Result<Vec<u8>, AlefError> {
+    if image.width > MAX_SIDE || image.height > MAX_SIDE {
+        return Err(too_big());
+    }
+    encode_png(image)
+}
+
 /// The picture of a PNG; a PNG that would decode to more than the limits is refused unread.
 pub(crate) fn decode_png(png: &[u8]) -> Result<Image, AlefError> {
     let mut limits = Limits::default();
@@ -379,16 +391,29 @@ pub(crate) fn register(
                 Ok(Reply::Json(serde_json::Value::Null))
             }
         })?;
+    // Pictures are worked on off the threads of the commands; a third one at a time is refused.
+    let images = Arc::new(BlockingExecutor::new(IMAGE_JOBS));
     let this = pair.clone();
+    let jobs = images.clone();
     registry
         .command::<()>("clipboard.readImage")?
         .permission(Permission::ClipboardRead, |_| None)
         .substitutes()
         .handler(move |ctx, ()| {
             let backend = this.pick(&ctx);
+            let jobs = jobs.clone();
             async move {
-                match blocking(&backend, |b| b.read_image()).await? {
-                    Some(image) => Ok(Reply::Bytes(Bytes::from(encode_png(&image)?))),
+                let png = jobs
+                    .submit(move || {
+                        backend
+                            .read_image()?
+                            .map(|image| packed(&image))
+                            .transpose()
+                    })?
+                    .result()
+                    .await??;
+                match png {
+                    Some(png) => Ok(Reply::Bytes(Bytes::from(png))),
                     None => Ok(Reply::Json(serde_json::Value::Null)),
                 }
             }
@@ -398,13 +423,16 @@ pub(crate) fn register(
         .command::<()>("clipboard.writeImage")?
         .handler(move |ctx, ()| {
             let backend = pair.pick(&ctx);
+            let images = images.clone();
             async move {
                 let png = ctx
                     .body()
                     .ok_or_else(|| refuse("clipboard.writeImage needs the PNG as the body"))?
                     .clone();
-                let image = decode_png(&png)?;
-                blocking(&backend, move |b| b.write_image(image)).await?;
+                images
+                    .submit(move || backend.write_image(decode_png(&png)?))?
+                    .result()
+                    .await??;
                 Ok(Reply::Json(serde_json::Value::Null))
             }
         })

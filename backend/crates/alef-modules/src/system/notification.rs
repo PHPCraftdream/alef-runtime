@@ -16,7 +16,7 @@ use std::{
 
 use alef_core::{
     registry::{command::Reply, dispatch::Registry},
-    security::permissions::Permission,
+    security::permissions::{Permission, Reach},
     AlefError, ErrorCode,
 };
 use serde::Deserialize;
@@ -241,15 +241,21 @@ pub(crate) fn register(
             async move {
                 let args = args_of(value)?;
                 checked(&args)?;
+                // The icon may lie on a disk that answers slowly: nothing asks it on this thread.
                 let icon = match &args.icon {
                     Some(icon) => {
-                        let path = ctx.permissions.authorize_path(
-                            Permission::FsRead,
-                            Some(icon),
-                            &ctx.grants(),
-                        )?;
-                        existing_file(&path)?;
-                        Some(path)
+                        let grants = ctx.grants();
+                        let authorized = ctx
+                            .permissions
+                            .clone()
+                            .authorize_at_async(
+                                Permission::FsRead,
+                                Some(icon),
+                                &grants,
+                                Reach::Through,
+                            )
+                            .await?;
+                        Some(authorized.path)
                     }
                     None => None,
                 };
@@ -258,11 +264,16 @@ pub(crate) fn register(
                     body: args.body.unwrap_or_default(),
                     icon,
                 };
-                tokio::task::spawn_blocking(move || backend.show(&notification))
-                    .await
-                    .map_err(|error| {
-                        AlefError::new(ErrorCode::Internal, format!("notification: {error}"))
-                    })??;
+                tokio::task::spawn_blocking(move || {
+                    if let Some(icon) = &notification.icon {
+                        existing_file(icon)?;
+                    }
+                    backend.show(&notification)
+                })
+                .await
+                .map_err(|error| {
+                    AlefError::new(ErrorCode::Internal, format!("notification: {error}"))
+                })??;
                 Ok(Reply::Json(Value::Null))
             }
         })

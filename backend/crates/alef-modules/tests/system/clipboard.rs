@@ -113,6 +113,25 @@ async fn an_empty_clipboard_reads_as_nothing() {
 }
 
 #[tokio::test]
+async fn a_picture_too_large_to_write_is_refused_at_reading_too() {
+    let fixture = Fixture::new(Some(&reading()), &[]).await;
+    let side = 8193;
+    fixture
+        .clipboard
+        .write_image(Image {
+            width: side,
+            height: 1,
+            rgba: vec![0; side as usize * 4],
+        })
+        .expect("a picture from another program");
+    let error = fixture
+        .call_reply("clipboard.readImage", Value::Null, None)
+        .await
+        .expect_err("larger than the limit");
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
 async fn reading_needs_the_permission_and_writing_does_not() {
     let fixture = Fixture::new(None, &[]).await;
     for command in [
