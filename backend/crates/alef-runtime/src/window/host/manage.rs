@@ -26,6 +26,7 @@ use crate::window::delegate::Delegate;
 use crate::window::input::clipboard::ClipboardKeys;
 use crate::window::input::control::ControlCall;
 use crate::window::platform;
+use crate::window::state::wake::{window_wake, WakeInput, FRAME_INTERVAL};
 use crate::window::state::{capture_info, PendingClose, Pretended, State};
 use crate::window::App;
 
@@ -343,7 +344,7 @@ impl App {
             cursor: DevicePoint::zero(),
             modifiers: Modifiers::empty(),
             composing: false,
-            next_frame: Instant::now() + Duration::from_millis(16),
+            next_frame: Instant::now() + FRAME_INTERVAL,
             primary_pressed: false,
             snapshot,
             snapshot_dirty: true,
@@ -525,10 +526,16 @@ impl App {
         self.windows
             .iter()
             .filter_map(|state| {
-                let animation = state.animating.get().then_some(state.next_frame);
-                let reveal = (!state.revealed).then(|| now + crate::window::state::REVEAL_POLL);
-                let close = state.pending_close.as_ref().map(|pending| pending.deadline);
-                [animation, reveal, close].into_iter().flatten().min()
+                window_wake(
+                    now,
+                    WakeInput {
+                        animating: state.animating.get(),
+                        shown: state.animating.get() && state.shown(),
+                        next_frame: state.next_frame,
+                        revealed: state.revealed,
+                        close: state.pending_close.as_ref().map(|pending| pending.deadline),
+                    },
+                )
             })
             .chain(self.shortcuts.next_wake())
             .chain(self.menus.next_wake())
