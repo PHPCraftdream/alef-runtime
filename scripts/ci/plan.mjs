@@ -355,16 +355,19 @@ function buildPackages(root) {
   return packages;
 }
 
-// A new branch (all-zero `before`) or a rewritten history has no usable base: compare with the
-// merge base of the default branch instead of widening the plan to a full run.
-export function resolveBase(before, after, git) {
+// A push to a branch is judged by the whole branch, from its merge base with the default branch: the
+// run of the push before may have failed, or been cancelled, before its tests ran. A new branch
+// (all-zero `before`) or a rewritten history compares with that merge base too, instead of widening
+// the plan to a full run. Anything else compares with `before`.
+export function resolveBase(before, after, git, ref = '') {
   const usable = sha => Boolean(sha) && !/^0+$/.test(sha) && git(["cat-file", "-e", `${sha}^{commit}`]).status === 0;
-  if (usable(before)) return before;
-  for (const ref of ["origin/main", "main"]) {
-    const base = git(["merge-base", ref, after]);
+  const branch = ref.startsWith('refs/heads/') && ref !== 'refs/heads/main';
+  if (!branch && usable(before)) return before;
+  for (const defaultBranch of ["origin/main", "main"]) {
+    const base = git(["merge-base", defaultBranch, after]);
     if (base.status === 0 && base.stdout.trim()) return base.stdout.trim();
   }
-  return null;
+  return usable(before) ? before : null;
 }
 
 function main() {
@@ -392,7 +395,7 @@ function main() {
     filesKnown = files.length > 0;
   } else if (after) {
     const git = gitArgs => spawnSync('git', gitArgs, { cwd: root, encoding: 'utf8', timeout: 30000 });
-    const base = resolveBase(before, after, git);
+    const base = resolveBase(before, after, git, ref);
     const diff = base === null ? { status: 1, stdout: '' } : spawnSync('git', ['diff', '--name-only', base, after], {
       cwd: root, encoding: 'utf8', timeout: 30000,
     });

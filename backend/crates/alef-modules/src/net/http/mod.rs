@@ -386,8 +386,8 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
         })?;
 
     registry
+        // A request is the document's own: giving it up needs no right beyond the one it was made with.
         .command::<Exchange>("http.abort")?
-        .permission(Permission::NetHttp, |_| None)
         .handler(|ctx, args| async move {
             let id = ResourceId(args.request);
             ctx.resources().take(id)?.close().await;

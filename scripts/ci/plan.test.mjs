@@ -361,6 +361,13 @@ test('a_known_before_commit_is_the_diff_base', () => {
   assert.equal(resolveBase('abc123', 'def456', git), 'abc123');
 });
 
+test('a_push_to_a_branch_is_compared_with_the_whole_branch_not_with_the_push_before', () => {
+  const git = args => (args[0] === 'merge-base' ? { status: 0, stdout: 'cafe01\n' } : { status: 0, stdout: '' });
+  assert.equal(resolveBase('abc123', 'def456', git, 'refs/heads/wr-1'), 'cafe01');
+  assert.equal(resolveBase('abc123', 'def456', git, 'refs/heads/main'), 'abc123');
+  assert.equal(resolveBase('abc123', 'def456', git, 'refs/pull/7/merge'), 'abc123');
+});
+
 test('a_new_branch_with_an_all_zero_before_uses_the_merge_base_with_the_default_branch', () => {
   const calls = [];
   const git = args => {

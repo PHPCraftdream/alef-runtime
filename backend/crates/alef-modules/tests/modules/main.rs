@@ -115,6 +115,7 @@ async fn the_command_surface_is_exactly_the_documented_one() {
             "fs.write",
             "fs.writeFile",
             "fs.writeStream",
+            "http.abort",
             "http.cookieJar",
             "http.cookieJar.clear",
             "http.cookieJar.close",

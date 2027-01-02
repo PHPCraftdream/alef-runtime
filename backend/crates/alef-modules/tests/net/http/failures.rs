@@ -113,18 +113,18 @@ async fn an_aborted_start_removes_the_resource_and_cuts_the_connection() {
 }
 
 #[tokio::test]
-async fn an_abort_needs_the_net_http_permission() {
+async fn an_abort_reaches_only_the_requests_of_its_own_document() {
     let server = Server::start().await;
     let allowed = app(&[server.scope()]).await;
     let started = allowed
         .call("http.start", json!({ "url": server.url("/slow") }))
         .await
         .unwrap();
-    let none = Fixture::new(None, &[]).await;
-    let refused = none
+    let other = Fixture::new(None, &[]).await;
+    let refused = other
         .call("http.abort", json!({ "request": started["request"] }))
         .await;
-    assert_eq!(code(refused), ErrorCode::PermissionDenied);
+    assert_eq!(code(refused), ErrorCode::NotFound);
     allowed
         .call("http.abort", json!({ "request": started["request"] }))
         .await
