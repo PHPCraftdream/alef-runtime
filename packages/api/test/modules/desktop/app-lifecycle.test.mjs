@@ -295,6 +295,26 @@ test('before-quit: the first handler turns interception on, a handler decides, t
   }
 });
 
+test('before-quit: duplicate callbacks are independent leases', { timeout: 3000 }, async () => {
+  const owned = leases('app.quitIntercept');
+  try {
+    const heard = [];
+    const handler = event => heard.push(event.defaultPrevented);
+    const first = owned.own(await app.on('before-quit', handler));
+    const second = owned.own(await app.on('before-quit', handler));
+    first();
+    await requested('app.quitAnswer', args => args.id === 51, async () => {
+      await dispatchThroughMarker('app.before-quit', { id: 51 });
+    });
+    assert.deepEqual(heard, [false], 'the remaining lease still answers');
+    assert.deepEqual(argsOf('app.quitAnswer').at(-1), { id: 51, prevent: false });
+    await requested('app.quitIntercept', args => !args.enabled, () => second());
+    assert.deepEqual(argsOf('app.quitIntercept').at(-1), { enabled: false });
+  } finally {
+    await owned.close();
+  }
+});
+
 test('before-quit: no handler objects means the quit is allowed, any handler can veto, async ones are awaited', { timeout: 3000 }, async () => {
   const owned = leases('app.quitIntercept');
   const entered = handshake('async quit handler entered');

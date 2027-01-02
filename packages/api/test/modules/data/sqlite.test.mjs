@@ -6,6 +6,8 @@ import { endFrame, installRuntime, join, jsonFrame } from '../../fake-runtime.mj
 
 const replies = new Map();
 const streams = new Map();
+/** One-shot failure for the next `sqlite.exec` BEGIN: a reply object, or 'transport' to throw. */
+let beginFailure = null;
 /** Every call of the commands of sqlite, in the order they reached the runtime. */
 const order = [];
 const runtime = installRuntime({
@@ -16,6 +18,12 @@ const runtime = installRuntime({
     if (command.startsWith('sqlite.')) {
       const args = runtime.argsOf(request);
       order.push(`${command}:${args?.sql ?? args?.statement ?? ''}`);
+      if (args?.sql === 'BEGIN' && beginFailure) {
+        const failure = beginFailure;
+        beginFailure = null;
+        if (failure === 'transport') throw new TypeError('connection reset');
+        return failure;
+      }
       if (args?.sql === 'BAD') {
         return { status: 400, json: { code: 'INVALID_ARGUMENT', message: 'constraint failed' } };
       }
@@ -230,20 +238,55 @@ test('a transaction checks its signal before BEGIN and sends BEGIN and COMMIT wi
   assert.deepEqual(order, ['sqlite.exec:BEGIN', 'sqlite.exec:INSERT 1', 'sqlite.exec:ROLLBACK']);
 });
 
-test('a transaction whose BEGIN fails is rolled back and reports the failure of BEGIN', async () => {
+test('a transaction whose BEGIN is rejected reports the rejection and does not roll back', async () => {
   const db = await opened();
+  order.length = 0;
   let ran = false;
+  beginFailure = {
+    status: 400,
+    json: { code: 'INVALID_ARGUMENT', message: 'cannot start a transaction within a transaction' },
+  };
   await assert.rejects(db.transaction(async () => {
     ran = true;
     return 1;
-  }), error => error instanceof AlefError && error.code === 'NOT_FOUND');
+  }), error => error instanceof AlefError && error.code === 'INVALID_ARGUMENT');
+  assert.equal(beginFailure, null, 'the one-shot failure was used');
   assert.equal(ran, false, 'the work never ran');
-  assert.deepEqual(order, ['sqlite.exec:FAIL', 'sqlite.exec:ROLLBACK']);
+  assert.deepEqual(order, ['sqlite.exec:BEGIN'], 'no ROLLBACK for a definite rejection');
+  await db.exec('AFTER');
+  assert.deepEqual(order, ['sqlite.exec:BEGIN', 'sqlite.exec:AFTER'], 'the line is free again');
+});
+
+test('a transaction whose BEGIN outcome is uncertain rolls back best-effort', async () => {
+  const db = await opened();
+  order.length = 0;
+  let ran = false;
+  beginFailure = 'transport';
+  await assert.rejects(db.transaction(async () => {
+    ran = true;
+    return 1;
+  }), error => error instanceof AlefError && error.code === 'TRANSPORT');
+  assert.equal(beginFailure, null, 'the one-shot failure was used');
+  assert.equal(ran, false, 'the work never ran');
+  assert.deepEqual(order, ['sqlite.exec:BEGIN', 'sqlite.exec:ROLLBACK']);
   await db.exec('AFTER');
   assert.equal(order.at(-1), 'sqlite.exec:AFTER', 'the line is free again');
 });
 
-test('rows keep plain values, even ones that look like tags, and turn every tag', async () => {
+test('a transaction whose work aborts without throwing work does not commit', async () => {
+  const db = await opened();
+  order.length = 0;
+  const controller = new AbortController();
+  await assert.rejects(db.transaction(async tx => {
+    await tx.exec('INSERT 1');
+    controller.abort();
+    return 1;
+  }, { signal: controller.signal }), { name: 'AbortError' });
+  // No COMMIT among them.
+  assert.deepEqual(order, ['sqlite.exec:BEGIN', 'sqlite.exec:INSERT 1', 'sqlite.exec:ROLLBACK']);
+});
+
+test('rows keep plain values, even ones that look like tags, and turn every tag in place', async () => {
   const db = await opened();
   replies.set('sqlite.query', {
     json: [{
@@ -255,7 +298,22 @@ test('rows keep plain values, even ones that look like tags, and turn every tag'
       obj: { other: 'left alone' },
     }],
   });
-  const [row] = await db.query('SELECT');
+  // Capture the parsed reply to prove the row is converted in place, not copied.
+  const original = Response.prototype.json;
+  let captured;
+  Response.prototype.json = async function json() {
+    const value = await original.call(this);
+    captured = Array.isArray(value) ? value[0] : value;
+    return value;
+  };
+  let row;
+  try {
+    [row] = await db.query('SELECT');
+  } finally {
+    Response.prototype.json = original;
+  }
+  assert.equal(row, captured, 'the returned row is the parsed row object');
+  assert.equal(captured.big, 7n, 'converted on the parsed object itself');
   assert.equal(row.big, 7n);
   assert.deepEqual([...row.bytes], [0, 1, 255]);
   assert.equal(row.inf, Infinity);

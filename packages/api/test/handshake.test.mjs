@@ -17,6 +17,7 @@ test('without a capability in the URL fragment there is no runtime', async () =>
   const error = await rejection(connect(), 'NOT_AVAILABLE');
   assert.match(error.message, /URL fragment/);
   assert.match(error.message, /location\.hash/);
+  assert.match(error.message, /reload/);
   assert.equal(runtime.requests.length, 0, 'no request is made without a capability');
 });
 

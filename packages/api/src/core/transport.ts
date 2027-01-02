@@ -40,12 +40,13 @@ async function hello(): Promise<Session> {
   const bootstrap = bootstrapToken();
   if (!bootstrap) {
     // The runtime hands the bootstrap capability in the URL fragment; an application that rewrites
-    // the hash before the first call loses it.
+    // the hash before the first call (or reloads after a hash change) loses it.
     throw new AlefError(
       'NOT_AVAILABLE',
       'No Alef runtime: start the application with npm run dev or npm start. The runtime hands the '
         + 'bootstrap capability to the page in the URL fragment; an application that rewrites '
-        + 'location.hash before the first Alef API call (or before connect() resolves) loses the token.',
+        + 'location.hash before the first Alef API call (or before connect() resolves) loses the token. '
+        + 'Changing the hash and reloading the page loses it the same way.',
     );
   }
   let response: Response;
@@ -75,7 +76,11 @@ export function session(): Promise<Session> {
   return pending;
 }
 
-/** Performs the handshake (once per document) and describes the runtime. */
+/**
+ * Performs the handshake (once per document) and describes the runtime. The bootstrap capability
+ * is held in the URL fragment; an application that rewrites the hash before `connect()` resolves,
+ * or reloads the page after changing the hash, loses the token.
+ */
 export async function connect(): Promise<RuntimeInfo> {
   return (await session()).info;
 }

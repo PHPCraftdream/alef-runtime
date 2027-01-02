@@ -34,6 +34,11 @@ function deferred() {
   return { promise, resolve };
 }
 
+/** Drains queued microtasks and zero-delay timers without depending on a wall-clock delay. */
+const flush = async () => {
+  for (let i = 0; i < 5; i += 1) await new Promise(r => setTimeout(r, 0));
+};
+
 /** Holds the reply of the next matching `command` call until `release` is called. */
 function hold(command, when) {
   const seen = deferred();
@@ -243,7 +248,7 @@ test('close-requested: a held disable is answered before the next enable is sent
       secondSettled = true;
       return stop;
     });
-    await new Promise(resolve => setTimeout(resolve, 100));
+    await flush();
     assert.equal(secondSettled, false, 'the second on() waits behind the held disable');
     assert.deepEqual(
       argsOf('window.closeIntercept').slice(before),

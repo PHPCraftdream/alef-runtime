@@ -42,18 +42,21 @@ export const nativeWindow = {
     const stopRestored = onEventStreamRestored(() => {
       void nativeWindow.getState(signal).then(accept, () => undefined);
     });
-    try {
-      accept(await nativeWindow.getState(signal));
-    } catch (error) {
-      stopRestored();
-      unsubscribe();
-      throw error;
-    }
-    return () => {
+    const stop = (): void => {
       active = false;
+      signal?.removeEventListener('abort', stopRestored);
       stopRestored();
       unsubscribe();
     };
+    // The restoration listener is not tied to the subscription, so abort and unlisten remove it.
+    signal?.addEventListener('abort', stopRestored, { once: true });
+    try {
+      accept(await nativeWindow.getState(signal));
+    } catch (error) {
+      stop();
+      throw error;
+    }
+    return stop;
   },
 };
 

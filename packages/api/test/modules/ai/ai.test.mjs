@@ -5,9 +5,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AlefError, ai } from '../../../src/index.ts';
 import { on } from '../../../src/core/events.ts';
-import { barrier, installRuntime, jsonFrame, liveStream } from '../../fake-runtime.mjs';
+import { barrier, installRuntime, jsonFrame, liveStream, quiet } from '../../fake-runtime.mjs';
 
-const feed = liveStream(); // the stream of `runtime.events.subscribe`
+let feed = liveStream(); // the stream of `runtime.events.subscribe`; replaced when a test retires it
 const replies = new Map(); // command -> fake reply
 const opened = new Map(); // stream id -> the bodies handed out, one per open; the test feeds the last
 let subscribeFails = false; // true: `runtime.events.subscribe` is answered with an error
@@ -26,7 +26,8 @@ const runtime = installRuntime({
       opened.set(id, list);
       return list.at(-1).reply;
     }
-    return replies.get(request.url.replace('native://call/', '')) ?? { json: {} };
+    const reply = replies.get(request.url.replace('native://call/', ''));
+    return (typeof reply === 'function' ? reply(request) : reply) ?? { json: {} };
   },
 });
 
@@ -51,6 +52,13 @@ async function waitFor(check, limit = 2000) {
 
 const bounded = (name, fn) => test(name, { timeout: 5000 }, fn);
 const chatArgs = { role: 'coder', messages: [{ role: 'user', content: 'hi' }] };
+
+/** Ends the open event stream so the next subscription issues a new `runtime.events.subscribe` call. */
+async function retireFeed() {
+  feed.end();
+  await quiet(runtime); // the drain of the ended stream clears the shared event subscription
+  feed = liveStream();
+}
 
 bounded('a failed dispatch subscription rolls back the registration and a later handle works', async () => {
   replies.set('ai.tools.handle', { json: { registration: 91, inert: false } });
@@ -81,6 +89,56 @@ bounded('a failed dispatch subscription rolls back the registration and a later 
     await consumed;
   } finally {
     await unregister();
+  }
+});
+
+bounded('concurrent first handles open one dispatch subscription and unregister together', async () => {
+  await retireFeed();
+  replies.set('ai.tools.handle', request => {
+    const { name } = JSON.parse(request.body);
+    return { json: { registration: name === 'toolA' ? 101 : 102, inert: false } };
+  });
+  let runsA = 0;
+  const unhandles = args('ai.tools.unhandle').length;
+  const subscribeCalls = runtime.calls('runtime.events.subscribe').length;
+  const [unregisterA, unregisterB] = await Promise.all([
+    ai.tools.handle('toolA', () => { runsA += 1; return null; }),
+    ai.tools.handle('toolB', () => null),
+  ]);
+  const unregisterAll = async () => { await Promise.all([unregisterA(), unregisterB()]); };
+  try {
+    assert.equal(runtime.calls('runtime.events.subscribe').length, subscribeCalls + 1,
+      'the concurrent first handles open exactly one dispatch subscription');
+    assert.deepEqual(args('ai.tools.handle').slice(-2).map(callArgs => callArgs.name).sort(), ['toolA', 'toolB']);
+    await settle();
+    replies.set('ai.chat', { json: { chat: 7, stream: 78 } });
+    const consumed = (async () => { for await (const part of ai.chat(chatArgs)) { void part; } })();
+    const body = await openStream('78');
+    feed.push(jsonFrame({
+      name: 'ai.tool_call',
+      payload: { chat: 7, callId: 'call-201', name: 'toolA', arguments: {} },
+    }));
+    await waitFor(() => args('ai.tools.result').some(result => result.callId === 'call-201'));
+    await settle();
+    assert.equal(runsA, 1, 'one dispatch subscription: the handler runs once per tool call');
+    assert.equal(args('ai.tools.result').filter(result => result.callId === 'call-201').length, 1);
+    await unregisterAll();
+    const unhandled = args('ai.tools.unhandle').slice(unhandles).map(callArgs => callArgs.registration);
+    assert.deepEqual(unhandled.sort(), [101, 102]);
+    // the lifted subscriptions no longer dispatch to the handlers
+    feed.push(jsonFrame({
+      name: 'ai.tool_call',
+      payload: { chat: 7, callId: 'call-202', name: 'toolA', arguments: {} },
+    }));
+    await settle();
+    assert.equal(runsA, 1, 'the handler must not run after both tools unregistered');
+    assert.equal(args('ai.tools.result').filter(result => result.callId === 'call-202').length, 0,
+      'no result request for call-202');
+    body.push(jsonFrame({ type: 'end', reason: 'completed' }));
+    body.end();
+    await consumed;
+  } finally {
+    await unregisterAll();
   }
 });
 
@@ -153,7 +211,7 @@ bounded('chat streams parts and ends exactly once', async () => {
     { type: 'usage', inputTokens: 3, outputTokens: 5, cacheReadTokens: null, cacheCreationTokens: null, estimated: true, complete: true },
     { type: 'end', reason: 'completed' },
   ]);
-  assert.deepEqual(args('ai.chat'), [{ role: 'coder', messages: [{ role: 'user', content: 'hi' }], tools: [] }]);
+  assert.deepEqual(args('ai.chat').at(-1), { role: 'coder', messages: [{ role: 'user', content: 'hi' }], tools: [] });
 });
 
 bounded('breaking the chat closes the stream', async () => {

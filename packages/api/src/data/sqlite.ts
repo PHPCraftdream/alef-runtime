@@ -274,18 +274,29 @@ export class SqliteDatabase {
     return this.line.inTurn(async () => {
       // An aborted signal must not leave a BEGIN sent and no ROLLBACK behind: reject before sending.
       options.signal?.throwIfAborted();
+      let begun = false;
       try {
         // BEGIN and COMMIT carry no signal: once sent they run to the end, and only the work is abortable.
         await execute(this.line, { db: this.id, sql: 'BEGIN' }, undefined, {});
+        begun = true;
+        // Cancellation while BEGIN was in flight or during the work must roll back, not commit.
+        options.signal?.throwIfAborted();
         const result = await work(new SqliteTransaction(this.line));
+        options.signal?.throwIfAborted();
         await execute(this.line, { db: this.id, sql: 'COMMIT' }, undefined, {});
         return result;
       } catch (error) {
-        // The failure of the work is the news; a rollback that fails too only follows it.
-        try {
-          await execute(this.line, { db: this.id, sql: 'ROLLBACK' }, undefined, {});
-        } catch {
-          // nothing to add
+        // A well-formed runtime error to BEGIN means no transaction was opened: rolling back then would
+        // discard an outer manual transaction. Only an uncertain BEGIN outcome (TRANSPORT or a foreign
+        // throw) or a failure after BEGIN (including a COMMIT failure) rolls back best-effort.
+        const definiteBeginFailure = !begun && error instanceof AlefError && error.code !== 'TRANSPORT';
+        if (!definiteBeginFailure) {
+          // The failure of the work is the news; a rollback that fails too only follows it.
+          try {
+            await execute(this.line, { db: this.id, sql: 'ROLLBACK' }, undefined, {});
+          } catch {
+            // nothing to add
+          }
         }
         throw error;
       }

@@ -17,14 +17,18 @@ const body = feed.reply.body.pipeThrough(new TransformStream({
   },
 }));
 let subscribeStatus = 200;
+let subscribeFailures = 0;
+let currentFeed = feed;
 let streamBody = () => ({ ...feed.reply, body });
 let windowRead = 0;
 const runtime = installRuntime({
   handler(request) {
     if (request.url === 'native://call/runtime.events.subscribe') {
-      return subscribeStatus === 200
+      const status = subscribeFailures > 0 ? 500 : subscribeStatus;
+      if (subscribeFailures > 0) subscribeFailures -= 1;
+      return status === 200
         ? { json: { stream: 5 } }
-        : { status: subscribeStatus, json: { code: 'INTERNAL', message: 'subscribe failed' } };
+        : { status, json: { code: 'INTERNAL', message: 'subscribe failed' } };
     }
     if (request.url === 'native://stream/5') return streamBody();
     if (request.url === 'native://call/window.apply') {
@@ -218,6 +222,7 @@ test('a broken event stream resubscribes and watched state is read again', { tim
   const seen = [];
   const off = await on('recovering', value => seen.push(value));
   const nextFeed = liveStream();
+  currentFeed = nextFeed;
   streamBody = () => nextFeed.reply;
   feed.push(errorFrame({ code: 'INTERNAL', message: 'stream broke' }));
   await waitFor(() => runtime.calls('runtime.events.subscribe').length > before, 'resubscribe call');
@@ -238,4 +243,29 @@ test('unsubscribing removes the abort listener it added to the signal', async ()
   }
   assert.equal(signal.adds, 5);
   assert.equal(signal.removes, 5, 'every abort listener is removed by off()');
+});
+
+test('a broken stream retries failed resubscriptions until one succeeds', { timeout: 5000 }, async (t) => {
+  t.mock.method(console, 'error', () => {});
+  let off;
+  try {
+    const seen = [];
+    off = await on('reconnecting', value => seen.push(value));
+    const before = runtime.calls('runtime.events.subscribe').length;
+    const broken = currentFeed;
+    const nextFeed = liveStream();
+    currentFeed = nextFeed;
+    streamBody = () => nextFeed.reply;
+    subscribeStatus = 200;
+    subscribeFailures = 2;
+    broken.push(errorFrame({ code: 'INTERNAL', message: 'stream broke' }));
+    await waitFor(() => runtime.calls('runtime.events.subscribe').length >= before + 3, 'third subscribe', 4000);
+    nextFeed.push(jsonFrame({ name: 'reconnecting', payload: 'again' }));
+    await waitFor(() => seen.length > 0, 'delivery after repeated failures');
+    assert.deepEqual(seen, ['again']);
+  } finally {
+    subscribeFailures = 0;
+    subscribeStatus = 200;
+    off?.();
+  }
 });
