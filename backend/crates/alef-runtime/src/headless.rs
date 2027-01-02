@@ -127,6 +127,12 @@ pub fn run_headless(bridge: &mut Bridge, page_log: Option<PageLog>) -> Result<()
         let waker = waker.clone();
         handle.windowless(move || waker.wake());
     }
+    {
+        let waker = waker.clone();
+        crate::bridge::assets::origin::set_waker(std::sync::Arc::new(move || {
+            waker.wake();
+        }));
+    }
     let devtools = bridge.devtools.clone().map(|(_, name, id)| {
         let failed = std::rc::Rc::new(Cell::new(false));
         let wake = waker.clone();
@@ -174,6 +180,7 @@ pub fn run_headless(bridge: &mut Bridge, page_log: Option<PageLog>) -> Result<()
     webview.hide();
     while !handle.quit_requested() {
         servo.spin_event_loop();
+        crate::bridge::assets::origin::poll_pending();
         if let Some(devtools) = &devtools_delegate {
             devtools.poll();
             if devtools.failed() {

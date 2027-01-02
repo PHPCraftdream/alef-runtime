@@ -224,6 +224,69 @@ fn the_response_channel_starts_streams_the_body_and_finishes_without_cancelling(
     assert!(channel.finished, "finish was not seen");
     // The trait has no cancel operation: a cancel cannot be expressed through `respond`.
 }
+/// Records each body chunk's length and buffer address.
+#[derive(Default)]
+struct PointerChannel {
+    chunks: Vec<(usize, usize)>,
+    body: Vec<u8>,
+    started: bool,
+    finished: bool,
+}
+
+impl ResponseChannel for PointerChannel {
+    fn start(&mut self, _head: ResponseHead) {
+        assert!(!self.started, "start twice");
+        self.started = true;
+    }
+    fn body(&mut self, chunk: Vec<u8>) {
+        assert!(self.started, "body before start");
+        self.chunks.push((chunk.len(), chunk.as_ptr() as usize));
+        self.body.extend_from_slice(&chunk);
+    }
+    fn finish(&mut self) {
+        assert!(self.started, "finish before start");
+        self.finished = true;
+    }
+}
+
+#[test]
+fn respond_moves_small_body_without_copying_and_chunks_large_body() {
+    let mut small = PointerChannel::default();
+    let body = b"hello world".to_vec();
+    let ptr = body.as_ptr() as usize;
+    respond(
+        &mut small,
+        asset_head("text/javascript", DEFAULT_ORIGIN_CSP),
+        body,
+        None,
+    );
+    assert_eq!(small.chunks.len(), 1, "small body is one chunk");
+    assert_eq!(small.chunks[0].0, b"hello world".len());
+    assert_eq!(
+        small.chunks[0].1, ptr,
+        "small body must be moved into the chunk, not copied"
+    );
+    assert_eq!(small.body, b"hello world");
+    assert!(small.finished, "finish was not seen");
+
+    let mut large = PointerChannel::default();
+    let mut bytes = vec![0u8; CHUNK_BYTES + 5];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = (index % 251) as u8;
+    }
+    let expected = bytes.clone();
+    respond(
+        &mut large,
+        asset_head("application/octet-stream", DEFAULT_ORIGIN_CSP),
+        bytes,
+        None,
+    );
+    let lengths: Vec<usize> = large.chunks.iter().map(|(len, _)| *len).collect();
+    assert_eq!(lengths, vec![CHUNK_BYTES, 5]);
+    assert_eq!(large.body, expected);
+    assert!(large.finished, "finish was not seen");
+}
+
 #[test]
 fn an_error_response_goes_through_the_channel_with_status_headers_and_json_body() {
     let mut channel = RecordingChannel {
@@ -299,14 +362,37 @@ async fn the_permit_is_still_held_when_finish_reports_the_final_handoff() {
 }
 
 #[test]
-fn redact_strips_the_capability_fragment() {
-    let url = Url::parse("https://app.alef/#capability=secret-token").expect("url");
-    let logged = redact(&url);
-    assert!(!logged.contains("secret-token"), "{logged}");
-    assert!(!logged.contains('#'), "{logged}");
-    assert_eq!(logged, "https://app.alef/");
-    let with_query = Url::parse("https://app.alef/big.js?v=1#capability=zz").expect("url");
-    assert_eq!(redact(&with_query), "https://app.alef/big.js?v=1");
+fn log_target_strips_secrets_and_keeps_external_to_origin() {
+    let site = "https://app.alef";
+    for (raw, expected) in [
+        (
+            "https://app.alef/#capability=secret-token",
+            "https://app.alef/",
+        ),
+        (
+            "https://app.alef/big.js?token=secret&v=1#frag",
+            "https://app.alef/big.js",
+        ),
+        (
+            "https://user:pass@app.alef/big.js?token=secret",
+            "https://app.alef/big.js",
+        ),
+    ] {
+        let url = Url::parse(raw).expect("url");
+        let logged = log_target(&url, site);
+        assert_eq!(logged, expected, "{raw}");
+        assert!(!logged.contains("secret"), "{logged}");
+        assert!(!logged.contains("pass"), "{logged}");
+        assert!(!logged.contains('?'), "{logged}");
+        assert!(!logged.contains('#'), "{logged}");
+    }
+    let external =
+        Url::parse("https://user:secret@api.example:8443/v1/items?token=xyz#h").expect("url");
+    assert_eq!(
+        log_target(&external, site),
+        "https://api.example:8443",
+        "external URLs log only the origin"
+    );
 }
 
 // No-site is decided before classify: `web_resource` returns early when `site_snapshot`
@@ -496,4 +582,187 @@ fn preferences_disable_the_disk_http_cache_under_temporary_storage() {
     assert!(!preferences_for(None, &packaged)
         .network_http_disk_cache
         .is_empty());
+}
+
+fn pending_load(
+    load: u64,
+    receiver: tokio::sync::oneshot::Receiver<Result<super::super::AssetBytes, u16>>,
+) -> PendingLoad<u64> {
+    PendingLoad {
+        load,
+        url: Url::parse("https://app.alef/asset.js").expect("url"),
+        csp: DEFAULT_ORIGIN_CSP.into(),
+        started: Some(std::time::Instant::now()),
+        receiver,
+    }
+}
+
+fn asset_bytes(bytes: &[u8], mime: &str) -> super::super::AssetBytes {
+    super::super::AssetBytes {
+        bytes: bytes.to_vec(),
+        mime: mime.to_owned(),
+        permit: None,
+    }
+}
+
+#[tokio::test]
+async fn submit_returns_immediately_and_poll_delivers_when_ready() {
+    let source = Arc::new(
+        super::super::Source::prepare(super::super::archive_tests::input("dist"))
+            .expect("prepared archive"),
+    );
+    let site = Arc::new(Site {
+        host: "org2eexample2eapp.alef".into(),
+        origin: "https://org2eexample2eapp.alef".into(),
+        allowed: Vec::new(),
+        assets: source,
+        csp: DEFAULT_ORIGIN_CSP.into(),
+    });
+    let super::super::Source::Archive(archive) = site.assets.as_ref() else {
+        panic!("the fixture must be an archive");
+    };
+    // Gate the reader on the archive package lock so it cannot finish before we poll.
+    let (locked_rx, release_tx) = archive.clone().hold_package();
+    locked_rx.recv().expect("the package is held");
+    let mut loads = PendingLoads::<u64>::new();
+    let woke = Arc::new(tokio::sync::Notify::new());
+    let wake = {
+        let woke = woke.clone();
+        Arc::new(move || woke.notify_one()) as WakeFn
+    };
+    let url = Url::parse("https://org2eexample2eapp.alef/app.js").expect("url");
+    let started = Some(std::time::Instant::now());
+    loads.submit(
+        7,
+        url.clone(),
+        Method::GET,
+        site,
+        tokio::runtime::Handle::current(),
+        started,
+        Some(wake),
+    );
+    assert_eq!(loads.len(), 1, "submit records the pending load");
+    assert!(
+        loads.poll().is_empty(),
+        "submit must not block on the reader"
+    );
+    assert_eq!(loads.len(), 1, "the blocked reader stays pending");
+    release_tx.send(()).expect("release the package");
+    bounded(woke.notified()).await;
+    let ready = loads.poll();
+    assert_eq!(ready.len(), 1);
+    match &ready[0] {
+        Ok(response) => {
+            assert_eq!(response.load, 7);
+            assert_eq!(response.url, url);
+            assert_eq!(response.csp, DEFAULT_ORIGIN_CSP);
+            assert_eq!(response.started, started);
+            let asset = response.result.as_ref().expect("asset result");
+            assert_eq!(asset.bytes, b"script");
+            assert_eq!(asset.mime, "text/javascript");
+        }
+        Err(()) => panic!("the reader vanished"),
+    }
+    assert!(loads.is_empty(), "the delivered load is removed");
+}
+
+#[test]
+fn concurrent_loads_deliver_independently() {
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+    let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+    let mut loads = PendingLoads::<u64>::new();
+    loads.pending.push(pending_load(1, first_rx));
+    loads.pending.push(pending_load(2, second_rx));
+    second_tx
+        .send(Ok(asset_bytes(b"second", "text/javascript")))
+        .expect("second reader delivers");
+    let ready = loads.poll();
+    assert_eq!(ready.len(), 1, "only the finished reader is delivered");
+    match &ready[0] {
+        Ok(response) => {
+            assert_eq!(response.load, 2);
+            assert_eq!(
+                response.result.as_ref().expect("second asset").bytes,
+                b"second"
+            );
+        }
+        Err(()) => panic!("the second reader did not vanish"),
+    }
+    assert_eq!(loads.len(), 1, "the unfinished reader stays pending");
+    first_tx
+        .send(Ok(asset_bytes(b"first", "text/javascript")))
+        .expect("first reader delivers");
+    let ready = loads.poll();
+    assert_eq!(ready.len(), 1);
+    match &ready[0] {
+        Ok(response) => {
+            assert_eq!(response.load, 1);
+            assert_eq!(
+                response.result.as_ref().expect("first asset").bytes,
+                b"first"
+            );
+        }
+        Err(()) => panic!("the first reader did not vanish"),
+    }
+    assert!(loads.is_empty(), "both readers were drained");
+}
+
+#[test]
+fn vanished_reader_is_reported_and_removed() {
+    let (sender, receiver) =
+        tokio::sync::oneshot::channel::<Result<super::super::AssetBytes, u16>>();
+    let mut loads = PendingLoads::<u64>::new();
+    loads.pending.push(pending_load(9, receiver));
+    drop(sender);
+    let ready = loads.poll();
+    assert_eq!(ready.len(), 1);
+    assert!(
+        ready[0].is_err(),
+        "a vanished reader is reported as an error"
+    );
+    assert!(loads.is_empty(), "the vanished load is removed");
+}
+
+#[test]
+fn deliver_serves_asset_and_maps_errors() {
+    let mut served = RecordingChannel {
+        head: None,
+        body: Vec::new(),
+        finished: false,
+        on_finish: None,
+    };
+    let outcome = deliver(
+        &mut served,
+        DEFAULT_ORIGIN_CSP,
+        Ok(asset_bytes(b"body", "text/javascript")),
+    );
+    assert_eq!(
+        outcome,
+        LoadOutcome::Served {
+            mime: "text/javascript".into(),
+            len: 4,
+        }
+    );
+    let head = served.head.expect("start was not seen");
+    assert_eq!(head.status, StatusCode::OK);
+    assert_eq!(head.headers[CONTENT_TYPE], "text/javascript");
+    assert_eq!(head.headers[CONTENT_SECURITY_POLICY], DEFAULT_ORIGIN_CSP);
+    assert_eq!(served.body, b"body");
+    assert!(served.finished, "finish was not seen");
+
+    let mut failed = RecordingChannel {
+        head: None,
+        body: Vec::new(),
+        finished: false,
+        on_finish: None,
+    };
+    let outcome = deliver(&mut failed, DEFAULT_ORIGIN_CSP, Err(404));
+    assert_eq!(outcome, LoadOutcome::Failed(404));
+    let head = failed.head.expect("start was not seen");
+    assert_eq!(head.status, StatusCode::NOT_FOUND);
+    assert_eq!(head.headers[CONTENT_TYPE], "application/json");
+    assert_eq!(head.headers[X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(head.headers[CONTENT_SECURITY_POLICY], DEFAULT_ORIGIN_CSP);
+    assert_eq!(failed.body, error_body());
+    assert!(failed.finished, "an error is a complete response");
 }
