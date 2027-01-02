@@ -15,7 +15,7 @@ use super::{
         exec::ExecScope,
         invalid,
         net::{SocketScope, UrlScope},
-        path::{parts, same, PathPattern},
+        path::{network_share, parts, same, PathPattern},
         rush,
     },
 };
@@ -357,9 +357,24 @@ impl PermissionSet {
         if let Some(ai) = &policy.ai {
             validate_ai(ai).map_err(|error| invalid(error.to_string()))?;
         }
+        let home = canonical(&vars.home).map(|path| parts(&path));
+        let read = scoped(&policy.fs.read, |p| path_pattern(p, vars))?;
+        let write = scoped(&policy.fs.write, |p| path_pattern(p, vars))?;
+        let written_home = parts(&vars.home);
+        for entry in read.iter().chain(write.iter()) {
+            if entry
+                .scope
+                .widened_to_root_or_home(home.as_deref(), &written_home)
+            {
+                return Err(invalid(format!(
+                    "path scope resolves to a disk root or home directory: {}",
+                    entry.raw
+                )));
+            }
+        }
         Ok(Self {
-            read: scoped(&policy.fs.read, |p| path_pattern(p, vars))?,
-            write: scoped(&policy.fs.write, |p| path_pattern(p, vars))?,
+            read,
+            write,
             exec: scoped(&policy.cli.exec, ExecScope::parse)?,
             commands,
             http: scoped(&policy.net.http, UrlScope::parse)?,
@@ -382,7 +397,7 @@ impl PermissionSet {
             autostart: policy.app.autostart,
             window: policy.window.as_ref().is_some_and(|window| window.create),
             ai: policy.ai.clone(),
-            builtin: builtin::parse(policy.ai.as_ref(), vars)?,
+            builtin: builtin::parse(policy.ai.as_ref(), vars, home.as_deref())?,
             consent: Arc::new(RwLock::new(Consent::allow_all())),
             // The folders of Rush are protected from the start: they never come within reach.
             protected: rush::Rush::config().component_roots().to_vec(),
@@ -420,8 +435,10 @@ impl PermissionSet {
     /// Puts `folder` out of reach of every filesystem right: the decisions of the users live in the
     /// folder of the runtime, and an application that could write there would decide for itself.
     pub fn with_protected(mut self, folder: &Path) -> Self {
-        if let Some(path) = canonical(folder) {
-            self.protected.push(parts(&path));
+        let resolved = canonical(folder).unwrap_or_else(|| folder.to_path_buf());
+        let components = parts(&resolved);
+        if !components.is_empty() {
+            self.protected.push(components);
         }
         self
     }
@@ -795,6 +812,17 @@ impl PermissionSet {
                 ));
             }
         };
+        if let Some(share) = target.and_then(|t| network_share(Path::new(t))) {
+            let consent = self.decided_by_user();
+            let reachable = grants.reaches_share(write, &share)
+                || scopes.iter().any(|entry| {
+                    entry.scope.reaches_network(&share)
+                        && consent.decision(&Right::scoped(name, &entry.raw)) != Decision::Deny
+                });
+            if !reachable {
+                return Err(refusal(permission));
+            }
+        }
         let resolved = target
             .and_then(|t| match reach {
                 Reach::Through => canonical(Path::new(t)),

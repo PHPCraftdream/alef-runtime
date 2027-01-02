@@ -62,6 +62,9 @@ fn valid_name(name: &str) -> bool {
 /// Reject broad or parent-traversing roots before the permission grammar is parsed.
 fn specific_scope(scope: &str) -> bool {
     let normalized = scope.replace('\\', "/");
+    if normalized.starts_with("//") {
+        return false;
+    }
     let parts: Vec<&str> = normalized
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
@@ -497,7 +500,15 @@ mod tests {
         for scope in ["/home/alef-ai/**", "C:/Users/Example/**"] {
             assert!(specific_scope(scope), "{scope}");
         }
-        for scope in ["/home/**", "C:/Users/**", "$HOME/**", "$HOME/*/later/**"] {
+        for scope in [
+            "/home/**",
+            "C:/Users/**",
+            "$HOME/**",
+            "$HOME/*/later/**",
+            r"\\?\C:\**",
+            r"\\.\pipe\**",
+            r"\\server\share\**",
+        ] {
             assert!(!specific_scope(scope), "{scope}");
         }
     }
