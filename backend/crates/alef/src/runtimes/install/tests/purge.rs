@@ -48,6 +48,7 @@ impl Drop for Scratch {
 #[derive(Default)]
 struct Fake {
     installed: bool,
+    on_remove: Option<Box<dyn FnMut()>>,
 }
 
 impl Integration for Fake {
@@ -57,6 +58,9 @@ impl Integration for Fake {
     }
 
     fn remove(&mut self, _: &str, _: Option<&str>) -> io::Result<bool> {
+        if let Some(cb) = self.on_remove.as_mut() {
+            cb();
+        }
         let was_installed = self.installed;
         self.installed = false;
         Ok(was_installed)
@@ -140,7 +144,7 @@ fn ordinary_uninstall_removes_package_and_preserves_owned_state() {
     std::fs::create_dir_all(&shadow).unwrap();
     std::fs::write(shadow.join("keep"), b"state").unwrap();
 
-    let mut fake = Fake { installed: true };
+    let mut fake = Fake { installed: true, ..Default::default() };
     let mut announced = Vec::new();
     run(&scratch, id, false, &mut fake, &mut announced).unwrap();
 
@@ -187,7 +191,7 @@ fn purge_removes_data_config_cache_identity_and_trust_but_keeps_legacy_and_other
     std::fs::create_dir_all(&legacy).unwrap();
     std::fs::write(legacy.join("keep"), b"legacy").unwrap();
 
-    let mut fake = Fake { installed: true };
+    let mut fake = Fake { installed: true, ..Default::default() };
     let mut announced = Vec::new();
     run(&scratch, id, true, &mut fake, &mut announced).unwrap();
 
@@ -230,7 +234,7 @@ fn half_written_application_directory_is_cleaned_successfully() {
 fn orphaned_integration_artifact_is_cleaned_successfully() {
     let scratch = Scratch::new();
     let id = "org.example.orphan";
-    let mut fake = Fake { installed: true };
+    let mut fake = Fake { installed: true, ..Default::default() };
     let mut announced = Vec::new();
 
     run(&scratch, id, false, &mut fake, &mut announced).unwrap();
@@ -252,4 +256,114 @@ fn unknown_application_without_directory_or_artifact_is_not_installed() {
     assert_eq!(error.category, "NOT_INSTALLED");
     assert!(!app_dir(&scratch.0.join("home"), id).exists());
     assert!(announced.is_empty());
+}
+
+#[test]
+fn purge_refuses_while_application_holds_running_lock() {
+    let scratch = Scratch::new();
+    let id = "org.example.app";
+    let home = scratch.0.join("home");
+    let (app, fingerprint) = package_file(&home, id);
+    real_pin(&home, id);
+
+    let app_identity = identity(id, &fingerprint);
+    let authority = Authority::SignedPackage {
+        fingerprint: fingerprint.clone(),
+    };
+    let token = authority.package_token(id).unwrap();
+    let (data, _, _) = bases(&scratch);
+    let data_dir = data.join("alef-packages").join(&token);
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(data_dir.join("keep"), b"state").unwrap();
+    let store = FileConsentStore::new(home.join("consent"));
+    store.save(&app_identity, &Consent::undecided()).unwrap();
+
+    let running = crate::apps::data::hold_running(&data_dir).unwrap();
+    let mut fake = Fake {
+        installed: true,
+        ..Default::default()
+    };
+    let mut announced = Vec::new();
+    let error = run(&scratch, id, true, &mut fake, &mut announced).unwrap_err();
+    assert_eq!(error.category, "BUSY");
+    assert!(fake.installed);
+    assert!(app.exists());
+    assert!(data_dir.exists());
+    assert!(trust::load(&home.join("trust"), id).unwrap().is_some());
+    assert!(store.load(&app_identity).unwrap().is_some());
+    assert!(announced.is_empty());
+
+    drop(running);
+    run(&scratch, id, true, &mut fake, &mut announced).unwrap();
+    assert!(!app.exists());
+    assert!(!data_dir.exists());
+    assert!(trust::load(&home.join("trust"), id).unwrap().is_none());
+    assert!(store.load(&app_identity).unwrap().is_none());
+}
+
+#[test]
+fn purge_removes_data_before_metadata_and_package_last() {
+    let scratch = Scratch::new();
+    let id = "org.example.app";
+    let home = scratch.0.join("home");
+    let (app, fingerprint) = package_file(&home, id);
+    real_pin(&home, id);
+
+    let app_identity = identity(id, &fingerprint);
+    let authority = Authority::SignedPackage {
+        fingerprint: fingerprint.clone(),
+    };
+    let token = authority.package_token(id).unwrap();
+    let (data, config, cache) = bases(&scratch);
+    let store = FileConsentStore::new(home.join("consent"));
+    store.save(&app_identity, &Consent::undecided()).unwrap();
+
+    let data_dir = data.join("alef-packages").join(&token);
+    let config_dir = config.join("alef-packages").join(&token);
+    let cache_dir = cache.join("alef-packages").join(&token);
+    let shadow = home.join("shadow").join(app_identity.key());
+    for path in [&data_dir, &config_dir, &cache_dir, &shadow] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join("keep"), b"state").unwrap();
+    }
+    let consent_path = home
+        .join("consent")
+        .join(format!("{}.ktav", app_identity.key()));
+    let pin_path = trust::pin_path(&home.join("trust"), id);
+
+    let observed = std::rc::Rc::new(std::cell::RefCell::new(None::<(
+        bool, bool, bool, bool, bool,
+    )>));
+    let obs = std::rc::Rc::clone(&observed);
+    let d = data_dir.clone();
+    let s = shadow.clone();
+    let a = app.clone();
+    let c = consent_path.clone();
+    let p = pin_path.clone();
+    let mut fake = Fake {
+        installed: true,
+        on_remove: Some(Box::new(move || {
+            *obs.borrow_mut() = Some((d.exists(), s.exists(), a.exists(), c.exists(), p.exists()));
+        })),
+    };
+    let mut announced = Vec::new();
+    run(&scratch, id, true, &mut fake, &mut announced).unwrap();
+
+    // When integration.remove ran: data & shadow already gone; app, consent & pin still present.
+    assert_eq!(*observed.borrow(), Some((false, false, true, true, true)));
+
+    // Announce order: data/config/cache/shadow all announced before consent & pin.
+    let pos = |target: &PathBuf| {
+        announced
+            .iter()
+            .position(|item| item == target)
+            .expect("path announced")
+    };
+    let consent_idx = pos(&consent_path);
+    let pin_idx = pos(&pin_path);
+    for path in [&data_dir, &config_dir, &cache_dir, &shadow] {
+        assert!(pos(path) < consent_idx);
+        assert!(pos(path) < pin_idx);
+    }
+    assert!(!app.exists());
 }

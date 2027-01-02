@@ -46,11 +46,6 @@ function render(request) {
   const refuse = element('button', { type: 'button', id: 'refuse', text: 'Refuse' });
   const hint = element('span', { class: 'hint' });
 
-  root.append(
-    element('h1', { text: `Do you trust ${request.app.name}?` }),
-    element('p', { class: 'sub', text: `${request.app.id} ${request.app.version}` }),
-  );
-
   if (trust.fingerprint !== undefined) {
     if (trust.size_bytes !== undefined) {
       root.append(element('p', { class: 'sub', text: sizeLine(trust.size_bytes) }));
@@ -78,6 +73,11 @@ function render(request) {
       ),
     );
   }
+
+  root.append(
+    element('h1', { text: `Do you trust ${request.app.name}?` }),
+    element('p', { class: 'sub', text: `${request.app.id} ${request.app.version}` }),
+  );
 
   accept.addEventListener('click', async () => {
     accept.disabled = true;

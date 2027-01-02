@@ -252,6 +252,29 @@ async fn identical_signed_reinstall_is_idempotent() {
 }
 
 #[tokio::test]
+async fn already_installed_repairs_missing_shortcut() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let scratch = Scratch::new();
+        let (bytes, key) = fixture("1.0.0", b"<html>one</html>");
+        let mut fake = Fake::new();
+        assert!(matches!(
+            perform(&scratch.0, bytes.clone(), &key, &mut fake)
+                .await
+                .unwrap(),
+            InstallOutcome::Installed(_)
+        ));
+        fake.artifacts.clear();
+        assert!(matches!(
+            perform(&scratch.0, bytes, &key, &mut fake).await.unwrap(),
+            InstallOutcome::AlreadyInstalled(_)
+        ));
+        assert!(fake.artifacts.contains_key("org.example.app"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn invalid_entry_is_rejected_without_mutation() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let scratch = Scratch::new();
@@ -601,6 +624,46 @@ async fn held_stable_gate_returns_busy_without_touching_existing_record() {
         );
         drop(gate);
         assert_eq!(record(&scratch.0), before);
+    })
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn interrupted_install_leftover_with_matching_hash_is_recovered() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let scratch = Scratch::new();
+        let (bytes, key) = fixture("1.0.0", b"<html>recovered</html>");
+        let dir = appdir(&scratch.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1.0.0.alef"), &bytes).unwrap();
+        let mut fake = Fake::new();
+        let outcome = perform(&scratch.0, bytes.clone(), &key, &mut fake)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, InstallOutcome::Installed(_)));
+        assert_eq!(record(&scratch.0).version, "1.0.0");
+        assert_eq!(std::fs::read(dir.join("1.0.0.alef")).unwrap(), bytes);
+        assert!(fake.artifacts.contains_key("org.example.app"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_install_leftover_with_mismatched_hash_is_refused() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let scratch = Scratch::new();
+        let (bytes, key) = fixture("1.0.0", b"<html>expected</html>");
+        let dir = appdir(&scratch.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1.0.0.alef"), b"different bytes").unwrap();
+        let mut fake = Fake::new();
+        let error = perform(&scratch.0, bytes, &key, &mut fake)
+            .await
+            .unwrap_err();
+        assert_eq!(error.category, "ALREADY_INSTALLED");
+        assert!(!dir.join("app.ktav").exists());
+        assert!(fake.artifacts.is_empty());
     })
     .await
     .unwrap();

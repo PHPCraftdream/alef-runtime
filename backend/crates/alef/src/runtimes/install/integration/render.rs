@@ -153,7 +153,7 @@ pub fn mac_launcher(artifact: &Artifact) -> io::Result<String> {
 /// Quote one argument according to the Windows C runtime command-line parsing algorithm.
 pub fn windows_arguments(package: &Path) -> io::Result<String> {
     let value = path_text(package)?;
-    let mut out = String::from("run \"");
+    let mut out = String::from("--from-shell run \"");
     let mut slashes = 0usize;
     for c in value.chars() {
         match c {
@@ -283,7 +283,7 @@ mod tests {
     fn windows_arguments_quote_hostile_path_and_append_run() {
         assert_eq!(
             windows_arguments(Path::new(r#"C:\Apps\A B\"x\\"#)).unwrap(),
-            r#"run "C:\Apps\A B\\\"x\\\\""#
+            r#"--from-shell run "C:\Apps\A B\\\"x\\\\""#
         );
     }
 

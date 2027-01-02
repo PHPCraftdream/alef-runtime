@@ -84,6 +84,18 @@ fn parse_prune_options(
 
 /// Executes a runtime command against an explicit store and returns its terminal report.
 pub fn run_in(command: &RuntimeCommand, root: &Path) -> Result<String, StoreError> {
+    let home = root.parent().unwrap_or(root);
+    run_in_with_context(command, home, root, None)
+}
+
+/// Executes a runtime command against an explicit store and home, keeping runtime
+/// versions referenced by installed applications and the autostart executable.
+pub(crate) fn run_in_with_context(
+    command: &RuntimeCommand,
+    home: &Path,
+    root: &Path,
+    autostart_exe: Option<&Path>,
+) -> Result<String, StoreError> {
     let mut output = String::new();
     match command {
         RuntimeCommand::List => {
@@ -109,7 +121,7 @@ pub fn run_in(command: &RuntimeCommand, root: &Path) -> Result<String, StoreErro
             let _ = writeln!(output, "{version}\t{}", binary.display());
         }
         RuntimeCommand::Prune { keep, dry_run } => {
-            let report = prune::prune_in(root, keep, *dry_run)?;
+            let report = prune::prune_home_in(home, root, keep, *dry_run, autostart_exe)?;
             for version in report.removed {
                 let _ = writeln!(output, "removed\t{version}");
             }
@@ -126,7 +138,16 @@ pub fn run_in(command: &RuntimeCommand, root: &Path) -> Result<String, StoreErro
 
 /// Executes a runtime command against the launcher's default store.
 pub fn run(command: &RuntimeCommand) -> Result<String, StoreError> {
-    run_in(command, &store::root())
+    let autostart_exe = alef_broker::autostart::native()
+        .ok()
+        .and_then(|autostart| autostart.status().ok())
+        .and_then(|status| match status {
+            alef_broker::autostart::Status::Enabled(entry) => Some(entry.exe),
+            _ => None,
+        });
+    let root = store::root();
+    let home = crate::consent::runtime_home();
+    run_in_with_context(command, &home, &root, autostart_exe.as_deref())
 }
 
 /// Explains incompatibility using one ordered store snapshot, without starting anything; the relaunch decision lives in relaunch::runtime.

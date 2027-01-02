@@ -106,6 +106,21 @@ fn dedup(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .filter(|p| seen.insert(p.clone()))
         .collect()
 }
+fn authority_for(identity: &Identity) -> Option<Authority> {
+    match identity.signer.as_deref() {
+        Some(s) if s.strip_prefix("pkg-signed:").is_some_and(hex64) => {
+            Some(Authority::SignedPackage {
+                fingerprint: s.strip_prefix("pkg-signed:").unwrap().to_owned(),
+            })
+        }
+        Some(s) if s.strip_prefix("pkg-unsigned:").is_some_and(hex64) => {
+            Some(Authority::UnsignedPackage {
+                archive_digest: s.strip_prefix("pkg-unsigned:").unwrap().to_owned(),
+            })
+        }
+        _ => None,
+    }
+}
 
 /// Uninstalls an application while holding its stable hash gate for the entire transaction.
 pub fn uninstall_in(
@@ -156,7 +171,8 @@ pub fn uninstall_in(
         None
     };
     let mut identities = Vec::<Identity>::new();
-    let mut targets = Vec::<PathBuf>::new();
+    let mut data_targets = Vec::<PathBuf>::new();
+    let mut meta_targets = Vec::<PathBuf>::new();
     if purge {
         if dir_exists {
             for entry in std::fs::read_dir(&dir).map_err(ioe)? {
@@ -208,40 +224,63 @@ pub fn uninstall_in(
             );
         }
         for identity in &identities {
-            let authority = match identity.signer.as_deref() {
-                Some(s) if s.strip_prefix("pkg-signed:").is_some_and(hex64) => {
-                    Authority::SignedPackage {
-                        fingerprint: s.strip_prefix("pkg-signed:").unwrap().to_owned(),
-                    }
-                }
-                Some(s) if s.strip_prefix("pkg-unsigned:").is_some_and(hex64) => {
-                    Authority::UnsignedPackage {
-                        archive_digest: s.strip_prefix("pkg-unsigned:").unwrap().to_owned(),
-                    }
-                }
-                _ => continue,
+            let Some(authority) = authority_for(identity) else {
+                continue;
             };
             let mut paths = package_path_vars(id).map_err(|e| err(e.message))?;
             alef_modules::namespace_paths(&mut paths, &bases.0, &bases.1, &bases.2, id, &authority);
             for p in [&paths.app_data, &paths.app_config, &paths.app_cache] {
-                collect_path(p, &mut targets)?;
+                collect_path(p, &mut data_targets)?;
             }
             let shadow = home.join("shadow").join(identity.key());
-            collect_path(&shadow, &mut targets)?;
+            collect_path(&shadow, &mut data_targets)?;
             let consent_file = home
                 .join("consent")
                 .join(format!("{}.ktav", identity.key()));
-            collect_path(&consent_file, &mut targets)?;
+            collect_path(&consent_file, &mut meta_targets)?;
         }
         let pin_path = trust::pin_path(&home.join("trust"), id);
-        collect_path(&pin_path, &mut targets)?;
+        collect_path(&pin_path, &mut meta_targets)?;
     }
-    targets = dedup(targets);
+    let data_targets = dedup(data_targets);
+    let meta_targets = dedup(meta_targets);
+    let mut running_locks = Vec::new();
+    if purge {
+        for identity in &identities {
+            let Some(authority) = authority_for(identity) else {
+                continue;
+            };
+            let mut paths = package_path_vars(id).map_err(|e| err(e.message))?;
+            alef_modules::namespace_paths(&mut paths, &bases.0, &bases.1, &bases.2, id, &authority);
+            let lock = crate::apps::data::lock_path(&paths.app_data);
+            if present(&lock)? {
+                if !crate::runtimes::store::is_regular_file(&lock) {
+                    return Err(err("application running lock is not a plain file"));
+                }
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock)
+                    .map_err(ioe)?;
+                match file.try_lock() {
+                    Ok(()) => running_locks.push(file),
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        return Err(InstallError::new(
+                            "BUSY",
+                            "application is running; close it before purging data",
+                            1,
+                        ));
+                    }
+                    Err(std::fs::TryLockError::Error(e)) => return Err(ioe(e)),
+                }
+            }
+        }
+    }
     let mut tree = Vec::new();
     if dir_exists {
         scan(&dir, 0, &mut tree)?;
     }
-    if !dir_exists && targets.is_empty() {
+    if !dir_exists && data_targets.is_empty() && meta_targets.is_empty() {
         if !integration.remove(id, None).map_err(ioe)? {
             return Err(InstallError::new(
                 "NOT_INSTALLED",
@@ -252,25 +291,30 @@ pub fn uninstall_in(
         drop(gate);
         return Ok(());
     }
+    for path in &data_targets {
+        announce(path).map_err(|e| err(format!("announce {}: {e}", path.display())))?;
+    }
+    remove_scanned(&data_targets)?;
     // Fail safely if the integration lookup reports no artifact; use the persisted record name, not its executable path.
     let removed = integration
         .remove(id, record.as_ref().map(|r| r.name.as_str()))
         .map_err(ioe)?;
-    if !removed && !dir_exists && targets.is_empty() {
+    if !removed && !dir_exists && data_targets.is_empty() && meta_targets.is_empty() {
         return Err(InstallError::new(
             "NOT_INSTALLED",
             "application artifacts were not installed",
             1,
         ));
     }
-    for path in &targets {
+    for path in &meta_targets {
         announce(path).map_err(|e| err(format!("announce {}: {e}", path.display())))?;
     }
+    remove_scanned(&meta_targets)?;
     drop(lock);
     if dir_exists {
         remove_scanned(&tree)?;
     }
-    remove_scanned(&targets)?;
+    drop(running_locks);
     drop(gate);
     Ok(())
 }

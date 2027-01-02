@@ -60,10 +60,17 @@ pub async fn install(
     let (prepared, bytes) = source::load_install(package).map_err(|e| {
         InstallError::new(e.category.unwrap_or("PACKAGE_INVALID"), e.detail, e.exit)
     })?;
-    let executable =
-        std::env::current_exe().map_err(|e| InstallError::new("APP_STORE", e.to_string(), 1))?;
     let id = prepared.manifest.id.clone();
     let home = runtime_home();
+    let executable = match crate::runtimes::store::ensure_launcher_in(&home, &crate::runtimes::store::root()) {
+        Ok(Some(launcher)) => launcher,
+        Ok(None) => std::env::current_exe()
+            .map_err(|e| InstallError::new("APP_STORE", e.to_string(), 1))?,
+        Err(crate::runtimes::store::StoreError::Store(e)) => {
+            return Err(InstallError::new("APP_STORE", e.to_string(), 1));
+        }
+        Err(e) => return Err(InstallError::new("APP_STORE", e.to_string(), 1)),
+    };
     let mut integration = integration::NativeIntegration::new();
     let inputs = TrustInputs {
         trust_key,

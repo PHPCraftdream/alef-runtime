@@ -21,6 +21,9 @@ pub const BINARY_NAME: &str = "alef.exe";
 #[cfg(not(windows))]
 pub const BINARY_NAME: &str = "alef";
 
+/// The version-independent launcher folder under the runtime home.
+pub const LAUNCHER_DIR: &str = "bin";
+
 /// The root folder of the runtime store under the launcher's runtime home.
 pub fn root() -> PathBuf {
     runtime_home().join("runtimes")
@@ -173,6 +176,132 @@ pub fn select_in(root: &Path, requirement: &str) -> io::Result<Option<Installed>
         .find(|entry| runtime_requirement_met(requirement, &entry.version)))
 }
 
+/// Syncs `bin_dir` best-effort on Unix and returns `Ok(Some(launcher))`.
+pub fn ensure_launcher_in(home: &Path, root: &Path) -> Result<Option<PathBuf>, StoreError> {
+    let installed = installed_in(root).map_err(StoreError::Store)?;
+    if installed.is_empty() {
+        return Ok(None);
+    }
+    let best = installed
+        .iter()
+        .max_by(|a, b| version_key(&a.version).cmp(&version_key(&b.version)))
+        .expect("non-empty installed list");
+    let bin_dir = home.join(LAUNCHER_DIR);
+    std::fs::create_dir_all(&bin_dir).map_err(StoreError::Store)?;
+    if !is_plain_directory(&bin_dir) {
+        return Err(StoreError::Store(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the launcher directory is not a plain directory",
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(StoreError::Store)?;
+    }
+    let launcher = bin_dir.join(BINARY_NAME);
+    if is_regular_file(&launcher) {
+        return Ok(Some(launcher));
+    }
+    let (temp, mut file) =
+        crate::runtimes::install::new_temp(&bin_dir).map_err(StoreError::Store)?;
+    let staged = (|| -> io::Result<()> {
+        let mut source = std::fs::File::open(&best.binary)?;
+        io::copy(&mut source, &mut file)?;
+        std::io::Write::flush(&mut file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = staged {
+        let _ = std::fs::remove_file(&temp);
+        return Err(StoreError::Store(error));
+    }
+    let published = publish_launcher(&temp, &launcher);
+    match published {
+        Ok(()) => {}
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            return Err(StoreError::Store(error));
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(&bin_dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(Some(launcher))
+}
+
+/// Publishes the staged launcher no-clobber: a lost race to an existing launcher is success.
+#[cfg(unix)]
+fn publish_launcher(temp: &Path, launcher: &Path) -> io::Result<()> {
+    match std::fs::hard_link(temp, launcher) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(temp);
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(temp);
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Publishes the staged launcher no-clobber: a lost race to an existing launcher is success.
+#[cfg(windows)]
+fn publish_launcher(temp: &Path, launcher: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let temp_wide: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let launcher_wide: Vec<u16> = launcher.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both vectors hold NUL-terminated UTF-16 paths and stay alive for the call;
+    // flags 0 never replace a destination.
+    if unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+            temp_wide.as_ptr(),
+            launcher_wide.as_ptr(),
+            0,
+        )
+    } != 0
+    {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::AlreadyExists || error.raw_os_error() == Some(183) {
+        let _ = std::fs::remove_file(temp);
+        return Ok(());
+    }
+    Err(error)
+}
+
+/// Publishes the staged launcher no-clobber on platforms without link/rename publishing.
+#[cfg(not(any(unix, windows)))]
+fn publish_launcher(_temp: &Path, _launcher: &Path) -> io::Result<()> {
+    Err(io::Error::other(
+        "launcher publication is not supported on this platform",
+    ))
+}
+
+/// The numeric `MAJOR.MINOR.PATCH` key used to order installed versions.
+fn version_key(version: &str) -> (u64, u64, u64) {
+    let mut parts = version.split('.');
+    let major = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+/// The version-independent launcher path under `home`.
+pub fn launcher_path_in(home: &Path) -> PathBuf {
+    home.join(LAUNCHER_DIR).join(BINARY_NAME)
+}
+
 /// The highest installed version that satisfies `requirement`, if any.
 pub fn select(requirement: &str) -> io::Result<Option<Installed>> {
     select_in(&root(), requirement)
@@ -284,6 +413,33 @@ mod tests {
             select_in(&temp.path().join("missing"), "^0.1").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn ensure_launcher_creates_version_independent_launcher_for_highest_installed() {
+        let temp = Scratch::new();
+        let home = temp.path().join("home");
+        let root = temp.path().join("store");
+        place(&root, "1.9.0");
+        place(&root, "1.10.0");
+        let launcher = ensure_launcher_in(&home, &root).unwrap();
+        assert_eq!(launcher, Some(home.join("bin").join(BINARY_NAME)));
+        let launcher = launcher.unwrap();
+        assert!(is_regular_file(&launcher));
+        assert_eq!(std::fs::read(&launcher).unwrap(), b"1.10.0");
+        place(&root, "2.0.0");
+        let launcher = ensure_launcher_in(&home, &root).unwrap();
+        assert_eq!(launcher, Some(home.join("bin").join(BINARY_NAME)));
+        assert!(is_regular_file(&launcher.unwrap()));
+    }
+
+    #[test]
+    fn ensure_launcher_returns_none_when_store_is_empty() {
+        let temp = Scratch::new();
+        let home = temp.path().join("home");
+        let root = temp.path().join("store");
+        assert_eq!(ensure_launcher_in(&home, &root).unwrap(), None);
+        assert!(!home.join("bin").exists());
     }
 
     #[cfg(unix)]

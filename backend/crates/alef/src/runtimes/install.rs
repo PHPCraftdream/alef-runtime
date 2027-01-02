@@ -62,14 +62,67 @@ pub fn install_in(root: &Path, version: &str, source_binary: &Path) -> Result<Pa
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))
             .map_err(StoreError::Store)?;
     }
-    create_and_publish(root, version, source_binary)
+    let (temp, mut guard) = stage_source(root, source_binary)?;
+    let result = create_and_publish(root, version, &temp);
+    if result.is_ok() {
+        guard.disarm();
+    }
+    result
+}
+
+/// Owns a staged temporary file and deletes it on drop unless disarmed.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// Relinquishes cleanup once the staged file has been published.
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Copies `source_binary` to a temp file in `root` before any version folder exists,
+/// returning the staged path and a guard that removes it on drop.
+fn stage_source(root: &Path, source_binary: &Path) -> Result<(PathBuf, TempFileGuard), StoreError> {
+    let (temp, mut file) = new_temp(root).map_err(StoreError::Store)?;
+    let guard = TempFileGuard::new(temp.clone());
+    let copied = (|| -> io::Result<()> {
+        let mut source = std::fs::File::open(source_binary)?;
+        io::copy(&mut source, &mut file)?;
+        file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = copied {
+        return Err(StoreError::Store(error));
+    }
+    Ok((temp, guard))
 }
 
 /// Only the successful creator owns rollback of the empty version folder.
 fn create_and_publish(
     root: &Path,
     version: &str,
-    source_binary: &Path,
+    source_temp: &Path,
 ) -> Result<PathBuf, StoreError> {
     let folder = root.join(version);
     if let Err(error) = std::fs::create_dir(&folder) {
@@ -87,7 +140,7 @@ fn create_and_publish(
             std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
                 .map_err(StoreError::Store)?;
         }
-        publish(root, &folder, version, source_binary)
+        publish(root, &folder, version, source_temp)
     })();
     if result.is_err() {
         let _ = std::fs::remove_dir(&folder);
@@ -95,12 +148,12 @@ fn create_and_publish(
     result
 }
 
-/// Copies the source through a temp file in `folder`'s parent and publishes no-clobber.
+/// Publishes the staged temp file into `folder` no-clobber, removing the temp on error.
 fn publish(
     root: &Path,
     folder: &Path,
     version: &str,
-    source_binary: &Path,
+    source_temp: &Path,
 ) -> Result<PathBuf, StoreError> {
     store::check_root(root).map_err(StoreError::Store)?;
     if !store::is_plain_directory(folder) {
@@ -109,35 +162,18 @@ fn publish(
             "the version folder is not a plain directory",
         )));
     }
-    let (temp, mut file) = new_temp(root).map_err(StoreError::Store)?;
     let cleanup = |result: Result<PathBuf, StoreError>| -> Result<PathBuf, StoreError> {
-        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_file(source_temp);
         result
     };
-    let copied = || -> io::Result<()> {
-        let mut source = std::fs::File::open(source_binary)?;
-        io::copy(&mut source, &mut file)?;
-        file.flush()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-        }
-        file.sync_all()?;
-        Ok(())
-    }();
-    drop(file);
-    if let Err(error) = copied {
-        return cleanup(Err(StoreError::Store(error)));
-    }
     let final_path = folder.join(BINARY_NAME);
     #[cfg(unix)]
-    if let Err(error) = std::fs::hard_link(&temp, &final_path) {
+    if let Err(error) = std::fs::hard_link(source_temp, &final_path) {
         return cleanup(cleanup_result(version, error));
     }
     #[cfg(windows)]
     {
-        let temp_wide = wide(&temp);
+        let temp_wide = wide(source_temp);
         let final_wide = wide(&final_path);
         // SAFETY: both vectors hold NUL-terminated UTF-16 paths and remain alive
         // throughout this synchronous call; flags 0 never replace a destination.
@@ -158,7 +194,7 @@ fn publish(
         let error = io::Error::other("runtime installation is not supported on this platform");
         return cleanup(Err(StoreError::Store(error)));
     }
-    settle(folder, &temp);
+    settle(folder, source_temp);
     Ok(final_path)
 }
 
@@ -325,13 +361,36 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_copy_leaves_no_empty_version_folder_and_allows_retry() {
+        let temp = Scratch::new();
+        let scratch = Scratch::new();
+        let root = temp.path();
+        let missing = scratch.path().join("missing");
+        let error = install_in(root, "1.0.0", &missing).unwrap_err();
+        assert!(matches!(error, StoreError::InvalidArgument(_)));
+        assert!(!root.join("1.0.0").exists());
+        assert!(no_temp_files(root));
+        let error = stage_source(root, &missing).unwrap_err();
+        assert!(matches!(error, StoreError::Store(_)));
+        assert!(!root.join("1.0.0").exists());
+        assert!(no_temp_files(root));
+        let source = fake_binary(scratch.path(), "alef.bin", 3);
+        let final_path = install_in(root, "1.0.0", &source).unwrap();
+        assert_eq!(final_path, root.join("1.0.0").join(BINARY_NAME));
+        assert!(is_regular_file(&final_path));
+        assert_eq!(std::fs::read(&final_path).unwrap(), vec![3; 8]);
+        assert!(no_temp_files(root));
+    }
+
+    #[test]
     fn install_leaves_no_temporary_file_after_a_failed_publication() {
         let temp = Scratch::new();
         let scratch = Scratch::new();
         let root = temp.path();
         place(root, "1.0.0", b"AAAA");
         let source = fake_binary(scratch.path(), "alef.bin", 4);
-        let error = publish(root, &root.join("1.0.0"), "1.0.0", &source).unwrap_err();
+        let (temp_path, _guard) = stage_source(root, &source).unwrap();
+        let error = publish(root, &root.join("1.0.0"), "1.0.0", &temp_path).unwrap_err();
         assert!(matches!(error, StoreError::AlreadyInstalled(_)));
         assert_eq!(
             std::fs::read(root.join("1.0.0").join(BINARY_NAME)).unwrap(),

@@ -324,24 +324,34 @@ pub fn decide(
     inputs: &TrustInputs,
     ask: &mut dyn FnMut(&TrustQuestion) -> Result<bool, String>,
 ) -> Result<TrustOutcome, TrustFailure> {
+    if let Some(key) = &inputs.trust_key {
+        if !hex64(key) {
+            return Err(TrustFailure::BadTrustKey(
+                "--trust-key must be the fingerprint of the signer of this package: \
+                 it must be 64 lowercase hex"
+                    .to_owned(),
+            ));
+        }
+        match signer {
+            Some((_, fingerprint)) if key == fingerprint => {}
+            Some(_) => {
+                return Err(TrustFailure::BadTrustKey(
+                    "--trust-key must be the fingerprint of the signer of this package: \
+                     it does not match the signer of this package"
+                        .to_owned(),
+                ));
+            }
+            None => {
+                return Err(TrustFailure::BadTrustKey(
+                    "--trust-key must be the fingerprint of the signer of this package: \
+                     this package is not signed"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
     match signer {
         Some((public_key, fingerprint)) => {
-            if let Some(key) = &inputs.trust_key {
-                if !hex64(key) {
-                    return Err(TrustFailure::BadTrustKey(
-                        "--trust-key must be the fingerprint of the signer of this package: \
-                         it must be 64 lowercase hex"
-                            .to_owned(),
-                    ));
-                }
-                if key != fingerprint {
-                    return Err(TrustFailure::BadTrustKey(
-                        "--trust-key must be the fingerprint of the signer of this package: \
-                         it does not match the signer of this package"
-                            .to_owned(),
-                    ));
-                }
-            }
             let existing = load(folder, app_id).map_err(TrustFailure::Store)?;
             let first = existing.is_none();
             let mut asked = false;
@@ -982,5 +992,45 @@ mod tests {
             "the ask already showed it"
         );
         assert_eq!(first_launch_line(false, false, 1), None, "no first launch");
+    }
+
+    #[test]
+    fn a_trust_key_on_an_unsigned_package_is_refused_even_with_allow_unsigned() {
+        let folder = tempfile::tempdir().unwrap();
+        let key = key('a');
+        let questions = std::cell::RefCell::new(Vec::new());
+        for allow_unsigned in [false, true] {
+            let failure = decide(
+                folder.path(),
+                ID,
+                None,
+                "digest",
+                &TrustInputs {
+                    trust_key: Some(fp(&key)),
+                    allow_unsigned,
+                    package_size: 0,
+                },
+                &mut recorder(&questions, true),
+            )
+            .unwrap_err();
+            assert!(matches!(failure, TrustFailure::BadTrustKey(_)));
+            assert_eq!(failure.exit(), 2);
+            assert!(failure.to_string().contains("not signed"));
+            assert!(questions.borrow().is_empty());
+        }
+        let allowed = decide(
+            folder.path(),
+            ID,
+            None,
+            "digest",
+            &TrustInputs {
+                trust_key: None,
+                allow_unsigned: true,
+                package_size: 0,
+            },
+            &mut recorder(&questions, true),
+        )
+        .unwrap();
+        assert_eq!(allowed, TrustOutcome::UnsignedAllowed);
     }
 }

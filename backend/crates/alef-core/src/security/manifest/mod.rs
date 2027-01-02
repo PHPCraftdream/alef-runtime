@@ -450,6 +450,12 @@ impl Manifest {
         if manifest.version.trim().is_empty() {
             return Err(invalid("version", "must not be empty"));
         }
+        if manifest.name.chars().count() > 64 || has_disallowed_display_char(&manifest.name) {
+            return Err(invalid(
+                "name",
+                "must be at most 64 characters without control or bidirectional characters",
+            ));
+        }
         for (index, window) in manifest.windows.iter().enumerate() {
             window
                 .check()
@@ -516,6 +522,20 @@ impl Manifest {
         }
         Ok(manifest)
     }
+}
+
+fn has_disallowed_display_char(value: &str) -> bool {
+    value.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    })
 }
 
 /// A type of files the application may open on a double click: the opened file comes as the
@@ -895,6 +915,27 @@ mod mode_tests {
         for extra in ["console: true", "entry: /choose.html"] {
             let err = error(&format!("{MINIMAL}\nmodes: []\n{extra}\n"));
             assert!(err.message.contains("needs windows: []"), "{err:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod name_limit_tests {
+    use super::*;
+
+    #[test]
+    fn manifest_name_enforces_length_and_forbids_control_and_bidi_chars() {
+        let base = |name: &str| format!("id: org.example.app\nname: {name}\nversion:: 1.0.0\n");
+        assert!(Manifest::from_ktav_str(&base("Example")).is_ok());
+        assert!(Manifest::from_ktav_str(&base(&"a".repeat(64))).is_ok());
+        assert!(Manifest::from_ktav_str(&base("")).is_ok());
+
+        assert!(Manifest::from_ktav_str(&base(&"a".repeat(65))).is_err());
+        for bad in ["bad\nname", "bad\rname", "bad\x1bname", "bad\u{202E}name", "bad\u{2066}name"] {
+            assert!(
+                Manifest::from_ktav_str(&base(bad)).is_err(),
+                "must reject {bad:?}"
+            );
         }
     }
 }

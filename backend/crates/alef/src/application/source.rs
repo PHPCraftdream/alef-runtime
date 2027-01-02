@@ -3,7 +3,7 @@
 //! or a package file verified before anything is trusted.
 use std::{
     fmt,
-    io::{Cursor, Read},
+    io::{Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 
 use crate::plan::MANIFEST_FILE;
 
+/// Hard ceiling on the raw package file, matching the format-1 archive limit.
+const MAX_ARCHIVE_SIZE: u64 = 2304 * 1024 * 1024;
 /// Any single package entry larger than this is refused before it is read.
 pub const ASSET_LIMIT: u64 = 64 * 1024 * 1024;
 /// The manifest is metadata: a much tighter bound than an asset.
@@ -207,7 +209,20 @@ fn prepare_snapshot(
         return Err(not_a_package(path));
     }
     let size = meta.len();
-    let Ok(need) = usize::try_from(size) else {
+    // Refuse an oversized file before allocating or reading its body: the snapshot is bounded.
+    if size > MAX_ARCHIVE_SIZE {
+        return Err(package_failure(&PackageError::ArchiveSizeLimit));
+    }
+    // `NOT_A_PACKAGE` is for input that is not a ZIP at all; probe the four-byte magic
+    // before allocating the snapshot, so a non-archive never costs its full size.
+    let magic = read_magic(&mut file).map_err(io_failure)?;
+    if magic.len() < 4
+        || (!magic.starts_with(b"PK\x03\x04") && !magic.starts_with(b"PK\x05\x06"))
+    {
+        return Err(not_a_package(path));
+    }
+    file.seek(SeekFrom::Start(0)).map_err(io_failure)?;
+    let Ok(need) = usize::try_from(size + 1) else {
         return Err(run_limit(
             "the package is larger than the address space of this machine",
         ));
@@ -216,26 +231,21 @@ fn prepare_snapshot(
     bytes
         .try_reserve_exact(need)
         .map_err(|_| run_limit(format!("cannot allocate {size} bytes for the package")))?;
-    file.read_to_end(&mut bytes).map_err(io_failure)?;
+    (&mut file)
+        .take(size + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_failure)?;
+    // A file that shrank or grew between metadata and the bounded read is not one snapshot.
+    if bytes.len() as u64 != size {
+        return Err(package_failure(&PackageError::SnapshotLengthChanged));
+    }
     let archive_digest = format!("{:x}", Sha256::digest(&bytes));
     let retained_bytes = if install {
-        let mut snapshot = Vec::new();
-        snapshot.try_reserve_exact(bytes.len()).map_err(|_| {
-            run_limit(format!(
-                "cannot allocate {} bytes for the package",
-                bytes.len()
-            ))
-        })?;
-        snapshot.extend_from_slice(&bytes);
+        let snapshot = bytes.clone();
         Some(snapshot)
     } else {
         None
     };
-    // `NOT_A_PACKAGE` is for input that is not a ZIP at all; a recognizable ZIP that fails
-    // the strict profile stays a format failure.
-    if !bytes.starts_with(b"PK\x03\x04") && !bytes.starts_with(b"PK\x05\x06") {
-        return Err(not_a_package(path));
-    }
     let mut package =
         alef_package::Package::from_bytes(bytes).map_err(|error| package_failure(&error))?;
 
@@ -314,6 +324,18 @@ fn prepare_snapshot(
         )));
     }
 
+    // Every asset under the selected root is bounded before any read, so a huge declared
+    // entry is refused instead of being decompressed into memory later.
+    let oversized_asset = package
+        .names()
+        .filter(|name| name.starts_with(&prefix))
+        .find(|name| package.entry_size(name).is_some_and(|size| size > ASSET_LIMIT));
+    if let Some(name) = oversized_asset {
+        return Err(run_limit(format!(
+            "asset {name:?} exceeds {ASSET_LIMIT} bytes"
+        )));
+    }
+
     let icon_png = match package.read_limited("icon.png", ICON_LIMIT) {
         Ok(bytes) => {
             check_png_dimensions(&bytes)?;
@@ -351,6 +373,22 @@ fn prepare_snapshot(
         },
         retained_bytes,
     ))
+}
+
+/// Reads up to the first four bytes, retrying `Interrupted`, so a file's magic can be
+/// classified before its full size is ever allocated.
+fn read_magic(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
+    let mut magic = [0u8; 4];
+    let mut filled = 0;
+    while filled < magic.len() {
+        match file.read(&mut magic[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(magic[..filled].to_vec())
 }
 
 /// Bounds the PNG dimensions before anything decodes or allocates for the image.
@@ -846,6 +884,38 @@ mod tests {
             prepared.package.read("dist/index.html").expect("entry"),
             b"<html></html>".to_vec()
         );
+    }
+
+    #[test]
+    fn oversized_file_is_refused_before_allocation_and_reading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("huge.alef");
+        let file = std::fs::File::create(&path).expect("create the sparse file");
+        file.set_len(MAX_ARCHIVE_SIZE + 1).expect("grow the file");
+        drop(file);
+        let failure = category_of(load(&path));
+        assert_eq!(failure.category, Some("PACKAGE_RUN_LIMIT"));
+        assert!(failure.detail.contains("2304 MiB"));
+    }
+
+    #[test]
+    fn empty_file_is_not_a_package() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let failure = category_of(load_bytes(dir.path(), b""));
+        assert_eq!(failure.category, Some("NOT_A_PACKAGE"));
+        assert_eq!(failure.exit, 2);
+    }
+
+    #[test]
+    fn install_load_returns_the_verified_snapshot_bytes() {
+        let files = default_files();
+        let bytes = support::zip(&referenced(&files));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("app.alef");
+        std::fs::write(&path, &bytes).expect("write the package");
+        let (prepared, snapshot) = load_install(&path).expect("installation snapshot");
+        assert_eq!(prepared.size_bytes, snapshot.len() as u64);
+        assert_eq!(snapshot, bytes);
     }
 
     #[test]

@@ -86,25 +86,22 @@ fn artifact(record: &AppRecord, dir: &Path, executable: &Path) -> Artifact {
         icon: record.icon.as_ref().map(|_| dir.join("icon.png")),
     }
 }
-fn stored_package_bytes(path: &Path) -> Result<Option<Vec<u8>>, InstallError> {
+fn file_sha256(path: &Path) -> Result<Option<String>, InstallError> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error(e)),
     };
-    let size = file.metadata().map_err(io_error)?.len();
-    let mut bytes = Vec::new();
-    if let Ok(need) = usize::try_from(size) {
-        bytes.try_reserve_exact(need).map_err(|_| {
-            error(
-                "APP_STORE",
-                format!("cannot allocate {size} bytes for the stored package"),
-                1,
-            )
-        })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(io_error)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
     }
-    file.read_to_end(&mut bytes).map_err(io_error)?;
-    Ok(Some(bytes))
+    Ok(Some(format!("{:x}", hasher.finalize())))
 }
 
 fn plain_file_bytes(path: &Path) -> Result<Option<Vec<u8>>, InstallError> {
@@ -208,7 +205,8 @@ pub async fn install_in(
             2,
         ));
     }
-    if format!("{:x}", Sha256::digest(&bytes)) != prepared.archive_digest {
+    let incoming_digest = format!("{:x}", Sha256::digest(&bytes));
+    if incoming_digest != prepared.archive_digest {
         return Err(error(
             "PACKAGE_INVALID",
             "archive bytes do not match the verified snapshot",
@@ -336,10 +334,10 @@ pub async fn install_in(
             }
             std::cmp::Ordering::Equal
                 if old_record.version == version
-                    && stored_package_bytes(&app_dir.join(&old_record.package))
+                    && file_sha256(&app_dir.join(&old_record.package))
                         .map_err(|e| e)?
                         .as_deref()
-                        == Some(bytes.as_slice()) =>
+                        == Some(incoming_digest.as_str()) =>
             {
                 decide_with_asker(
                     &home.join("trust"),
@@ -353,6 +351,9 @@ pub async fn install_in(
                     asker,
                 )
                 .map_err(trust_error)?;
+                integration
+                    .install(&artifact(old_record, &app_dir, executable))
+                    .map_err(io_error)?;
                 return Ok(InstallOutcome::AlreadyInstalled(old_record.clone()));
             }
             std::cmp::Ordering::Equal => {
@@ -365,7 +366,19 @@ pub async fn install_in(
             std::cmp::Ordering::Greater => (),
         }
     }
+    let mut reuse_existing_package = false;
     match std::fs::symlink_metadata(&package_path) {
+        Ok(_) if old.is_none() && crate::runtimes::store::is_regular_file(&package_path) => {
+            if file_sha256(&package_path)?.as_deref() == Some(incoming_digest.as_str()) {
+                reuse_existing_package = true;
+            } else {
+                return Err(error(
+                    "ALREADY_INSTALLED",
+                    "version package path already exists",
+                    2,
+                ));
+            }
+        }
         Ok(_) => {
             return Err(error(
                 "ALREADY_INSTALLED",
@@ -415,13 +428,15 @@ pub async fn install_in(
         asker,
     )
     .map_err(trust_error)?;
-    publish_bytes_no_replace(&app_dir, &package_path, &bytes).map_err(|e| {
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            error("ALREADY_INSTALLED", "package already exists", 2)
-        } else {
-            io_error(e)
-        }
-    })?;
+    if !reuse_existing_package {
+        publish_bytes_no_replace(&app_dir, &package_path, &bytes).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                error("ALREADY_INSTALLED", "package already exists", 2)
+            } else {
+                io_error(e)
+            }
+        })?;
+    }
     let icon_result = match icon_png.as_deref() {
         Some(icon) => replace_record(&app_dir, &icon_path, icon),
         None if old_icon.is_some() => std::fs::remove_file(&icon_path),

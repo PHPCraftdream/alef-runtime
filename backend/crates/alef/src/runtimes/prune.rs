@@ -24,7 +24,8 @@ pub struct PruneReport {
     pub removed: Vec<String>,
     /// Versions a real run would remove (a dry run removes nothing).
     pub would_remove: Vec<String>,
-    /// Versions kept on disk because the safety walk found a link or worse.
+    /// Versions kept on disk because the safety walk found a link or worse,
+    /// or because removal failed.
     pub skipped: Vec<(String, String)>,
 }
 
@@ -76,8 +77,10 @@ pub fn prune_in(root: &Path, keep: &[String], dry_run: bool) -> Result<PruneRepo
         if dry_run {
             report.would_remove.push(name);
         } else {
-            std::fs::remove_dir_all(entry.path()).map_err(StoreError::Store)?;
-            report.removed.push(name);
+            match std::fs::remove_dir_all(entry.path()) {
+                Ok(()) => report.removed.push(name),
+                Err(error) => report.skipped.push((name, error.to_string())),
+            }
         }
     }
     sort_versions(&mut report.removed);
@@ -133,6 +136,71 @@ pub fn prune(keep: &[String], dry_run: bool) -> Result<PruneReport, StoreError> 
     prune_in(&crate::runtimes::store::root(), keep, dry_run)
 }
 
+/// Extracts the runtime version from `<root>/<MAJOR.MINOR.PATCH>/<anything>` if the
+/// executable lives inside `root`.
+pub(crate) fn referenced_version(root: &Path, executable: &Path) -> Option<String> {
+    let rel = executable.strip_prefix(root).ok()?;
+    let mut components = rel.components();
+    let version = components.next()?.as_os_str().to_str()?;
+    components.next()?;
+    if is_plain_semver(version) {
+        Some(version.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Adds every version referenced by an installed application record to `keep`.
+fn collect_app_referenced_versions(home: &Path, root: &Path, keep: &mut HashSet<String>) {
+    let apps_dir = home.join("apps");
+    match std::fs::symlink_metadata(&apps_dir) {
+        Ok(_) if is_plain_directory(&apps_dir) => {}
+        _ => return,
+    }
+    let Ok(listing) = crate::install::list_records(&apps_dir) else {
+        return;
+    };
+    for entry in listing {
+        if let crate::install::AppListing::Installed(record) = entry {
+            if let Some(version) = referenced_version(root, &record.executable) {
+                keep.insert(version);
+            }
+        }
+    }
+}
+
+/// [`prune_in`] keeping every version referenced by installed applications and
+/// the optional autostart executable in addition to `keep`.
+pub fn prune_home_in(
+    home: &Path,
+    root: &Path,
+    keep: &[String],
+    dry_run: bool,
+    autostart_exe: Option<&Path>,
+) -> Result<PruneReport, StoreError> {
+    let mut extended = keep.to_vec();
+    let mut referenced = HashSet::new();
+    collect_app_referenced_versions(home, root, &mut referenced);
+    extended.extend(referenced);
+    if let Some(exe) = autostart_exe {
+        if let Some(version) = referenced_version(root, exe) {
+            extended.push(version);
+        }
+    }
+    prune_in(root, &extended, dry_run)
+}
+
+/// [`prune_home_in`] with `home` derived from the store root.
+pub fn prune_with_autostart(
+    root: &Path,
+    keep: &[String],
+    dry_run: bool,
+    autostart_exe: Option<&Path>,
+) -> Result<PruneReport, StoreError> {
+    let home = root.parent().unwrap_or(root);
+    prune_home_in(home, root, keep, dry_run, autostart_exe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +214,62 @@ mod tests {
 
     fn exists(root: &Path, version: &str) -> bool {
         root.join(version).join(BINARY_NAME).is_file()
+    }
+
+    #[test]
+    fn prune_home_keeps_versions_referenced_by_app_records_and_autostart() {
+        use sha2::Digest as _;
+        let temp = Scratch::new();
+        let home = temp.path();
+        let root = home.join("runtimes");
+        for version in ["1.0.0", "1.1.0", "1.2.0", "2.0.0"] {
+            place(&root, version);
+        }
+        let id = "org.example.app";
+        let app_dir = home
+            .join("apps")
+            .join(format!("{:x}", sha2::Sha256::digest(id.as_bytes())));
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("1.0.0.alef"), b"package").unwrap();
+        let record = crate::install::AppRecord {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            version: "1.0.0".to_owned(),
+            icon: None,
+            package: "1.0.0.alef".to_owned(),
+            executable: root.join("1.0.0").join(BINARY_NAME),
+            installed_time: 0,
+        };
+        std::fs::write(
+            app_dir.join("app.ktav"),
+            alef_core::security::permissions::store::to_bytes(&record).unwrap(),
+        )
+        .unwrap();
+        let report = prune_home_in(
+            home,
+            &root,
+            &[],
+            false,
+            Some(&root.join("1.1.0").join(BINARY_NAME)),
+        )
+        .unwrap();
+        assert_eq!(report.removed, ["1.2.0", "2.0.0"]);
+        assert!(exists(&root, "1.0.0"));
+        assert!(exists(&root, "1.1.0"));
+        assert!(!root.join("1.2.0").exists());
+        assert!(!root.join("2.0.0").exists());
+    }
+
+    #[test]
+    fn prune_home_still_removes_unreferenced_versions() {
+        let temp = Scratch::new();
+        let home = temp.path();
+        let root = home.join("runtimes");
+        place(&root, "1.0.0");
+        let report = prune_home_in(home, &root, &[], false, Some(Path::new("/usr/bin/alef")))
+            .unwrap();
+        assert_eq!(report.removed, ["1.0.0"]);
+        assert!(!root.join("1.0.0").exists());
     }
 
     #[test]
@@ -266,6 +390,48 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(std::fs::read(sentinel).unwrap(), b"untouched");
+    }
+
+    #[cfg(unix)]
+    struct RestoreMode(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn prune_skips_a_busy_version_and_continues_removing_others() {
+        let temp = Scratch::new();
+        let root = temp.path();
+        place(root, "1.0.0");
+        place(root, "2.0.0");
+        let locked = root.join("1.0.0").join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let busy = locked.join("busy");
+        std::fs::write(&busy, b"busy").unwrap();
+        #[cfg(windows)]
+        let _handle = std::fs::File::open(&busy).unwrap();
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        #[cfg(unix)]
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+            RestoreMode(locked.clone())
+        };
+        let report = prune_in(root, &[], false).unwrap();
+        assert_eq!(report.removed, ["2.0.0"]);
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].0, "1.0.0");
+        assert!(!root.join("2.0.0").exists());
+        assert!(root.join("1.0.0").is_dir());
     }
 
     #[test]
