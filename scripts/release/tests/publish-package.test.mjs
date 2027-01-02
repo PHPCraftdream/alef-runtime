@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { copyInto, stagedManifest } from '../publish-package.mjs';
+import { copyInto, decidePublish, publishedIntegrity, registryVersionUrl, stagedManifest } from '../publish-package.mjs';
 
 const manifest = name => ({ name, files: ['dist', 'README.md'] });
 
@@ -55,6 +55,58 @@ test('a_package_staged_whole_keeps_its_scripts_because_its_sources_are_staged_to
 test('the_runtime_placeholder_of_optional_dependencies_resolves_to_the_release_version', () => {
   const staged = stagedManifest({ name: 'm', optionalDependencies: { a: 'workspace-version-placeholder', b: '9.9.9' } }, '2.0.0');
   assert.deepEqual(staged.optionalDependencies, { a: '2.0.0', b: '9.9.9' });
+});
+
+test('the_workspace_placeholder_resolves_in_dependencies_as_well_as_optional_dependencies', () => {
+  const staged = stagedManifest({
+    name: 'm',
+    dependencies: { a: 'workspace-version-placeholder', b: '1.0.0' },
+    optionalDependencies: { c: 'workspace-version-placeholder', d: '9.9.9' },
+  }, '2.0.0');
+  assert.deepEqual(staged.dependencies, { a: '2.0.0', b: '1.0.0' });
+  assert.deepEqual(staged.optionalDependencies, { c: '2.0.0', d: '9.9.9' });
+});
+
+test('decidePublish_publishes_an_absent_version_skips_an_equal_one_and_rejects_a_different_integrity', () => {
+  assert.equal(decidePublish({ name: 'x', version: '1.0.0', localIntegrity: 'sha512-a', remoteIntegrity: undefined }), 'publish');
+  assert.equal(decidePublish({ name: 'x', version: '1.0.0', localIntegrity: 'sha512-a', remoteIntegrity: 'sha512-a' }), 'skip');
+  assert.throws(
+    () => decidePublish({ name: '@alef-runtime/mcp', version: '1.2.3', localIntegrity: 'sha512-local', remoteIntegrity: 'sha512-remote' }),
+    error => error.message.includes('@alef-runtime/mcp@1.2.3')
+      && error.message.includes('sha512-local') && error.message.includes('sha512-remote'),
+  );
+});
+
+test('publishedIntegrity_reads_the_registry_maps_404_to_absent_and_rejects_errors', async () => {
+  const url = registryVersionUrl('@alef-runtime/mcp', '1.2.3', 'https://registry.example/');
+  assert.equal(url, 'https://registry.example/@alef-runtime%2Fmcp/1.2.3');
+  const calls = [];
+  const fakeFetch = response => async (requested, options) => {
+    calls.push({ requested, options });
+    return response;
+  };
+  const integrity = await publishedIntegrity(
+    '@alef-runtime/mcp', '1.2.3',
+    fakeFetch({ status: 200, ok: true, json: async () => ({ dist: { integrity: 'sha512-ok' } }) }),
+    'https://registry.example',
+  );
+  assert.equal(integrity, 'sha512-ok');
+  assert.equal(calls[0].requested, url);
+  assert.equal(calls[0].options.headers.accept, 'application/json');
+  const missing = await publishedIntegrity(
+    '@alef-runtime/mcp', '1.2.3',
+    fakeFetch({ status: 404, ok: false, json: async () => ({}) }),
+    'https://registry.example',
+  );
+  assert.equal(missing, undefined);
+  await assert.rejects(
+    publishedIntegrity(
+      '@alef-runtime/mcp', '1.2.3',
+      fakeFetch({ status: 500, ok: false, json: async () => ({}) }),
+      'https://registry.example',
+    ),
+    /500/,
+  );
 });
 
 // The directories of one staging: the package, the root of the sources (the license texts) and the staging.

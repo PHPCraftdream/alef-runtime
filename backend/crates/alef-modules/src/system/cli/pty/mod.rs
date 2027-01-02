@@ -409,7 +409,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), AlefError> {
                 return Err(super::dead(None).await);
             }
             size(args.cols, args.rows)?;
-            let env = super::spawn::check_env(args.env, super::wildcard(&ctx))?;
+            let env = super::spawn::check_env(args.env, super::wildcard(&ctx), false)?;
             let cwd = super::cwd_of(&ctx, &args.cwd).await?;
             let program = super::resolve_program(args.program.clone()).await?;
             crate::json(

@@ -162,8 +162,7 @@ fn opened_path(_: &File) -> std::io::Result<PathBuf> {
 /// What `fs.readDir` lists at most: a bigger folder is for `fs.readDirStream`.
 pub(super) const MAX_ENTRIES: usize = 100_000;
 
-fn kind_of(meta: &Metadata) -> FileKind {
-    let kind = meta.file_type();
+fn file_kind(kind: std::fs::FileType) -> FileKind {
     if kind.is_dir() {
         FileKind::Dir
     } else if kind.is_symlink() {
@@ -173,6 +172,10 @@ fn kind_of(meta: &Metadata) -> FileKind {
     } else {
         FileKind::Other
     }
+}
+
+fn kind_of(meta: &Metadata) -> FileKind {
+    file_kind(meta.file_type())
 }
 
 fn millis(time: std::io::Result<SystemTime>) -> Option<f64> {
@@ -192,7 +195,12 @@ fn is_folder(place: &Place) -> bool {
     fs::metadata(&place.real).is_ok_and(|meta| meta.is_dir())
 }
 
-/// A file opened for a handle: checked like every other open, and made empty only after the check.
+#[cfg(unix)]
+fn nonblock(options: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(libc::O_NONBLOCK);
+}
+
 pub(super) fn open_for_handle(
     place: &Place,
     options: &OpenOptions,
@@ -202,7 +210,20 @@ pub(super) fn open_for_handle(
     if is_folder(place) {
         return Err(coded(ErrorCode::IsADirectory));
     }
-    let file = checked_open(&place.real, options, |options, path| options.open(path))?;
+    #[cfg(unix)]
+    let owned_opts = {
+        let mut opts = options.clone();
+        nonblock(&mut opts);
+        opts
+    };
+    #[cfg(unix)]
+    let opts = &owned_opts;
+    #[cfg(not(unix))]
+    let opts = options;
+    let file = checked_open(&place.real, opts, |o, path| o.open(path))?;
+    if !file.metadata().map_err(fault)?.is_file() {
+        return Err(invalid("only regular files can be opened"));
+    }
     if truncate {
         file.set_len(0).map_err(fault)?;
     }
@@ -214,12 +235,16 @@ pub(super) fn read_file(place: &Place, limit: u64) -> Result<Vec<u8>, AlefError>
     if is_folder(place) {
         return Err(coded(ErrorCode::IsADirectory));
     }
-    let file = checked_open(
-        &place.real,
-        OpenOptions::new().read(true),
-        |options, path| options.open(path),
-    )?;
-    let size = file.metadata().map_err(fault)?.len();
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    nonblock(&mut opts);
+    let file = checked_open(&place.real, &opts, |o, path| o.open(path))?;
+    let meta = file.metadata().map_err(fault)?;
+    if !meta.is_file() {
+        return Err(invalid("only regular files can be read"));
+    }
+    let size = meta.len();
     if size > limit {
         return Err(too_big(limit));
     }
@@ -300,6 +325,18 @@ pub(super) fn stat(place: &Place, follow: bool) -> Result<FileStat, AlefError> {
     Ok(file_stat(&meta))
 }
 
+fn hidden_name(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = name;
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        name.starts_with('.')
+    }
+}
+
 /// Whether the desktop hides the entry: by its attribute, elsewhere also by the dot of its name.
 fn hidden(name: &str, meta: &Metadata) -> bool {
     #[cfg(windows)]
@@ -317,7 +354,51 @@ fn hidden(name: &str, meta: &Metadata) -> bool {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = meta;
-        name.starts_with('.')
+        hidden_name(name)
+    }
+}
+
+fn build_dir_entry(
+    place: &Place,
+    name: String,
+    meta: std::io::Result<Metadata>,
+    file_type: impl FnOnce() -> std::io::Result<std::fs::FileType>,
+) -> Result<Option<DirEntry>, AlefError> {
+    let build = |kind, size, modified, hidden, readonly| DirEntry {
+        path: place.shown_entry(&name).to_string_lossy().into_owned(),
+        kind,
+        size,
+        modified,
+        hidden,
+        readonly,
+        name: name.clone(),
+    };
+    match meta {
+        Ok(meta) => Ok(Some(build(
+            kind_of(&meta),
+            size_of(&meta),
+            millis(meta.modified()),
+            hidden(&name, &meta),
+            meta.permissions().readonly(),
+        ))),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => match file_type() {
+            Ok(ft) => Ok(Some(build(
+                file_kind(ft),
+                0,
+                None,
+                hidden_name(&name),
+                false,
+            ))),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(_) => Ok(Some(build(
+                FileKind::Other,
+                0,
+                None,
+                hidden_name(&name),
+                false,
+            ))),
+        },
     }
 }
 
@@ -327,21 +408,8 @@ fn entry_of(
     entry: std::io::Result<fs::DirEntry>,
 ) -> Result<Option<DirEntry>, AlefError> {
     let entry = entry.map_err(fault)?;
-    let meta = match entry.metadata() {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(fault(error)),
-    };
     let name = entry.file_name().to_string_lossy().into_owned();
-    Ok(Some(DirEntry {
-        path: place.shown_entry(&name).to_string_lossy().into_owned(),
-        kind: kind_of(&meta),
-        size: size_of(&meta),
-        modified: millis(meta.modified()),
-        hidden: hidden(&name, &meta),
-        readonly: meta.permissions().readonly(),
-        name,
-    }))
+    build_dir_entry(place, name, entry.metadata(), || entry.file_type())
 }
 
 pub(super) fn read_dir(place: &Place) -> Result<Vec<DirEntry>, AlefError> {
@@ -371,14 +439,25 @@ pub(super) fn open_dir(place: &Place) -> Result<fs::ReadDir, AlefError> {
 /// folder ends or `send` says no (the one who reads has gone).
 pub(super) fn send_batches(
     place: &Place,
-    entries: fs::ReadDir,
+    entries: impl IntoIterator<Item = std::io::Result<fs::DirEntry>>,
     mut send: impl FnMut(Vec<DirEntry>) -> bool,
 ) -> Result<(), AlefError> {
     let mut batch = Vec::with_capacity(BATCH);
     for entry in entries {
-        batch.extend(entry_of(place, entry)?);
-        if batch.len() == BATCH && !send(std::mem::take(&mut batch)) {
-            return Ok(());
+        match entry_of(place, entry) {
+            Ok(Some(item)) => {
+                batch.push(item);
+                if batch.len() == BATCH && !send(std::mem::take(&mut batch)) {
+                    return Ok(());
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if !batch.is_empty() {
+                    send(batch);
+                }
+                return Err(error);
+            }
         }
     }
     if !batch.is_empty() {

@@ -118,3 +118,25 @@ test('Closing a peer rejects pending requests and pre-aborted requests are not s
   await peer.close(); await assert.rejects(pending, /closed/);
   assert.throws(() => isolated().request('x', {}, { timeout: 0 }), /timeout/);
 });
+test('A reply that cannot be sent is answered with an error and the session goes on.', { timeout: 2000 }, async () => {
+  const sent = []; let receive; let ended = false; let done;
+  const answered = new Promise(resolve => { done = resolve; });
+  const peer = new Peer({
+    async send(message) { if (message.result?.big) throw new Error('stdio message is too large.'); sent.push(message); done(); },
+    start(onMessage) { receive = onMessage; },
+    async close() { ended = true; },
+  });
+  let signal;
+  peer.handler = (method, _params, context) => {
+    if (method === 'slow') { signal = context.signal; return new Promise(() => {}); }
+    return { big: true };
+  };
+  receive(envelope({ id: 1, method: 'slow' }));
+  receive(envelope({ id: 2 }));
+  await wait(answered);
+  assert.deepEqual(sent, [{ jsonrpc: '2.0', id: 2, error: { code: errors.internal, message: 'Response could not be sent.' } }]);
+  // The other request is still running.
+  assert.equal(signal.aborted, false);
+  assert.equal(ended, false);
+  peer.end();
+});

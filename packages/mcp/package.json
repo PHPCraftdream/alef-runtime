@@ -6,6 +6,19 @@
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "sideEffects": false,
-  "exports": { ".": "./src/index.ts" },
-  "files": ["src", "README.md", "CHANGELOG.md"]
+  "scripts": {
+    "build": "node build.mjs",
+    "prepack": "node build.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "files": ["dist", "README.md", "CHANGELOG.md"],
+  "dependencies": {
+    "@alef-runtime/api": "workspace-version-placeholder"
+  }
 }

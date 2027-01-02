@@ -4,8 +4,11 @@
 /// A scope that is the whole disk, the whole home folder, or a folder right under the root of a disk
 /// (`/home/**`, `C:/Users/**`) that holds the homes of everyone. The scope is read as the words it
 /// is written in, so `.` and doubled separators are dropped and `..` is risky whatever it leads to.
-pub(super) fn reaches_everything(scope: &str) -> bool {
+pub(crate) fn reaches_everything(scope: &str) -> bool {
     let scope = scope.replace('\\', "/");
+    if scope.starts_with("//") {
+        return true;
+    }
     let parts: Vec<&str> = scope
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
@@ -33,4 +36,23 @@ pub(super) fn any_address(scope: &str) -> bool {
         return false;
     };
     rest.split('/').next() == Some("*")
+}
+
+/// A socket scope whose host is a wildcard (`tcp:*:*`, `udp:*:80`).
+pub(crate) fn any_socket_host(scope: &str) -> bool {
+    let Some((_, rest)) = scope.split_once(':') else {
+        return false;
+    };
+    let host = if rest.starts_with('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        &rest[..=end]
+    } else {
+        let Some((host, _)) = rest.rsplit_once(':') else {
+            return false;
+        };
+        host
+    };
+    host == "*"
 }
