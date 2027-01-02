@@ -12,6 +12,8 @@ export type ClipboardOperation = 'copy' | 'cut';
 export interface ClipboardFiles {
   paths: string[];
   operation: ClipboardOperation;
+  /** `true` when some paths could not be granted within this read's session limit. */
+  truncated: boolean;
 }
 
 /**
@@ -44,7 +46,9 @@ export const clipboard = {
 
   /**
    * The files another program or this one copied or cut; no `paths` when there are none. The
-   * document may read them (not write) until it ends; at most 500 are returned.
+   * document may read them (not write) until it ends. At most 500 paths are granted per read:
+   * `truncated` is `true` when some paths could not be granted within that limit, while paths the
+   * document may already read do not count against it.
    */
   readFiles: (options: Cancelable = {}): Promise<ClipboardFiles> =>
     call<ClipboardFiles>('clipboard.readFiles', null, options),
