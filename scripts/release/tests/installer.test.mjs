@@ -112,6 +112,62 @@ test('win32_uninstall_cleans_shared_state_only_in_the_un_last_branch', () => {
   assert.ok(nsi.includes('DeleteRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AlefRuntime-1.2.3"'));
 });
 
+test('win32_nsis_refuses_to_overwrite_a_long_or_unreadable_user_path', () => {
+  const nsi = text(build('win32-x64'))('alef-runtime-1.2.3-setup.nsi');
+  assert.ok(nsi.includes('!include "StrFunc.nsh"'));
+  // StrLen is an instruction of NSIS itself, not a macro of StrFunc.nsh: `${StrLen}` would not compile.
+  assert.ok(!nsi.includes('${StrLen}'), 'StrLen is not a StrFunc macro');
+
+  // Install: unreadable or near-limit PATH values must skip the write.
+  const installStart = nsi.indexOf('; User PATH (HKCU)');
+  const installEnd = nsi.indexOf('; .alef file association');
+  assert.ok(installStart > 0 && installEnd > installStart, 'install PATH block slice');
+  const installPath = nsi.slice(installStart, installEnd);
+  assert.match(installPath, /ClearErrors\s*\n\s*ReadRegStr \$R0 HKCU "Environment" "Path"/,
+    'ClearErrors must immediately precede ReadRegStr $R0');
+  assert.match(installPath, /ReadRegStr \$R0 HKCU "Environment" "Path"\s*\n\s*IfErrors path_skipped 0/,
+    'IfErrors must follow ReadRegStr $R0');
+  assert.ok(installPath.includes('StrLen $R3 "$R0"'));
+  assert.ok(installPath.includes('IntCmp $R3 1023'));
+  assert.ok(installPath.includes('StrLen $R4 "$R1"'));
+  assert.ok(installPath.includes('IntCmp $R4 1024'));
+  assert.ok(installPath.includes('WriteRegExpandStr HKCU "Environment" "Path" "$R0;$R1"'),
+    'normal append path must remain');
+  const skipStart = installPath.indexOf('\npath_skipped:');
+  const skipEnd = installPath.indexOf('\npath_done:', skipStart);
+  assert.ok(skipStart >= 0 && skipEnd > skipStart, 'path_skipped slice');
+  const skip = installPath.slice(skipStart, skipEnd);
+  assert.ok(!skip.includes('WriteReg'), 'skip branch must not touch the registry');
+  assert.ok(skip.includes('PATH was not changed'));
+  assert.ok(skip.includes('MessageBox'));
+  assert.ok(skip.includes('/SD IDOK'));
+
+  // Uninstall: same guard before removing the entry.
+  const unSlice = nsi.slice(nsi.indexOf('Section "un.Uninstall"'));
+  assert.match(unSlice, /ClearErrors\s*\n\s*ReadRegStr \$R2 HKCU "Environment" "Path"/,
+    'ClearErrors must immediately precede ReadRegStr $R2');
+  assert.match(unSlice, /ReadRegStr \$R2 HKCU "Environment" "Path"\s*\n\s*IfErrors un_path_skipped 0/,
+    'IfErrors must follow ReadRegStr $R2');
+  assert.ok(unSlice.includes('StrLen $R5 "$R2"'));
+  assert.ok(unSlice.includes('IntCmp $R5 1023'));
+  const unSkipStart = unSlice.indexOf('\nun_path_skipped:');
+  const unSkipEnd = unSlice.indexOf('\nun_path_done:', unSkipStart);
+  assert.ok(unSkipStart >= 0 && unSkipEnd > unSkipStart, 'un_path_skipped slice');
+  const unSkip = unSlice.slice(unSkipStart, unSkipEnd);
+  assert.ok(!unSkip.includes('WriteReg'), 'uninstall skip branch must not touch the registry');
+  assert.ok(unSkip.includes('PATH was not changed'));
+  assert.ok(unSkip.includes('MessageBox'));
+  assert.ok(unSkip.includes('/SD IDOK'));
+  assert.ok(unSlice.includes('${UnStrRep} $R3 "$R2" ";$LOCALAPPDATA\\alef\\bin" ""'));
+  assert.ok(unSlice.includes('WriteRegExpandStr HKCU "Environment" "Path" "$R3"'),
+    'uninstall success path must still rewrite PATH');
+
+  // Broadcasts use a timeout so a hung window cannot block install/uninstall.
+  assert.equal(
+    nsi.split('SendMessage 0xFFFF 0x001A 0 "STR:Environment" /TIMEOUT=2000').length - 1,
+    2);
+});
+
 test('win32_shim_and_build_cmd_and_embedded_exe_are_correct', () => {
   const files = fileMap(build('win32-x64'));
   const shim = files.get('bin/alef.cmd').data.toString('utf8');

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { generate } from '../src/generate.mjs';
+import { dependencyRanges, generate, versions } from '../src/generate.mjs';
 import { importToolsCheck } from './helpers.mjs';
 
 const CLOSED_MANIFEST = [
@@ -109,6 +110,14 @@ test('generated_manifest_passes_tools_check_and_is_fully_closed', async () => {
   });
 });
 
+test('dependency_ranges_track_generator_version', () => {
+  assert.deepEqual(dependencyRanges('0.2.0'), { API: '^0.2.0', TOOLS: '^0.2.0' });
+  const ownVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+  assert.equal(versions.API, '^' + ownVersion);
+  assert.equal(versions.TOOLS, '^' + ownVersion);
+  assert.throws(() => dependencyRanges('0.2'), /Invalid package version/);
+});
+
 test('generated_package_json_is_valid_and_correctly_shaped', async () => {
   await inScratch(async root => {
     for (const bundler of ['rsbuild', 'vite']) {
@@ -118,8 +127,8 @@ test('generated_package_json_is_valid_and_correctly_shaped', async () => {
       assert.equal(pkg.scripts.dev, bundler === 'rsbuild' ? 'rsbuild dev' : 'vite');
       assert.equal(pkg.scripts.build, bundler === 'rsbuild' ? 'rsbuild build' : 'vite build');
       assert.deepEqual(pkg['alef-runtime'], { dev: 'npm run dev', devUrl: 'http://127.0.0.1:3000', build: 'npm run build', outDir: 'dist' });
-      assert.equal(pkg.dependencies['@alef-runtime/api'], '^0.1.0');
-      assert.equal(pkg.devDependencies['@alef-runtime/tools'], '^0.1.0');
+      assert.equal(pkg.dependencies['@alef-runtime/api'], versions.API);
+      assert.equal(pkg.devDependencies['@alef-runtime/tools'], versions.TOOLS);
       if (bundler === 'rsbuild') assert.equal(pkg.devDependencies['@rsbuild/core'], '2.2.9');
       else assert.equal(pkg.devDependencies.vite, '^6.0.0');
       await rm(path.join(root, 'My.App'), { recursive: true, force: true });

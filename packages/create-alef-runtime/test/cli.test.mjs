@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { mkdtemp } from 'node:fs/promises';
 import { cli } from '../src/cli.mjs';
+import { versions } from '../src/generate.mjs';
 import { render } from '../src/generate.mjs';
 import { expectSuccess, expectFailure, runCli } from './helpers.mjs';
 
@@ -41,7 +42,7 @@ test('render_refuses_unknown_tokens_and_newline_names_are_refused_by_the_cli', {
   // render() refuses hostile values itself; the CLI-level whitelist rejects them earlier, with its own message.
   assert.throws(() => render('value {{NOPE}}', values), /Unknown template token: NOPE/);
   assert.equal(render('id {{ID}} pkg {{PACKAGE}} ver {{API}} {{TOOLS}} {{RSBUILD}} {{VITE}}', values),
-    'id com.example.app pkg app ver ^0.1.0 ^0.1.0 2.2.9 ^6.0.0');
+    `id com.example.app pkg app ver ${versions.API} ${versions.TOOLS} 2.2.9 ^6.0.0`);
   await assert.rejects(() => cli(['--yes', '--name', 'bad\nname', 'app'], { cwd: process.cwd() }),
     /Display name must contain only/);
 });
