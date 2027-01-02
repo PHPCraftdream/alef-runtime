@@ -14,7 +14,7 @@ import { bundle } from '../src/workflow/bundle/bundle.mjs';
 import { readZip } from '../src/zip.mjs';
 import { parseRuntimeRange, parseVersion, readManifestFields, satisfiesRange } from '../src/workflow/bundle/bundle-manifest.mjs';
 import {
-  buildDeb, escapeDesktopValue, escapeNsis, escapeXml, quoteDesktopExec, renderBuildInstallerCmd,
+  buildDeb, debianVersion, escapeDesktopValue, escapeNsis, escapeXml, quoteDesktopExec, renderBuildInstallerCmd,
   renderControl, renderInfoPlist, renderNsisInstaller, writeAr, writeTar,
 } from '../src/workflow/bundle/bundle-formats.mjs';
 
@@ -394,12 +394,12 @@ async function bundleScratch(run) {
 }
 // Realistic manifest modeled on create-alef-runtime's base template, signed with a
 // scratch key home; the runtime binary is a few KB of random trusted bytes.
-async function makeFixture(root, { name = 'Sample App', id = 'com.example.app', runtimeRange = '^1.2.3', sign = true, icon = false, runtimeData = randomBytes(4096), home = null } = {}) {
+async function makeFixture(root, { name = 'Sample App', id = 'com.example.app', version = '1.2.3', runtimeRange = '^1.2.3', sign = true, icon = false, runtimeData = randomBytes(4096), home = null } = {}) {
   const app = path.join(root, 'app');
   await mkdir(path.join(app, 'dist'), { recursive: true });
   if (home === null) { home = path.join(root, 'home'); await mkdir(home, { recursive: true }); await createKey(undefined, { home }); }
   await writeFile(path.join(app, 'alef.ktav'),
-    `id: ${id}\nname:: ${name}\nversion:: 1.2.3\nruntime:: ${runtimeRange}\nwindows: [\n    {\n        label: main\n        url: /index.html\n    }\n]\nexternal: {\n    connect: []\n    load: {\n        scripts: []\n        styles: []\n        images: []\n        fonts: []\n        media: []\n        frames: []\n    }\n}\npermissions: {\n    fs: {\n        read: []\n        write: []\n    }\n    cli: {\n        exec: []\n    }\n    net: {\n        http: []\n        socket: []\n    }\n    shell: {\n        openExternal: []\n    }\n    clipboard: {\n        read: false\n    }\n    shortcut: {\n        global: false\n    }\n    secrets: false\n    tray: false\n    window: {\n        create: false\n    }\n    app: {\n        env: []\n        autostart: false\n    }\n}\n`);
+    `id: ${id}\nname:: ${name}\nversion:: ${version}\nruntime:: ${runtimeRange}\nwindows: [\n    {\n        label: main\n        url: /index.html\n    }\n]\nexternal: {\n    connect: []\n    load: {\n        scripts: []\n        styles: []\n        images: []\n        fonts: []\n        media: []\n        frames: []\n    }\n}\npermissions: {\n    fs: {\n        read: []\n        write: []\n    }\n    cli: {\n        exec: []\n    }\n    net: {\n        http: []\n        socket: []\n    }\n    shell: {\n        openExternal: []\n    }\n    clipboard: {\n        read: false\n    }\n    shortcut: {\n        global: false\n    }\n    secrets: false\n    tray: false\n    window: {\n        create: false\n    }\n    app: {\n        env: []\n        autostart: false\n    }\n}\n`);
   await writeFile(path.join(app, 'dist', 'index.html'), '<html><body>Sample App</body></html>\n');
   if (icon) await writeFile(path.join(app, 'icon.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]));
   const packagePath = path.join(root, 'pkg.alef');
@@ -555,6 +555,29 @@ test('deb_output_is_byte_identical_across_runs', bundleBounded, () => bundleScra
   const wrapper = entries.find(entry => entry.name === './opt/sample-app/sample-app');
   assert.ok(wrapper !== undefined && wrapper.mode === 0o755, JSON.stringify(entries));
   assert.ok(wrapper.data.toString().startsWith('#!/bin/sh\nexec "/opt/sample-app/bin/alef" run "/opt/sample-app/app/app.alef"'), wrapper.data.toString());
+}));
+test('deb_control_version_turns_semver_prereleases_into_tilde_versions', bundleBounded, () => bundleScratch(async root => {
+  assert.equal(debianVersion('1.0.0-rc.1'), '1.0.0~rc.1');
+  assert.equal(debianVersion('1.0.0'), '1.0.0');
+  assert.equal(debianVersion('1.2.3-alpha.1+build.01'), '1.2.3~alpha.1+build.01');
+  // Only the hyphen that starts the prerelease sorts it before the release.
+  assert.equal(debianVersion('1.0.0-rc-1'), '1.0.0~rc.1');
+  assert.equal(debianVersion('1.2.3+build-01'), '1.2.3+build.01');
+  assert.equal(debianVersion('1.2.3-a-b+c-d'), '1.2.3~a.b+c.d');
+  const controlText = async packagePath => {
+    const result = await bundle(packagePath, { runtime: path.join(path.dirname(packagePath), 'runtime'), platform: 'linux-x64', formats: ['deb'], name: 'rc' });
+    const members = parseAr(await readFile(result.out[0]));
+    const controlTar = zlib.gunzipSync(members.find(member => member.name === 'control.tar.gz').data);
+    const entry = parseUstar(controlTar).find(item => item.name === './control');
+    return entry.data.toString('utf8');
+  };
+  const prerelease = await makeFixture(path.join(root, 'pre'), { version: '1.0.0-rc.1' });
+  const rcText = await controlText(prerelease.packagePath);
+  assert.ok(rcText.includes('Version: 1.0.0~rc.1\n'), rcText);
+  assert.ok(!rcText.includes('Version: 1.0.0-rc.1'), rcText);
+  const stable = await makeFixture(path.join(root, 'stable'), { version: '1.0.0' });
+  const stableText = await controlText(stable.packagePath);
+  assert.ok(stableText.includes('Version: 1.0.0\n'), stableText);
 }));
 test('bundle_refuses_unavailable_formats_unsigned_packages_bad_names_and_existing_or_unsafe_outputs', bundleBounded, () => bundleScratch(async root => {
   const { packagePath, runtime } = await makeFixture(root);

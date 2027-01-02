@@ -2,9 +2,11 @@
 //! `clipboard.readFiles` and `clipboard.writeFiles`.
 //!
 //! Paths read from the clipboard were chosen by the user in another program, so the document is
-//! granted read access to them for its session, as to dropped files: at most [`MAX_GRANTED`], only
-//! existing absolute Unicode ones, never write access. With `clipboard.read` substituted the
-//! stand-in clipboard is used and nothing real is read or granted.
+//! granted read access to them for its session, as to dropped files: at most [`MAX_GRANTED`] new
+//! grants, only existing absolute Unicode ones, never write access. Paths the document may already
+//! read (from the manifest or an earlier grant) are still returned and do not count against the
+//! limit; when a path could not be granted the reply says `truncated`. With `clipboard.read`
+//! substituted the stand-in clipboard is used and nothing real is read or granted.
 //!
 //! Writing puts on the clipboard only what the document may read, and for a cut also write. A path
 //! it only has a stand-in for keeps the whole write in the stand-in clipboard.
@@ -27,7 +29,7 @@ use serde_json::json;
 
 use super::{blocking, refuse, Pair};
 
-/// The most paths one read brings; the rest is left out.
+/// The most new session grants one read makes; the rest is left out.
 pub const MAX_GRANTED: usize = 500;
 
 /// What a paste is meant to do with the files.
@@ -52,34 +54,47 @@ struct WriteArgs {
     operation: FileOperation,
 }
 
-/// Grants read on what is there and returns it.
-fn granted(ctx: &CallContext, paths: Vec<PathBuf>) -> Vec<String> {
+/// Grants read on what is there and returns it, and whether any path was left out for lack of a
+/// new grant.
+fn granted(ctx: &CallContext, paths: Vec<PathBuf>) -> (Vec<String>, bool) {
     let grants = ctx.grants();
-    paths
-        .into_iter()
-        .filter_map(|path| {
-            let text = path.to_str()?.to_owned();
-            if !path.is_absolute() {
-                return None;
+    let mut out = Vec::new();
+    let mut new_grants = 0usize;
+    let mut truncated = false;
+    for path in paths {
+        let Some(text) = path.to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !path.is_absolute() {
+            continue;
+        }
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        let folder = metadata.is_dir();
+        // Reading again must not pile up grants: skip what is open already, a folder with
+        // its depths.
+        let probe = if folder {
+            path.join("x").join("x")
+        } else {
+            path.clone()
+        };
+        let open = ctx
+            .permissions
+            .check(Permission::FsRead, probe.to_str(), &grants);
+        if !matches!(open, Ok(Decision::Allow)) {
+            if new_grants >= MAX_GRANTED {
+                truncated = true;
+                continue;
             }
-            let folder = fs::metadata(&path).ok()?.is_dir();
-            // Reading again must not pile up grants: skip what is open already, a folder with
-            // its depths.
-            let probe = if folder {
-                path.join("x").join("x")
-            } else {
-                path.clone()
-            };
-            let open = ctx
-                .permissions
-                .check(Permission::FsRead, probe.to_str(), &grants);
-            if !matches!(open, Ok(Decision::Allow)) {
-                grants.grant_read(&path).ok()?;
+            if grants.grant_read(&path).is_err() {
+                continue;
             }
-            Some(text)
-        })
-        .take(MAX_GRANTED)
-        .collect()
+            new_grants += 1;
+        }
+        out.push(text);
+    }
+    (out, truncated)
 }
 
 /// The paths as they go to the clipboard (a link stays a link), and whether any of them is one the
@@ -133,12 +148,13 @@ pub(super) fn register(registry: &mut Registry, pair: Arc<Pair>) -> Result<(), A
             async move {
                 let files = blocking(&backend, |b| b.read_files()).await?;
                 let operation = files.operation;
-                let paths = if substituted {
-                    files
+                let (paths, truncated) = if substituted {
+                    let paths = files
                         .paths
                         .iter()
                         .filter_map(|path| path.to_str().map(str::to_owned))
-                        .collect()
+                        .collect();
+                    (paths, false)
                 } else {
                     tokio::task::spawn_blocking(move || granted(&ctx, files.paths))
                         .await
@@ -151,9 +167,11 @@ pub(super) fn register(registry: &mut Registry, pair: Arc<Pair>) -> Result<(), A
                 } else {
                     operation
                 };
-                Ok(Reply::Json(
-                    json!({ "paths": paths, "operation": operation }),
-                ))
+                Ok(Reply::Json(json!({
+                    "paths": paths,
+                    "operation": operation,
+                    "truncated": truncated
+                })))
             }
         })?;
     registry

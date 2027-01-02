@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A minimal ZIP reader and writer for the application data archives: STORE and DEFLATE only,
 //! no zip64 (entries and the archive stay below 4 GiB), no encryption, no data descriptors.
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
 const LOCAL_SIG: u32 = 0x0403_4b50;
@@ -9,6 +10,31 @@ const END_SIG: u32 = 0x0605_4b50;
 const UTF8_FLAG: u16 = 0x0800;
 const METHOD_STORE: u16 = 0;
 const METHOD_DEFLATE: u16 = 8;
+/// zip32 without zip64: `0xFFFF` entries and `0xFFFFFFFF` sizes or offsets are zip64 markers.
+const MAX_ENTRIES: u16 = u16::MAX - 1;
+const MAX_SIZE: u64 = u32::MAX as u64 - 1;
+
+fn zip32_limit(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("the archive exceeds the zip32 limit: {what}"),
+    )
+}
+
+/// Checks the count of earlier entries, an entry size and an offset against the zip32 limits.
+fn check_zip32(count: u16, size: u64, offset: u64) -> io::Result<()> {
+    if count >= MAX_ENTRIES {
+        return Err(zip32_limit("too many entries"));
+    }
+    if size > MAX_SIZE {
+        return Err(zip32_limit("an entry of 4 GiB or more"));
+    }
+    if offset > MAX_SIZE {
+        return Err(zip32_limit("the archive is 4 GiB or larger"));
+    }
+    Ok(())
+}
+
 /// Names must be UTF-8 by feature rule; reject anything else at parse time.
 const MAX_COMMENT: usize = 65_536;
 
@@ -49,6 +75,7 @@ struct CentralEntry {
 /// A parsed central directory over an archive held fully in memory by the caller.
 pub struct ZipArchive {
     entries: Vec<CentralEntry>,
+    index: HashMap<String, usize>,
 }
 
 impl ZipArchive {
@@ -64,6 +91,7 @@ impl ZipArchive {
         let offset = u32le(bytes, end + 16) as usize;
         let mut cursor = offset;
         let mut entries = Vec::with_capacity(count);
+        let mut index = HashMap::with_capacity(count);
         for _ in 0..count {
             if bytes.len() < cursor + 46 || u32le(bytes, cursor) != CENTRAL_SIG {
                 return Err("corrupt archive: bad central directory entry".into());
@@ -92,6 +120,7 @@ impl ZipArchive {
                 .ok_or_else(|| "corrupt archive: truncated entry name".to_string())?;
             let name = String::from_utf8(name_bytes.to_vec())
                 .map_err(|_| "unsupported archive feature: non-UTF-8 entry name".to_string())?;
+            let key = name.clone();
             entries.push(CentralEntry {
                 name,
                 method,
@@ -100,9 +129,10 @@ impl ZipArchive {
                 uncompressed_size: sizes.1,
                 offset: sizes.2,
             });
+            index.entry(key).or_insert(entries.len() - 1);
             cursor += 46 + name_len + extra_len + comment_len;
         }
-        Ok(Self { entries })
+        Ok(Self { entries, index })
     }
 
     /// The central directory entries, in archive order.
@@ -119,11 +149,10 @@ impl ZipArchive {
     /// Reads and decompresses one entry, verifying sizes and CRC32; `cap` bounds the
     /// uncompressed size (zip-bomb protection: the caller picks it before decompressing).
     pub fn read(&self, bytes: &[u8], name: &str, cap: u64) -> Result<Vec<u8>, String> {
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .ok_or_else(|| format!("archive has no entry {name}"))?;
+        let Some(&at) = self.index.get(name) else {
+            return Err(format!("archive has no entry {name}"));
+        };
+        let entry = &self.entries[at];
         let start = entry.offset as usize;
         if bytes.len() < start + 30 || u32le(bytes, start) != LOCAL_SIG {
             return Err("corrupt archive: bad local header".into());
@@ -134,22 +163,32 @@ impl ZipArchive {
             .get(start + 30 + name_len + extra_len..)
             .and_then(|rest| rest.get(..entry.compressed_size as usize))
             .ok_or_else(|| "corrupt archive: truncated entry data".to_string())?;
-        let mut out =
-            Vec::with_capacity(u64::from(entry.uncompressed_size).min(cap).min(64 << 20) as usize);
+        let expected = u64::from(entry.uncompressed_size);
+        if expected > cap {
+            return Err(format!("entry {name} exceeds the size limit"));
+        }
+        let mut out = Vec::with_capacity(expected.min(64 << 20) as usize);
         match entry.method {
-            METHOD_STORE => out.extend_from_slice(data),
+            METHOD_STORE => {
+                if data.len() as u64 > cap {
+                    return Err(format!("entry {name} exceeds the size limit"));
+                }
+                out.extend_from_slice(data);
+            }
             METHOD_DEFLATE => {
-                let mut decoder = flate2::read::DeflateDecoder::new(data).take(cap + 1);
+                let mut decoder = flate2::read::DeflateDecoder::new(data).take(expected + 1);
                 decoder
                     .read_to_end(&mut out)
                     .map_err(|error| format!("corrupt archive: {name}: {error}"))?;
             }
             _ => return Err(unsupported("compression method")),
         }
-        if out.len() as u64 > cap {
-            return Err(format!("entry {name} exceeds the size limit"));
+        if out.len() as u64 > expected {
+            return Err(format!(
+                "corrupt archive: {name}: expands past its declared size"
+            ));
         }
-        if out.len() as u64 != entry.uncompressed_size as u64 {
+        if out.len() as u64 != expected {
             return Err(format!("corrupt archive: {name}: size mismatch"));
         }
         let mut hasher = crc32fast::Hasher::new();
@@ -232,7 +271,11 @@ impl<W: io::Write> ZipWriter<W> {
     /// Adds one file. The name must be UTF-8 and free of `\`, NUL and drive letters; the
     /// archive-level path rules live with the caller. A trailing `/` records a directory.
     pub fn add(&mut self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        check_zip32(self.count, bytes.len() as u64, self.offset)?;
         let name = name.as_bytes();
+        if name.len() > usize::from(u16::MAX) {
+            return Err(zip32_limit("a name longer than 65535 bytes"));
+        }
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(bytes);
         let crc = hasher.finalize();
@@ -244,6 +287,9 @@ impl<W: io::Write> ZipWriter<W> {
             encoder.write_all(bytes)?;
             (METHOD_DEFLATE, encoder.finish()?)
         };
+        if payload.len() as u64 > MAX_SIZE {
+            return Err(zip32_limit("an entry of 4 GiB or more"));
+        }
         let local_offset = self.offset;
         let header = local_header(
             name,
@@ -254,9 +300,16 @@ impl<W: io::Write> ZipWriter<W> {
             self.dos_date,
             self.dos_time,
         );
+        let end = local_offset
+            .checked_add(header.len() as u64)
+            .and_then(|offset| offset.checked_add(payload.len() as u64))
+            .ok_or_else(|| zip32_limit("the archive is 4 GiB or larger"))?;
+        if end > MAX_SIZE {
+            return Err(zip32_limit("the archive is 4 GiB or larger"));
+        }
         self.inner.write_all(&header)?;
         self.inner.write_all(&payload)?;
-        self.offset += header.len() as u64 + payload.len() as u64;
+        self.offset = end;
         self.central.extend_from_slice(&central_header(
             name,
             method,
@@ -268,7 +321,7 @@ impl<W: io::Write> ZipWriter<W> {
             self.dos_time,
         ));
         // An archive of more than 65_535 files needs zip64, which this writer does not do.
-        self.count = self.count.saturating_add(1);
+        self.count += 1;
         Ok(())
     }
 
@@ -276,6 +329,9 @@ impl<W: io::Write> ZipWriter<W> {
     pub fn finish(mut self) -> io::Result<W> {
         let central_offset = self.offset;
         let central_size = self.central.len() as u64;
+        if central_offset > MAX_SIZE || central_size > MAX_SIZE {
+            return Err(zip32_limit("the archive is 4 GiB or larger"));
+        }
         self.inner.write_all(&self.central)?;
         let mut end = Vec::with_capacity(22);
         end.extend_from_slice(&END_SIG.to_le_bytes());
@@ -348,4 +404,51 @@ fn central_header(
     h.extend_from_slice(&(offset as u32).to_le_bytes());
     h.extend_from_slice(name);
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip32_limits_are_checked() {
+        assert!(check_zip32(MAX_ENTRIES - 1, MAX_SIZE, MAX_SIZE).is_ok());
+        assert!(check_zip32(MAX_ENTRIES, 0, 0).is_err());
+        assert!(check_zip32(0, MAX_SIZE + 1, 0).is_err());
+        assert!(check_zip32(0, 0, MAX_SIZE + 1).is_err());
+        let mut writer = ZipWriter::new(Vec::new(), 1_800_000_000);
+        writer.count = MAX_ENTRIES - 1;
+        writer.add("a.txt", b"x").unwrap();
+        assert_eq!(writer.count, MAX_ENTRIES);
+        let error = writer.add("b.txt", b"x").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let mut writer = ZipWriter::new(Vec::new(), 1_800_000_000);
+        writer.offset = MAX_SIZE - 10;
+        let error = writer.add("a.txt", b"x").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let mut writer = ZipWriter::new(Vec::new(), 1_800_000_000);
+        writer.offset = MAX_SIZE + 1;
+        assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn a_read_stops_at_the_declared_size() {
+        let mut writer = ZipWriter::new(Vec::new(), 1_800_000_000);
+        let zeros = vec![0u8; 4096];
+        writer.add("zeros.bin", &zeros).unwrap();
+        let valid = writer.finish().unwrap();
+        let parsed = ZipArchive::parse(&valid).unwrap();
+        let error = parsed.read(&valid, "zeros.bin", 10).unwrap_err();
+        assert!(error.contains("size limit"), "error: {error}");
+        let mut bytes = valid.clone();
+        let central = bytes
+            .windows(4)
+            .rposition(|window| window == CENTRAL_SIG.to_le_bytes())
+            .unwrap();
+        // Declare one byte in the central directory: the deflate stream delivers 4096.
+        bytes[central + 24..central + 28].copy_from_slice(&1u32.to_le_bytes());
+        let parsed = ZipArchive::parse(&bytes).unwrap();
+        let error = parsed.read(&bytes, "zeros.bin", 1 << 30).unwrap_err();
+        assert!(error.contains("declared size"), "error: {error}");
+    }
 }

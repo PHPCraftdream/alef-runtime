@@ -149,9 +149,10 @@ pub(crate) async fn launch(arguments: Vec<OsString>) -> Result<u8, Failure> {
             return Ok(0);
         }
         Command::AppsExport { app, archive } => {
-            let (id, data_dir) = app_data_dir(Path::new(&app)).map_err(Failure::Usage)?;
-            let stats = alef_launch::apps::data::export_app_data(&data_dir, &id, &archive)
-                .map_err(Failure::Usage)?;
+            let (identity, data_dir) = app_data_dir(Path::new(&app)).map_err(Failure::Usage)?;
+            let stats =
+                alef_launch::apps::data::export_app_data(&data_dir, &identity.app_id, &archive)
+                    .map_err(Failure::Usage)?;
             println!(
                 "Exported {} files ({} bytes) to {}",
                 stats.files,
@@ -171,8 +172,8 @@ pub(crate) async fn launch(arguments: Vec<OsString>) -> Result<u8, Failure> {
                     "import replaces app data; pass --confirm-red to proceed".into(),
                 ));
             }
-            let (id, data_dir) = app_data_dir(Path::new(&app)).map_err(Failure::Usage)?;
-            let stats = alef_launch::apps::data::import_app_data(&data_dir, &id, &archive)
+            let (identity, data_dir) = app_data_dir(Path::new(&app)).map_err(Failure::Usage)?;
+            let stats = alef_launch::apps::data::import_app_data(&identity, &data_dir, &archive)
                 .map_err(Failure::Usage)?;
             if json {
                 println!(
@@ -222,12 +223,21 @@ pub(crate) async fn launch(arguments: Vec<OsString>) -> Result<u8, Failure> {
             mark("args-parsed");
             // The warm attempt comes before the cold path and never changes it: a proven
             // decline falls through to the unchanged cold run below.
-            if let Some(code) = super::warm::try_run_warm(&process_args, &launch)? {
-                return Ok(code);
+            if may_try_warm(relaunch::replaces_pid()) {
+                if let Some(code) = super::warm::try_run_warm(&process_args, &launch)? {
+                    return Ok(code);
+                }
             }
             return run_cold(process_args, launch).await;
         }
     }
+}
+
+/// A process that replaces another (update or `app.relaunch`) must run cold so `prepare_app`
+/// waits for the predecessor to release its single-instance claim; a warm spare started earlier
+/// never saw `ALEF_UPDATE_REPLACES_PID`.
+fn may_try_warm(replaces_pid: u32) -> bool {
+    replaces_pid == 0
 }
 
 /// The cold run path, unchanged by the warm attempt that may have preceded it.
@@ -248,16 +258,16 @@ async fn run_cold(
     }
 }
 
-/// Resolves the application the user named by path or installed id into its id and data
-/// directory: the same resolution the runtime does (`ALEF_APP_HOME` wins, else the OS
-/// local data base; see `application_base_dirs`).
-fn app_data_dir(app: &Path) -> Result<(String, PathBuf), String> {
-    use alef_launch::apps::AppsIndex;
+/// Resolves the application the user named by path or installed id into its identity and data
+/// directory: the same resolution the runtime does (`<base>/alef-packages/<token>` for a
+/// package, `<base>/<id>` for a directory; `ALEF_APP_HOME` wins, else the OS local data base).
+fn app_data_dir(app: &Path) -> Result<(alef_core::security::consent::Identity, PathBuf), String> {
+    use alef_launch::apps::{data::identity_dirs, AppsIndex};
     let home = alef_launch::consent::runtime_home();
     let description = AppsIndex::new(&home, &alef_launch::consent::store()).describe(app)?;
-    let id = description.identity.app_id;
-    let (data, _, _) = alef_launch::application::plan::application_base_dirs(&home);
-    Ok((id.clone(), data.join(&id)))
+    let identity = description.identity;
+    let (data_dir, _, _) = identity_dirs(&identity)?;
+    Ok((identity, data_dir))
 }
 
 /// Resolves the launch target into the shared pipeline input, or an exit a relaunch
@@ -401,5 +411,77 @@ mod tests {
                 answer: _
             }
         ));
+    }
+
+    #[test]
+    fn a_replacement_process_never_tries_the_warm_path() {
+        assert!(!may_try_warm(42));
+        assert!(may_try_warm(0));
+    }
+
+    #[test]
+    fn identity_dirs_use_authority_token_for_packages_and_id_for_directories() {
+        use alef_core::security::{authority::Authority, consent::Identity};
+        use alef_launch::apps::data::identity_dirs;
+
+        let dir_id = Identity {
+            app_id: "org.example.dir".into(),
+            signer: Some("dir:/tmp/app".into()),
+        };
+        let (dir_data, _, _) = identity_dirs(&dir_id).unwrap();
+        assert_eq!(
+            dir_data.file_name().and_then(|n| n.to_str()),
+            Some("org.example.dir")
+        );
+        assert!(!dir_data.to_string_lossy().contains("alef-packages"));
+
+        let fp_a = "a".repeat(64);
+        let pkg_a = Identity {
+            app_id: "org.example.pkg".into(),
+            signer: Some(format!("pkg-signed:{fp_a}")),
+        };
+        let token_a = Authority::SignedPackage { fingerprint: fp_a }
+            .package_token("org.example.pkg")
+            .unwrap();
+        let (pkg_a_data, _, _) = identity_dirs(&pkg_a).unwrap();
+        assert_eq!(
+            pkg_a_data
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("alef-packages")
+        );
+        assert_eq!(
+            pkg_a_data.file_name().and_then(|n| n.to_str()),
+            Some(token_a.as_str())
+        );
+
+        let fp_b = "b".repeat(64);
+        let pkg_b = Identity {
+            app_id: "org.example.pkg".into(),
+            signer: Some(format!("pkg-signed:{fp_b}")),
+        };
+        let (pkg_b_data, _, _) = identity_dirs(&pkg_b).unwrap();
+        assert_ne!(pkg_a_data, pkg_b_data);
+        assert_ne!(
+            pkg_a_data.file_name().and_then(|n| n.to_str()),
+            Some("org.example.pkg")
+        );
+
+        let digest = "c".repeat(64);
+        let unsigned = Identity {
+            app_id: "org.example.pkg".into(),
+            signer: Some(format!("pkg-unsigned:{digest}")),
+        };
+        let token_u = Authority::UnsignedPackage {
+            archive_digest: digest,
+        }
+        .package_token("org.example.pkg")
+        .unwrap();
+        let (u_data, _, _) = identity_dirs(&unsigned).unwrap();
+        assert_eq!(
+            u_data.file_name().and_then(|n| n.to_str()),
+            Some(token_u.as_str())
+        );
     }
 }
