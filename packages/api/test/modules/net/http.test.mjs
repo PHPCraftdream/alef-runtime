@@ -143,6 +143,8 @@ test('a big body and a stream go up through a stream, and the answer is asked fo
   assert.equal(written, big.length, 'all of it went up');
   assert.ok(runtime.calls('runtime.stream.end').length >= 1, 'and the stream was ended');
   assert.deepEqual(runtime.argsOf(runtime.calls('http.response').at(-1)), { request: 5 });
+  const aborted = runtime.calls('http.abort').some(call => runtime.argsOf(call).request === 5);
+  assert.equal(aborted, false, 'no abort when the answer came');
 
   const fromStream = new ReadableStream({
     start(controller) {
@@ -270,7 +272,7 @@ test('a big string goes up as its UTF-8 bytes', async () => {
 
 test('a stream that fails while it is sent closes the upload and fails the request with its error', async () => {
   replies.set('http.start', { json: { request: 7, upload: 33 } });
-  replies.set('http.response', { json: head() });
+  replies.set('http.response', { status: 404, json: { code: 'NOT_FOUND', message: 'no answer yet' } });
   let pulls = 0;
   const broken = new ReadableStream({
     pull(controller) {
@@ -281,9 +283,64 @@ test('a stream that fails while it is sent closes the upload and fails the reque
   });
   const closes = runtime.calls('runtime.stream.close').length;
   const ends = runtime.calls('runtime.stream.end').length;
+  const aborts = runtime.calls('http.abort').length;
   await assert.rejects(http.request('http://127.0.0.1/a', { method: 'POST', body: broken }), /the source broke/);
   assert.equal(runtime.calls('runtime.stream.close').length, closes + 1, 'the upload was closed');
   assert.equal(runtime.calls('runtime.stream.end').length, ends, 'and not ended as if it were whole');
+  const aborted = runtime.calls('http.abort').slice(aborts);
+  assert.deepEqual(runtime.argsOf(aborted[0]), { request: 7 }, 'and the request was aborted');
+});
+
+test('an early answer (413) is kept when the upload fails because the server stopped reading', async () => {
+  replies.set('http.start', { json: { request: 81, upload: 82 } });
+  replies.set('http.response', { json: head({ status: 413, statusText: 'Payload Too Large' }) });
+  replies.set('runtime.stream.write', { status: 409, json: { code: 'CLOSED', message: 'stream is closed' } });
+  const aborts = runtime.calls('http.abort').length;
+  try {
+    const answer = await http.request('http://127.0.0.1/up', { method: 'POST', body: new Uint8Array(300 * 1024) });
+    assert.equal(answer.status, 413);
+    assert.equal(runtime.calls('http.abort').length, aborts, 'the answer released the request; no abort needed');
+    assert.deepEqual(runtime.argsOf(runtime.calls('http.response').at(-1)), { request: 81 });
+  } finally {
+    replies.delete('runtime.stream.write');
+  }
+});
+
+test('a failed upload with no answer yet aborts the runtime request', async () => {
+  replies.set('http.start', { json: { request: 91, upload: 92 } });
+  replies.set('http.response', { status: 404, json: { code: 'NOT_FOUND', message: 'no answer yet' } });
+  const broken = new ReadableStream({
+    pull(controller) { controller.error(new DOMException('aborted', 'AbortError')); },
+  });
+  const aborts = runtime.calls('http.abort').length;
+  await assert.rejects(http.request('http://127.0.0.1/up', { method: 'POST', body: broken }), { name: 'AbortError' });
+  const calls = runtime.calls('http.abort').slice(aborts);
+  assert.equal(calls.length, 1, 'the request was aborted');
+  assert.deepEqual(runtime.argsOf(calls[0]), { request: 91 });
+});
+
+test('a silent stream source is cancelled on abort and the runtime request aborted', async () => {
+  replies.set('http.start', { json: { request: 93, upload: 94 } });
+  replies.set('http.response', { json: head() });
+  const controller = new AbortController();
+  let cancelled;
+  let reading;
+  const started = new Promise(resolve => { reading = resolve; });
+  const silent = new ReadableStream({
+    pull() { reading(); return new Promise(() => {}); },
+    cancel(reason) { cancelled = reason; },
+  });
+  const aborts = runtime.calls('http.abort').length;
+  const pending = http.request('http://127.0.0.1/up', { method: 'POST', body: silent, signal: controller.signal });
+  const outcome = pending.then(() => 'resolved', error => error?.name);
+  await started;
+  controller.abort();
+  const settled = await Promise.race([outcome, new Promise(resolve => setTimeout(() => resolve('it hung'), 1000))]);
+  assert.equal(settled, 'AbortError');
+  assert.equal(cancelled, controller.signal.reason, 'the source reader was cancelled');
+  const calls = runtime.calls('http.abort').slice(aborts);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(runtime.argsOf(calls[0]), { request: 93 });
 });
 
 test('a signal aborted while a stream is sent stops the sending at once', async () => {
@@ -300,6 +357,9 @@ test('a signal aborted while a stream is sent stops the sending at once', async 
     },
   });
   const before = runtime.calls('runtime.stream.write').length;
+  const aborts = runtime.calls('http.abort').length;
   await assert.rejects(http.request('http://127.0.0.1/a', { method: 'POST', body: source, signal: controller.signal }), { name: 'AbortError' });
   assert.equal(runtime.calls('runtime.stream.write').length - before, 1, 'nothing was sent after the abort');
+  const aborted = runtime.calls('http.abort').slice(aborts);
+  assert.deepEqual(runtime.argsOf(aborted[0]), { request: 9 }, 'the request was aborted');
 });

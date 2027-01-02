@@ -12,6 +12,8 @@ use alef_core::{
     registry::{command::Reply, dispatch::Registry},
     session::streams::StreamWriter,
 };
+use bytes::Bytes;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -21,7 +23,7 @@ const QUEUE: usize = 256;
 struct Subscriber {
     window: u64,
     session: Option<SessionId>,
-    queue: mpsc::Sender<Arc<Value>>,
+    queue: mpsc::Sender<Bytes>,
     overflowed: Arc<AtomicBool>,
 }
 
@@ -42,12 +44,12 @@ impl EventBus {
     }
 
     fn attach_session(&self, window: u64, session: Option<SessionId>, writer: StreamWriter) {
-        let (queue, mut events) = mpsc::channel::<Arc<Value>>(QUEUE);
+        let (queue, mut events) = mpsc::channel::<Bytes>(QUEUE);
         let overflowed = Arc::new(AtomicBool::new(false));
         let flag = overflowed.clone();
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
-                if writer.send_json((*event).clone()).await.is_err() {
+                if writer.send_json_bytes(event).await.is_err() {
                     return; // closed by the page or by the end of the session
                 }
             }
@@ -79,10 +81,12 @@ impl EventBus {
     }
 
     fn publish_target(&self, window: Option<u64>, session: Option<SessionId>, json: &str) {
-        let Ok(event) = serde_json::from_str::<Value>(json) else {
+        // Validate the syntax without building a `Value`; garbage is still ignored.
+        if serde_json::from_str::<IgnoredAny>(json).is_err() {
             return;
-        };
-        let event = Arc::new(event);
+        }
+        // One buffer per event, shared by every subscriber's frame.
+        let event = Bytes::copy_from_slice(json.as_bytes());
         let mut subscribers = self.subscribers.lock().expect("event subscribers");
         subscribers.retain(|subscriber| {
             if window.is_some_and(|window| window != subscriber.window)

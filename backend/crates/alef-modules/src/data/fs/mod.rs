@@ -229,9 +229,9 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                     }
                     match reading.await {
                         Ok(Ok(())) => writer.end(),
-                        Ok(Err(error)) => writer.error(error),
+                        Ok(Err(error)) => writer.fail(error),
                         Err(error) => {
-                            writer.error(AlefError::new(ErrorCode::Internal, error.to_string()))
+                            writer.fail(AlefError::new(ErrorCode::Internal, error.to_string()))
                         }
                     }
                 });
