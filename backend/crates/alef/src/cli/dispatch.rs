@@ -222,12 +222,21 @@ pub(crate) async fn launch(arguments: Vec<OsString>) -> Result<u8, Failure> {
             mark("args-parsed");
             // The warm attempt comes before the cold path and never changes it: a proven
             // decline falls through to the unchanged cold run below.
-            if let Some(code) = super::warm::try_run_warm(&process_args, &launch)? {
-                return Ok(code);
+            if may_try_warm(relaunch::replaces_pid()) {
+                if let Some(code) = super::warm::try_run_warm(&process_args, &launch)? {
+                    return Ok(code);
+                }
             }
             return run_cold(process_args, launch).await;
         }
     }
+}
+
+/// A process that replaces another (update or `app.relaunch`) must run cold so `prepare_app`
+/// waits for the predecessor to release its single-instance claim; a warm spare started earlier
+/// never saw `ALEF_UPDATE_REPLACES_PID`.
+fn may_try_warm(replaces_pid: u32) -> bool {
+    replaces_pid == 0
 }
 
 /// The cold run path, unchanged by the warm attempt that may have preceded it.
@@ -401,5 +410,11 @@ mod tests {
                 answer: _
             }
         ));
+    }
+
+    #[test]
+    fn a_replacement_process_never_tries_the_warm_path() {
+        assert!(!may_try_warm(42));
+        assert!(may_try_warm(0));
     }
 }
