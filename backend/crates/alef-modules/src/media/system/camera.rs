@@ -59,6 +59,15 @@ fn list_cache() -> &'static Mutex<Option<Vec<CameraInfo>>> {
     CAMERA_LIST_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// First frame may take longer to arrive than steady-state frames.
+fn frame_timeout(seq: u64, steady: Duration) -> Duration {
+    if seq <= 1 {
+        FIRST_FRAME_TIMEOUT
+    } else {
+        steady
+    }
+}
+
 type OpenResult = Result<(u32, u32, f64), AlefError>;
 enum Request {
     List(mpsc::SyncSender<Result<Vec<CameraInfo>, AlefError>>),
@@ -153,7 +162,7 @@ impl CameraBackend for SystemCamera {
             interval,
             move || cleanup.stop(),
             move |seq, queue| {
-                let wait = if seq == 0 { FIRST_FRAME_TIMEOUT } else { wait };
+                let wait = frame_timeout(seq, wait);
                 match consumer.pop(wait) {
                     Pop::Frame(slot) => {
                         let evicted = consumer.take_evicted();
@@ -343,8 +352,11 @@ enum Pop {
     Failed(AlefError),
     TimedOut,
 }
+const FREE_BUFFERS: usize = 2;
+const MIN_RECYCLE_CAPACITY: usize = 4096;
 struct Shared {
     slots: Mutex<VecDeque<Slot>>,
+    free_buffers: Mutex<Vec<Vec<u8>>>,
     available: Condvar,
     closed: AtomicBool,
     stop: AtomicBool,
@@ -355,12 +367,40 @@ impl Shared {
     fn new() -> Self {
         Self {
             slots: Mutex::new(VecDeque::new()),
+            free_buffers: Mutex::new(Vec::new()),
             available: Condvar::new(),
             closed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             failure: Mutex::new(None),
             evicted: AtomicU64::new(0),
         }
+    }
+    fn take_recycled(&self) -> Vec<u8> {
+        self.free_buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default()
+    }
+    fn recycle(&self, buf: Vec<u8>) {
+        if buf.capacity() < MIN_RECYCLE_CAPACITY {
+            return;
+        }
+        let mut free = self.free_buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < FREE_BUFFERS {
+            free.push(buf);
+        }
+    }
+    fn is_full(&self) -> bool {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).len()
+            >= crate::media::virtuals::FRAME_QUEUE
+    }
+    /// Drops the oldest queued slot and returns its payload buffer for reuse.
+    fn evict_oldest(&self) -> Option<Vec<u8>> {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let evicted = slots.pop_front()?;
+        self.evicted.fetch_add(1, Ordering::Relaxed);
+        Some(evicted.payload)
     }
     fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
@@ -371,12 +411,17 @@ impl Shared {
     }
     fn push(&self, slot: Slot) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if slots.len() >= crate::media::virtuals::FRAME_QUEUE {
-            slots.pop_front();
+        let evicted = if slots.len() >= crate::media::virtuals::FRAME_QUEUE {
             self.evicted.fetch_add(1, Ordering::Relaxed);
-        }
+            slots.pop_front()
+        } else {
+            None
+        };
         slots.push_back(slot);
         drop(slots);
+        if let Some(slot) = evicted {
+            self.recycle(slot.payload);
+        }
         self.available.notify_one();
     }
     fn take_evicted(&self) -> u64 {
@@ -425,7 +470,6 @@ impl Shared {
 }
 fn capture(camera: &mut Camera, shared: &Shared) {
     // Native frame calls pace capture; do not sleep after a successful read.
-    let mut payload = Vec::new();
     while !shared.is_stopped() {
         match camera.frame() {
             Ok(frame) => {
@@ -434,6 +478,12 @@ fn capture(camera: &mut Camera, shared: &Shared) {
                 }
                 let width = frame.resolution().width();
                 let height = frame.resolution().height();
+                // Free a slot first so the new frame converts into its buffer.
+                let mut payload = if shared.is_full() {
+                    shared.evict_oldest().unwrap_or_default()
+                } else {
+                    shared.take_recycled()
+                };
                 if rgba_into(
                     frame.source_frame_format(),
                     frame.buffer(),
@@ -444,7 +494,7 @@ fn capture(camera: &mut Camera, shared: &Shared) {
                     shared.push(Slot {
                         width,
                         height,
-                        payload: std::mem::take(&mut payload),
+                        payload,
                         captured_ms: unix_ms(),
                     });
                 } else {
@@ -621,14 +671,18 @@ mod tests {
 
     #[test]
     fn camera_lease_acquire_wait_unblocks_when_dropped() {
+        use std::sync::Barrier;
         let _serial = LEASE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let lease = CameraLease::acquire_wait(Duration::ZERO).expect("the lease must be free");
         let (tx, rx) = mpsc::channel();
+        let barrier = Arc::new(Barrier::new(2));
+        let worker_barrier = barrier.clone();
         let worker = std::thread::spawn(move || {
+            worker_barrier.wait();
             let acquired = CameraLease::acquire_wait(Duration::from_secs(2));
             let _ = tx.send(acquired.is_ok());
         });
-        std::thread::sleep(Duration::from_millis(20));
+        barrier.wait();
         drop(lease);
         let ok = rx
             .recv_timeout(Duration::from_secs(2))
@@ -660,6 +714,8 @@ mod tests {
 
     #[test]
     fn first_frame_timeout_is_five_seconds() {
+        assert_eq!(frame_timeout(1, Duration::from_secs(1)), FIRST_FRAME_TIMEOUT);
+        assert_eq!(frame_timeout(2, Duration::from_secs(1)), Duration::from_secs(1));
         assert!(FIRST_FRAME_TIMEOUT >= Duration::from_secs(5));
     }
 

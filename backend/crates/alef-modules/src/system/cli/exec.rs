@@ -7,7 +7,7 @@ use alef_core::{AlefError, ErrorCode};
 use bytes::Bytes;
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
 };
 
@@ -249,6 +249,45 @@ async fn read_capped_until_exit<R: AsyncRead + Unpin>(
     }
 }
 
+/// Writes the body into stdin, stopping if the direct child exits first so a descendant holding
+/// the pipe open cannot block the run. A child may deliberately close stdin before reading.
+async fn write_input<W: AsyncWrite + Unpin>(
+    body: Bytes,
+    mut stdin: W,
+    mut exited: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), AlefError> {
+    tokio::select! {
+        biased;
+        result = stdin.write_all(&body) => {
+            if let Err(error) = result {
+                if error.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(error.into());
+                }
+            }
+        }
+        _ = exited.wait_for(|&done| done) => return Ok(()),
+    }
+    let _ = stdin.shutdown().await;
+    Ok(())
+}
+
+/// Waits for the direct child, under the caller's limit when there is one.
+async fn wait_under_limit<F>(
+    wait: F,
+    limit: Option<Duration>,
+) -> Result<std::process::ExitStatus, AlefError>
+where
+    F: std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
+{
+    let waited = match limit {
+        Some(limit) => tokio::time::timeout(limit, wait)
+            .await
+            .map_err(|_| AlefError::new(ErrorCode::Timeout, "the process did not finish in time"))?,
+        None => wait.await,
+    };
+    Ok(waited?)
+}
+
 /// The name of a signal that ended a process, in the words of the platform.
 #[cfg(unix)]
 pub(crate) fn signal_name(signal: i32) -> String {
@@ -354,20 +393,16 @@ pub(crate) async fn run(
     let stderr = child.stderr.take().expect("stderr was piped");
     let work = async {
         let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
+        let input_exited = exited_rx.clone();
         let input = async move {
-            if let (Some(body), Some(mut stdin)) = (body, stdin) {
-                // A child may deliberately close stdin before consuming the body.
-                if let Err(error) = stdin.write_all(&body).await {
-                    if error.kind() != std::io::ErrorKind::BrokenPipe {
-                        return Err(error.into());
-                    }
-                }
-                let _ = stdin.shutdown().await;
+            if let (Some(body), Some(stdin)) = (body, stdin) {
+                write_input(body, stdin, input_exited).await?;
             }
             Ok::<_, AlefError>(())
         };
         let exit = async {
-            let status = child.wait().await?;
+            // The limit covers the child's life; the post-exit drain is bounded separately.
+            let status = wait_under_limit(child.wait(), limit).await?;
             killer.disarm();
             let _ = exited_tx.send(true);
             Ok::<_, AlefError>(status)
@@ -384,15 +419,7 @@ pub(crate) async fn run(
         let signal = None;
         Ok::<_, AlefError>((out, err, status.code(), signal))
     };
-    let result = match limit {
-        Some(limit) => tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
-            Err(AlefError::new(
-                ErrorCode::Timeout,
-                "the process did not finish in time",
-            ))
-        }),
-        None => work.await,
-    };
+    let result = work.await;
     if result.is_err() {
         killer.kill();
         let _ = child.kill().await;
@@ -855,5 +882,21 @@ mod tests {
             .unwrap();
         assert_eq!(out, b"hello".to_vec());
         drop(writer);
+    }
+
+    #[tokio::test]
+    async fn a_blocked_stdin_writer_unblocks_when_the_child_exits() {
+        // Nobody reads the pipe, so a body larger than its capacity blocks write_all.
+        let (writer, _reader) = tokio::io::duplex(4);
+        let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
+        let body = Bytes::from_static(b"more than the pipe holds");
+        let write = tokio::spawn(write_input(body, writer, exited_rx));
+        tokio::task::yield_now().await;
+        exited_tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), write)
+            .await
+            .expect("the writer unblocks")
+            .expect("task completes")
+            .expect("write stops cleanly");
     }
 }

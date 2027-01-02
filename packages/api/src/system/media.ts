@@ -53,6 +53,8 @@ export interface MicrophoneStats { microphone: number; chunks: number; samples: 
 export interface AudioSinkStats {
   samples: number;
   checksum: string;
+  /** Samples the ring dropped because the device fell behind; absent on older runtimes. */
+  readonly overruns?: number;
 }
 
 /** What the application asks of `camera.open`. */
@@ -188,12 +190,15 @@ export class Microphone {
 export class AudioSink {
   readonly id: number;
   readonly stream: number;
+  /** The device rate the runtime negotiated, or `null` when it reported none. */
+  readonly rate: number | null;
   #signal: AbortSignal | undefined;
   #writable: Writable | undefined;
 
-  constructor(open: { sink: number; stream: number }, options: { signal?: AbortSignal }) {
+  constructor(open: { sink: number; stream: number; rate?: number | null }, options: { signal?: AbortSignal }) {
     this.id = open.sink;
     this.stream = open.stream;
+    this.rate = open.rate ?? null;
     this.#signal = options.signal;
   }
 
@@ -209,7 +214,7 @@ export class AudioSink {
   /** Ends the stream and reports the stats of the sink; the errors propagate. */
   async close(): Promise<AudioSinkStats> {
     await this.#writable?.end();
-    return call<{ samples: number; checksum: string }>('audio.close', { sink: this.id });
+    return call<AudioSinkStats>('audio.close', { sink: this.id });
   }
 }
 
@@ -253,7 +258,11 @@ export const microphone = {
 };
 
 async function openSink(options: AudioOpenOptions): Promise<AudioSink> {
-  const reply = await call<{ sink: number; stream: number }>('audio.open', null, { signal: options.signal });
+  const reply = await call<{ sink: number; stream: number; rate?: number | null }>(
+    'audio.open',
+    null,
+    { signal: options.signal },
+  );
   return new AudioSink(reply, options);
 }
 

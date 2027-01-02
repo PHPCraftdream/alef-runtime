@@ -33,8 +33,10 @@ impl PcmRing {
     }
     /// Marks the ring closed and wakes every waiter.
     pub fn close(&self) {
+        let _guard = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         self.closed.store(true, Ordering::Release);
         self.available.notify_all();
+        drop(_guard);
     }
     /// Whether the ring was closed; a closed ring refuses blocking writes.
     pub fn is_closed(&self) -> bool {
@@ -135,6 +137,18 @@ impl PcmRing {
         let Ok(mut ring) = self.samples.try_lock() else {
             out.fill(0.0);
             self.underruns.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        self.fill_locked(&mut ring, out);
+        if ring.len() < self.capacity || ring.is_empty() {
+            self.available.notify_all();
+        }
+        true
+    }
+    /// Non-blocking callback read; contention zero-fills without counting an underrun.
+    pub fn try_read_uncounted(&self, out: &mut [f32]) -> bool {
+        let Ok(mut ring) = self.samples.try_lock() else {
+            out.fill(0.0);
             return false;
         };
         self.fill_locked(&mut ring, out);
@@ -421,7 +435,7 @@ mod tests {
                 let _ = tx.send(ring.write_blocking(&[3.0]));
             })
         };
-        std::thread::sleep(Duration::from_millis(20));
+        // The ring is already full, so the writer either blocks or sees closed at once.
         ring.close();
         let result = rx
             .recv_timeout(Duration::from_secs(2))
@@ -441,7 +455,6 @@ mod tests {
                 let _ = tx.send(ring.wait_drained(Duration::from_secs(2)));
             })
         };
-        std::thread::sleep(Duration::from_millis(20));
         let mut out = [0.0; 2];
         ring.read(&mut out);
         let result = rx
@@ -469,7 +482,6 @@ mod tests {
                 let _ = tx.send(ring.wait_ready(2, Duration::from_secs(2)));
             })
         };
-        std::thread::sleep(Duration::from_millis(20));
         ring.write(&[1.0, 2.0]);
         let result = rx
             .recv_timeout(Duration::from_secs(2))

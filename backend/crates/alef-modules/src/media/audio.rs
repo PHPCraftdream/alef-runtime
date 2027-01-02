@@ -125,6 +125,11 @@ impl Resource for AudioSinkHandle {
     fn close(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
             let _guard = self.closing.lock().await;
+            // Closing the output ring up front unblocks a fold stuck on a full ring without
+            // waiting for the playback drain.
+            if let Some(ring) = self.sink.output() {
+                ring.close();
+            }
             // Session::close terminates the streams before the resources; the forwarder then ends,
             // the fold drains the handoff and the publisher records the outcome. A fold that is
             // still unsettled after the wait is cut off here: aborting the forwarder drops the
@@ -330,12 +335,14 @@ pub(crate) fn register_on(
             // The drain above did the teardown work; drop the resource without closing it again
             // (its close would wait on the same `closing` lock).
             tear_down(&ctx, id).await;
+            let overruns = sink.output().map(|ring| ring.overruns()).unwrap_or(0);
             let (samples, checksum) = sink.try_close()?;
             // The checksum goes out as hex: a u64 does not survive a JSON number exactly.
             json(&json!({
                 "sink": args.sink,
                 "samples": samples,
                 "checksum": super::device::backend::AudioSink::checksum_hex(checksum),
+                "overruns": overruns,
             }))
         })?;
     Ok(())
@@ -950,4 +957,97 @@ mod tests {
             .await
             .expect("the session must close in time");
     }
+
+    /// An audio backend whose sink owns a real output ring and records whether the halt hook
+    /// observed the ring empty.
+    struct RingedAudio {
+        ring: Mutex<Option<Arc<crate::media::system::samples::PcmRing>>>,
+        drained: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Default for RingedAudio {
+        fn default() -> Self {
+            Self {
+                ring: Mutex::new(None),
+                drained: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+    }
+
+    impl std::fmt::Debug for RingedAudio {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.debug_struct("RingedAudio").finish_non_exhaustive()
+        }
+    }
+
+    impl AudioBackend for RingedAudio {
+        fn open(&self) -> Result<crate::media::device::backend::AudioSink, AlefError> {
+            use std::sync::atomic::Ordering;
+            let sink = crate::media::device::backend::AudioSink::new();
+            let ring = Arc::new(crate::media::system::samples::PcmRing::new(8));
+            *self.ring.lock().unwrap_or_else(|e| e.into_inner()) = Some(ring.clone());
+            sink.attach_output(ring.clone());
+            let drained = self.drained.clone();
+            sink.attach_halt(Box::new(move || {
+                drained.store(ring.is_empty(), Ordering::SeqCst);
+            }));
+            sink.set_rate(48_000);
+            Ok(sink)
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_close_drains_playback_ring_before_halting_device() {
+        use std::sync::atomic::Ordering;
+        let mut registry = Registry::default();
+        let backend = Arc::new(RingedAudio::default());
+        register(&mut registry, backend.clone()).unwrap();
+        let ctx = CallContext::new(session().await, permissions(true));
+        let reply = reply_of(&registry, &ctx, "audio.open", serde_json::Value::Null).await;
+        let sink = reply["sink"].as_u64().unwrap();
+        let ring = backend
+            .ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .expect("the open must have created a ring");
+        let samples: Vec<u8> = [0.25f32, 0.5, -0.25, 1.0]
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        let reply = registry
+            .dispatch(
+                "audio.write",
+                ctx.clone().with_body(Some(Bytes::from(samples))),
+                json!({"sink": sink}),
+            )
+            .await
+            .expect("the write must succeed");
+        let Reply::Json(reply) = reply else {
+            panic!("expected a JSON reply");
+        };
+        assert_eq!(reply["samples"], 4);
+        // A consumer thread drains the ring while the close waits for the playback drain.
+        let drainer = {
+            let ring = ring.clone();
+            std::thread::spawn(move || {
+                let mut buffer = [0.0f32; 2];
+                while !ring.is_empty() {
+                    ring.read(&mut buffer);
+                    std::thread::yield_now();
+                }
+            })
+        };
+        let reply = reply_of(&registry, &ctx, "audio.close", json!({"sink": sink})).await;
+        drainer.join().expect("the drainer must not panic");
+        assert!(
+            backend.drained.load(Ordering::SeqCst),
+            "the halt hook must observe an empty ring"
+        );
+        assert_eq!(reply["overruns"], 0);
+        tokio::time::timeout(WAIT, ctx.session.close())
+            .await
+            .expect("the session must close in time");
+    }
+
 }

@@ -112,10 +112,14 @@ impl MicrophoneBackend for SystemMicrophone {
                                 as usize;
                         n_chunks += 1;
                         let samples = &mut buf[..count];
-                        // Bounded wait absorbs clock skew; a closed or quiet ring still reads.
-                        let _ = ring.wait_ready(count, Duration::from_millis(40));
-                        let read_ok = ring.try_read(samples);
-                        fold_ring_drops(&ring, queue, read_ok);
+                        // Bounded wait absorbs clock skew; a stalled or closed device counts one
+                        // drop instead of silently producing silence.
+                        let ready = ring.wait_ready(count, Duration::from_millis(40));
+                        if !ready {
+                            queue.add_drops(1);
+                        }
+                        let read_ok = ring.try_read_uncounted(samples);
+                        fold_ring_drops(&ring, &shared, queue, read_ok);
                         let mut payload = Vec::with_capacity(samples.len() * 4);
                         for value in samples.iter() {
                             payload.extend_from_slice(&value.to_le_bytes());
@@ -148,8 +152,8 @@ impl MicrophoneBackend for SystemMicrophone {
 }
 
 /// What the produce closure and the owner thread share: the end marker, the stop flag, the wake
-/// signal of the parked owner and the count of chunks the full ring dropped. `Send + Sync` with
-/// no device handle in it.
+/// signal of the parked owner and the count of callback writes the contended ring refused.
+/// `Send + Sync` with no device handle in it.
 struct MicShared {
     closed: AtomicBool,
     stop: AtomicBool,
@@ -381,16 +385,21 @@ fn silent_chunk(
     }
 }
 
-/// Folds a contended read and any pending ring overruns/underruns into the queue drop count.
-fn fold_ring_drops(ring: &PcmRing, queue: &MediaQueue<PcmChunk>, read_ok: bool) {
-    if !read_ok {
-        queue.add_drops(1);
-    }
-    let ring_drops = ring
+/// Folds ring drops and contention events into the queue drop count and resets them. Units:
+/// overrun samples + underrun and contention chunk events (short reads, contended reads/writes).
+fn fold_ring_drops(
+    ring: &PcmRing,
+    shared: &MicShared,
+    queue: &MediaQueue<PcmChunk>,
+    read_ok: bool,
+) {
+    let drops = ring
         .take_overruns()
-        .saturating_add(ring.take_underruns());
-    if ring_drops > 0 {
-        queue.add_drops(ring_drops);
+        .saturating_add(ring.take_underruns())
+        .saturating_add(shared.dropped_chunks.swap(0, Ordering::AcqRel))
+        .saturating_add(u64::from(!read_ok));
+    if drops > 0 {
+        queue.add_drops(drops);
     }
 }
 
@@ -465,19 +474,55 @@ mod tests {
         }
     }
 
+    fn test_shared() -> MicShared {
+        MicShared {
+            closed: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            available: Condvar::new(),
+            gate: Mutex::new(()),
+            dropped_chunks: AtomicU64::new(0),
+            failure: Arc::new(Failure::default()),
+        }
+    }
+
     #[test]
     fn ring_overruns_and_contention_are_folded_into_queue_drops() {
-        let ring = PcmRing::new(2);
+        let ring = Arc::new(PcmRing::new(2));
+        // 3 samples into capacity 2 drop 1 overrun sample.
         ring.write(&[1.0, 2.0, 3.0]);
         let mut out = [0.0f32; 4];
-        ring.read(&mut out);
+        // A short normal read zero-fills 2 samples and counts one underrun event.
+        assert!(ring.try_read(&mut out));
+        let shared = test_shared();
+        // A contended callback write counts as one chunk event.
+        shared.dropped_chunks.fetch_add(1, Ordering::Relaxed);
         let queue = MediaQueue::<PcmChunk>::new(4);
-        fold_ring_drops(&ring, &queue, false);
+        // 1 overrun sample + 1 underrun event + 1 contended write.
+        fold_ring_drops(&ring, &shared, &queue, true);
         assert_eq!(queue.drops(), 3);
+        assert_eq!(shared.dropped_chunks.load(Ordering::Relaxed), 0);
         // Counts reset after taking: a clean read folds nothing.
-        fold_ring_drops(&ring, &queue, true);
+        fold_ring_drops(&ring, &shared, &queue, true);
         assert_eq!(queue.drops(), 3);
-        fold_ring_drops(&ring, &queue, false);
+        // Contended try_read_uncounted folds exactly one drop, not two.
+        let guard = ring.lock_for_test();
+        let (tx, rx) = mpsc::channel();
+        let worker_ring = Arc::clone(&ring);
+        let worker = std::thread::spawn(move || {
+            let mut out = [7.5f32; 3];
+            let ok = worker_ring.try_read_uncounted(&mut out);
+            tx.send((ok, out)).unwrap();
+        });
+        let (read_ok, forced) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the contended read must return");
+        drop(guard);
+        worker.join().expect("the worker must not panic");
+        assert!(!read_ok);
+        assert_eq!(forced, [0.0; 3]);
+        // try_read_uncounted does not count its own underrun.
+        assert_eq!(ring.underruns(), 0);
+        fold_ring_drops(&ring, &shared, &queue, read_ok);
         assert_eq!(queue.drops(), 4);
     }
 

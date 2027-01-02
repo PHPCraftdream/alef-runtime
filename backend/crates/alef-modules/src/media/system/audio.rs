@@ -8,7 +8,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, OnceLock,
     },
     time::Duration,
 };
@@ -85,12 +85,20 @@ impl AudioBackend for SystemAudio {
 /// fatal-error path; the owner then drops the stream and exits.
 struct AudioShared {
     stop: AtomicBool,
+    ring: OnceLock<Arc<PcmRing>>,
     failure: Arc<Failure>,
 }
 
 impl AudioShared {
+    fn set_ring(&self, ring: Arc<PcmRing>) {
+        let _ = self.ring.set(ring);
+    }
+
     fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        if let Some(ring) = self.ring.get() {
+            ring.close();
+        }
     }
 }
 
@@ -106,6 +114,7 @@ impl AudioOwner {
     ) -> Result<Self, AlefError> {
         let shared = Arc::new(AudioShared {
             stop: AtomicBool::new(false),
+            ring: OnceLock::new(),
             failure: Arc::new(Failure::default()),
         });
         let thread_shared = Arc::clone(&shared);
@@ -199,6 +208,7 @@ fn open_on_owner(
     }
     let rate = config.sample_rate();
     let ring = Arc::new(PcmRing::new((rate as usize / 2).max(1)));
+    shared.set_ring(Arc::clone(&ring));
     let stream = match format {
         SampleFormat::F32 => {
             build_output::<f32>(&device, &stream_config, &ring, shared, |value| value)

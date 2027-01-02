@@ -15,8 +15,9 @@ use alef_core::AlefError;
 #[cfg(any(unix, test))]
 use tokio::process::Child;
 
-/// An owning handle that kills a whole process tree, and disarms itself once the direct child has
-/// been waited for, so a recycled process id is never signalled. Cloning shares one handle.
+/// An owning handle that kills a whole process tree and disarms itself once the direct child has
+/// been waited for, so later kills signal nothing; on Unix a recycled group is still possible once
+/// every descendant has exited. Cloning shares one handle.
 #[derive(Clone)]
 pub(crate) struct Killer(Arc<Inner>);
 

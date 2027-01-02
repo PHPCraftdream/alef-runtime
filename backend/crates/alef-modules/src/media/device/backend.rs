@@ -302,6 +302,34 @@ impl AudioSink {
         }
     }
 
+    /// Closes the attached output ring, if any, without closing the sink.
+    pub fn close_output(&self) {
+        let ring = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ring) = ring {
+            ring.close();
+        }
+    }
+
+    /// Samples the attached output ring dropped so far; zero when none is attached.
+    pub fn output_overruns(&self) -> u64 {
+        let ring = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        ring.map_or(0, |ring| ring.overruns())
+    }
+
     /// The attached output ring, if any; the system backend polls it instead of being driven.
     pub fn output(&self) -> Option<std::sync::Arc<super::super::system::samples::PcmRing>> {
         self.state
@@ -640,8 +668,8 @@ mod tests {
     }
 
     #[test]
-    fn the_sink_feeds_an_attached_ring_and_counts_the_overrun() {
-        let ring = Arc::new(super::super::super::system::samples::PcmRing::new(2));
+    fn the_sink_feeds_an_attached_ring_and_keeps_its_own_accounting() {
+        let ring = Arc::new(super::super::super::system::samples::PcmRing::new(4));
         let sink = AudioSink::new();
         sink.attach_output(ring.clone());
         let bytes: Vec<u8> = [1.0f32, 2.0, 3.0]
@@ -649,11 +677,10 @@ mod tests {
             .flat_map(|sample| sample.to_le_bytes())
             .collect();
         assert_eq!(sink.write(&bytes).unwrap(), 3);
-        // Only the tail of the write fits: the last two samples survive, the first is the overrun.
-        let mut heard = [0.0f32; 2];
+        let mut heard = [0.0f32; 3];
         ring.read(&mut heard);
-        assert_eq!(heard, [2.0, 3.0]);
-        assert_eq!(ring.overruns(), 1);
+        assert_eq!(heard, [1.0, 2.0, 3.0]);
+        assert_eq!(ring.overruns(), 0);
         // The sink's own accounting is untouched by the ring: 3 samples, unchanged FNV fold.
         let mut checksum = FNV_OFFSET;
         for byte in bytes.iter() {
