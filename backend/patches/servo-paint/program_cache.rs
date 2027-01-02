@@ -141,7 +141,7 @@ impl ProgramCacheObserver for Saved {
         {
             let mut refused_set = self.refused.borrow_mut();
             if !refused_set.contains(&digest) {
-                refused_set.push(digest);
+                refused_set.push(digest.clone());
             }
         }
         let refused_snapshot = self.refused.borrow().clone();
@@ -382,7 +382,7 @@ mod tests {
             &file,
             "driver",
             &[program(b"good", 1)],
-            &[refused.source_digest()],
+            &[refused.source_digest().clone()],
         )
         .expect("merged");
         let back = read(&file, "driver").expect("read");
@@ -391,7 +391,7 @@ mod tests {
 
         // Refusing the last program empties the file instead of deleting it.
         write(&file, "driver", &[program(b"bad", 2)]).expect("written");
-        merge_and_write(&file, "driver", &[], &[refused.source_digest()])
+        merge_and_write(&file, "driver", &[], &[refused.source_digest().clone()])
             .expect("rewritten");
         assert!(read(&file, "driver").expect("read").is_empty());
         assert!(file.exists());
@@ -413,7 +413,7 @@ mod tests {
             &file,
             "driver",
             &[c.clone()],
-            &[a.source_digest(), b.source_digest()],
+            &[a.source_digest().clone(), b.source_digest().clone()],
         ));
         let back = read(&file, "driver").expect("read");
         assert_eq!(back.len(), 1);
@@ -426,7 +426,7 @@ mod tests {
             &file,
             "driver",
             &[b.clone(), c.clone()],
-            &[a.source_digest()],
+            &[a.source_digest().clone()],
         ));
         let back = read(&file, "driver").expect("read");
         assert_eq!(back.len(), 1);
@@ -449,7 +449,7 @@ mod tests {
             &file,
             "driver",
             &[b.clone(), d.clone()],
-            &[a.source_digest()],
+            &[a.source_digest().clone()],
         ));
         let back = read(&file, "driver").expect("read");
         assert_eq!(back.len(), 2);
@@ -464,7 +464,7 @@ mod tests {
             &file,
             "driver",
             &[b.clone()],
-            &[a.source_digest()],
+            &[a.source_digest().clone()],
         ));
         let back = read(&file, "driver").expect("read");
         assert_eq!(back.len(), 2);

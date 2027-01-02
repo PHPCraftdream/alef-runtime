@@ -548,7 +548,7 @@
           "tracked": true,
           "source": "добавленный файл; замер сборки и загрузки шейдеров WebRender",
           "reason": "Хранить собранные драйвером программы шейдеров между запусками: первый кадр не ждёт их сборки.",
-          "normalizedSha256": "182dcb403cb8e7f10f64b64b1dafc350c37b94220daea30de86ea42c7fbfb38e"
+          "normalizedSha256": "9113b70a51db6e4844b2af502be0531492c917668c24a1dad69b1effe2ea943e"
         },
         {
           "path": "resize_wait.rs",
