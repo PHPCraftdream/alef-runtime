@@ -302,8 +302,9 @@ pub(crate) async fn prepare_app(run: Run) -> Result<Result<PreparedApp, u8>, Fai
         installed,
         source,
     } = run;
-    // A restart into an update waits for the process it replaces to release its single-instance
-    // claim, so the new instance is never told "you are the second one" by the dying old one.
+    // A restart (an update or `app.relaunch`) waits for the process it replaces to release its
+    // single-instance claim, so the new instance is never told "you are the second one" by the
+    // dying old one.
     let replaces = relaunch::replaces_pid();
     if replaces != 0 && !relaunch::wait_for_process_exit(replaces, Duration::from_secs(15)) {
         return Err(Failure::Runtime(
