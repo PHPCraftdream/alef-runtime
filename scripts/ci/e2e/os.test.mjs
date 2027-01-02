@@ -57,7 +57,8 @@ test('the_macos_step_block_pins_the_condition_bound_and_command', () => {
   assert.ok(block.includes("if: runner.os == 'macOS' && needs.plan.outputs.e2e != 'none'"));
   assert.ok(block.includes('timeout-minutes: 185'));
   assert.ok(block.includes('shell: bash'));
-  assert.ok(block.includes('run: node scripts/ci/e2e/os.mjs --plan "${{ needs.plan.outputs.e2e }}" --exe backend/target/debug/alef --timeout-s 150'));
+  assert.ok(block.includes('run: node scripts/ci/e2e/os.mjs --plan "$E2E_PLAN" --exe backend/target/debug/alef --timeout-s 150'));
+  assert.ok(ciYml.includes('E2E_PLAN: ${{ needs.plan.outputs.e2e }}'));
 });
 
 test('the_runner_receives_the_exact_only_list_exe_and_timeout', async () => {
