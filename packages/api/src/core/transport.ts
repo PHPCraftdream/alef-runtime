@@ -39,7 +39,14 @@ const bootstrapToken = (): string =>
 async function hello(): Promise<Session> {
   const bootstrap = bootstrapToken();
   if (!bootstrap) {
-    throw new AlefError('NOT_AVAILABLE', 'No Alef runtime: start the application with npm run dev or npm start.');
+    // The runtime hands the bootstrap capability in the URL fragment; an application that rewrites
+    // the hash before the first call loses it.
+    throw new AlefError(
+      'NOT_AVAILABLE',
+      'No Alef runtime: start the application with npm run dev or npm start. The runtime hands the '
+        + 'bootstrap capability to the page in the URL fragment; an application that rewrites '
+        + 'location.hash before the first Alef API call (or before connect() resolves) loses the token.',
+    );
   }
   let response: Response;
   try {

@@ -7,6 +7,8 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 
 export const OUTCOMES = ['CAUGHT', 'ESCAPED', 'INVALID', 'TIMEOUT', 'ANCHOR_MISSING', 'ANCHOR_AMBIGUOUS'];
 const DEFAULT_TIMEOUT_MS = 45 * 60 * 1000;
+// Test output of a mutation can be large; the default 1 MiB kills spawnSync with ENOBUFS.
+const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 export function parseArgv(argv) {
   const parsed = { list: null, shard: null, filter: null };
@@ -117,6 +119,7 @@ export function runMutation(mutation, deps) {
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: Number(deps.env.MUTATE_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS,
+        maxBuffer: MAX_OUTPUT_BYTES,
       });
     } catch (error) {
       return { outcome: 'INVALID', seconds: seconds(), detail: error.message };

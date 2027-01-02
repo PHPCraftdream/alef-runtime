@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import type { Length, MonitorInfo, ResizeEdge, WindowDef, WindowInfo } from '../../types/index.ts';
 import { AlefError } from '../core/errors.ts';
-import { on } from '../core/events.ts';
+import { on, onEventStreamRestored } from '../core/events.ts';
 import { call } from '../core/transport.ts';
 import type { Cancelable, Unlisten } from '../core/events.ts';
 
@@ -38,14 +38,20 @@ export const nativeWindow = {
       callback(state);
     };
     const unsubscribe = await on<WindowState>('runtime.window.state', accept, { signal });
+    // Events during a stream gap are lost; read the snapshot again once the stream is restored.
+    const stopRestored = onEventStreamRestored(() => {
+      void nativeWindow.getState(signal).then(accept, () => undefined);
+    });
     try {
       accept(await nativeWindow.getState(signal));
     } catch (error) {
+      stopRestored();
       unsubscribe();
       throw error;
     }
     return () => {
       active = false;
+      stopRestored();
       unsubscribe();
     };
   },
@@ -70,9 +76,17 @@ export interface CloseRequest {
 
 type CloseHandler = (event: CloseRequest) => void | Promise<void>;
 
-// A document answers the close requests of its own window; one subscription serves all its handlers.
-const closeHandlers = new Set<CloseHandler>();
-let closeSubscription: Promise<() => void> | undefined;
+// A document answers the close requests of its own window; one lease entry per subscription.
+const closeHandlers = new Set<{ handler: CloseHandler }>();
+let closeUnsubscribe: (() => void) | undefined;
+let closeOperations: Promise<void> | undefined;
+
+// Serialize enable/disable with their replies, so a queued last-unlisten cannot disable a newer handler.
+function changeCloseInterception(operation: () => Promise<void>): Promise<void> {
+  const result = (closeOperations ?? Promise.resolve()).then(operation);
+  closeOperations = result.catch(() => undefined);
+  return result;
+}
 
 async function answerClose(payload: { label: string; id: number }): Promise<void> {
   let prevented = false;
@@ -85,9 +99,9 @@ async function answerClose(payload: { label: string; id: number }): Promise<void
       prevented = true;
     },
   };
-  for (const handler of [...closeHandlers]) {
+  for (const entry of [...closeHandlers]) {
     try {
-      await handler(event);
+      await entry.handler(event);
     } catch (error) {
       console.error('Alef close-requested handler failed:', error);
     }
@@ -96,44 +110,51 @@ async function answerClose(payload: { label: string; id: number }): Promise<void
 }
 
 async function listenForClose(handler: CloseHandler, options: Cancelable): Promise<Unlisten> {
-  closeHandlers.add(handler);
-  try {
-    closeSubscription ??= (async () => {
-      const unsubscribe = await on<{ label: string; id: number }>(
-        'window.close-requested',
-        payload => void answerClose(payload).catch((error: unknown) => console.error('Alef close answer failed:', error)),
-      );
-      try {
-        await call<void>('window.closeIntercept', { enabled: true });
-      } catch (error) {
-        unsubscribe();
-        throw error;
-      }
-      return unsubscribe;
-    })();
-    await closeSubscription;
-  } catch (error) {
-    closeHandlers.delete(handler);
-    if (closeHandlers.size === 0) closeSubscription = undefined;
-    throw error;
-  }
+  options.signal?.throwIfAborted();
+  const entry = { handler };
+  closeHandlers.add(entry);
   let active = true;
   const stop = (): void => {
     if (!active) return;
     active = false;
-    closeHandlers.delete(handler);
-    if (closeHandlers.size > 0) return;
-    const subscription = closeSubscription;
-    closeSubscription = undefined;
-    void subscription
-      ?.then(unsubscribe => {
-        unsubscribe();
-        return call<void>('window.closeIntercept', { enabled: false });
-      })
-      .catch((error: unknown) => console.error('Alef close interception could not be lifted:', error));
+    options.signal?.removeEventListener('abort', stop);
+    closeHandlers.delete(entry);
+    void changeCloseInterception(async () => {
+      if (closeHandlers.size !== 0 || !closeUnsubscribe) return;
+      const unsubscribe = closeUnsubscribe;
+      closeUnsubscribe = undefined;
+      unsubscribe();
+      await call<void>('window.closeIntercept', { enabled: false });
+    }).catch((error: unknown) => console.error('Alef close interception could not be lifted:', error));
   };
   options.signal?.addEventListener('abort', stop, { once: true });
-  return stop;
+  try {
+    await changeCloseInterception(async () => {
+      if (!active || closeUnsubscribe) return;
+      const unsubscribe = await on<{ label: string; id: number }>(
+        'window.close-requested',
+        payload =>
+          void answerClose(payload).catch((error: unknown) => console.error('Alef close answer failed:', error)),
+      );
+      try {
+        if (closeHandlers.size === 0) {
+          unsubscribe();
+          return;
+        }
+        // Explicit readiness, not generic subscription: another event listener may exist first.
+        await call<void>('window.closeIntercept', { enabled: true });
+        closeUnsubscribe = unsubscribe;
+      } catch (error) {
+        unsubscribe();
+        throw error;
+      }
+    });
+    options.signal?.throwIfAborted();
+    return stop;
+  } catch (error) {
+    stop();
+    throw error;
+  }
 }
 
 /** A window of the application, by label. */

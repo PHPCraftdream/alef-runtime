@@ -10,17 +10,6 @@ const decoder = new TextDecoder();
 /** A message the page sends travels in the body of a call: at most this many bytes. */
 const MAX_SEND = 192 * 1024;
 
-export interface WebSocketOptions extends Cancelable {
-  /** Subprotocols to offer, in order of preference; the server chooses one (`protocol`). */
-  protocols?: string[];
-  /** Headers of the handshake (`Origin`, `Authorization`...); the ones of the handshake itself are the runtime's. */
-  headers?: HeadersInit;
-  /** PEM certificates of the authorities to trust for `wss://` instead of the roots of Mozilla. */
-  ca?: string;
-  /** Milliseconds the connection and the handshake have; it ends with `TIMEOUT` after that. */
-  timeout?: number;
-}
-
 export type WebSocketMessage = { type: 'text'; data: string } | { type: 'binary'; data: Uint8Array<ArrayBuffer> };
 
 export interface CloseInfo {

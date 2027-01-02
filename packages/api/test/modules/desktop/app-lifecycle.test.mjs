@@ -8,17 +8,46 @@ import { barrier, installRuntime, jsonFrame, liveStream } from '../../fake-runti
 const feed = liveStream();
 const replies = new Map();
 const callWaiters = new Set();
+let gate;
 const runtime = installRuntime({
   handler(request) {
     for (const waiter of [...callWaiters]) waiter(request);
     if (request.url === 'native://call/runtime.events.subscribe') return { json: { stream: 5 } };
     if (request.url === 'native://stream/5') return feed.reply;
-    return replies.get(request.url.replace('native://call/', '')) ?? { json: null };
+    const command = request.url.replace('native://call/', '');
+    if (gate?.command === command && gate.when(JSON.parse(request.body))) {
+      const held = gate;
+      gate = undefined;
+      held.seen.resolve();
+      return held.reply.promise;
+    }
+    return replies.get(command) ?? { json: null };
   },
 });
 
 const emit = (name, payload) => feed.push(jsonFrame({ name, payload }));
 const argsOf = command => runtime.calls(command).map(call => runtime.argsOf(call));
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(yes => { resolve = yes; });
+  return { promise, resolve };
+}
+
+/** Holds the reply of the next matching `command` call until `release` is called. */
+function hold(command, when) {
+  const seen = deferred();
+  const reply = deferred();
+  const entry = { command, when, seen, reply };
+  gate = entry;
+  return {
+    seen: seen.promise,
+    release(value) {
+      if (gate === entry) gate = undefined;
+      reply.resolve(value);
+    },
+  };
+}
 
 // Deadline timers only bound missing handshakes; no polling or scheduling sleeps.
 function handshake(label) {
@@ -326,6 +355,32 @@ test('before-quit: aborting the signal stops the handler', { timeout: 3000 }, as
   } finally {
     controller.abort();
     off?.();
+  }
+});
+
+test('before-quit: abort during enable rejects and lifts interception', { timeout: 3000 }, async () => {
+  const controller = new AbortController();
+  const handled = [];
+  let enable;
+  try {
+    const before = argsOf('app.quitIntercept').length;
+    enable = hold('app.quitIntercept', args => args.enabled === true);
+    const disableDone = requested('app.quitIntercept', args => !args.enabled, () => {});
+    const pending = app.on('before-quit', () => handled.push(1), { signal: controller.signal });
+    await enable.seen;
+    controller.abort();
+    enable.release({ json: null });
+    await assert.rejects(pending, { name: 'AbortError' });
+    await disableDone;
+    assert.deepEqual(argsOf('app.quitIntercept').slice(before), [{ enabled: true }, { enabled: false }]);
+    const answers = argsOf('app.quitAnswer').length;
+    await dispatchThroughMarker('app.before-quit', { id: 13 });
+    assert.deepEqual(handled, []);
+    assert.equal(argsOf('app.quitAnswer').length, answers, 'the aborted handler is not asked');
+  } finally {
+    enable?.release({ json: null });
+    controller.abort();
+    gate = undefined;
   }
 });
 

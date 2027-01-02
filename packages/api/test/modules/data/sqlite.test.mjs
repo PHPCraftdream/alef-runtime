@@ -19,6 +19,9 @@ const runtime = installRuntime({
       if (args?.sql === 'BAD') {
         return { status: 400, json: { code: 'INVALID_ARGUMENT', message: 'constraint failed' } };
       }
+      if (args?.sql === 'FAIL') {
+        return { status: 400, json: { code: 'NOT_FOUND', message: 'no such table: missing' } };
+      }
     }
     return replies.get(command) ?? { json: null };
   },
@@ -191,4 +194,73 @@ test('a transaction whose work throws is rolled back, and the failure of the wor
   assert.deepEqual(order, ['sqlite.exec:BEGIN', 'sqlite.exec:BAD', 'sqlite.exec:ROLLBACK']);
   await db.exec('AFTER');
   assert.equal(order.at(-1), 'sqlite.exec:AFTER', 'the line is free again');
+});
+
+test('a transaction checks its signal before BEGIN and sends BEGIN and COMMIT without it', async () => {
+  const db = await opened();
+  const aborted = new AbortController();
+  aborted.abort();
+  const before = runtime.calls('sqlite.exec').length;
+  let ran = false;
+  await assert.rejects(db.transaction(async () => {
+    ran = true;
+    return 1;
+  }, { signal: aborted.signal }), { name: 'AbortError' });
+  assert.equal(ran, false, 'the work never ran');
+  assert.equal(runtime.calls('sqlite.exec').length, before, 'nothing reached the runtime');
+
+  order.length = 0;
+  const controller = new AbortController();
+  await db.transaction(async tx => tx.exec('INSERT 1'), { signal: controller.signal });
+  assert.deepEqual(order, ['sqlite.exec:BEGIN', 'sqlite.exec:INSERT 1', 'sqlite.exec:COMMIT']);
+  const calls = runtime.calls('sqlite.exec');
+  assert.equal(calls.at(-3).signal, undefined, 'BEGIN carries no signal');
+  assert.equal(calls.at(-1).signal, undefined, 'COMMIT carries no signal');
+
+  order.length = 0;
+  const during = new AbortController();
+  let beginSignal;
+  await assert.rejects(db.transaction(async tx => {
+    await tx.exec('INSERT 1');
+    beginSignal = runtime.calls('sqlite.exec').at(-2).signal;
+    during.abort();
+    during.signal.throwIfAborted();
+  }, { signal: during.signal }), { name: 'AbortError' });
+  assert.equal(beginSignal, undefined, 'BEGIN carries no signal');
+  assert.deepEqual(order, ['sqlite.exec:BEGIN', 'sqlite.exec:INSERT 1', 'sqlite.exec:ROLLBACK']);
+});
+
+test('a transaction whose BEGIN fails is rolled back and reports the failure of BEGIN', async () => {
+  const db = await opened();
+  let ran = false;
+  await assert.rejects(db.transaction(async () => {
+    ran = true;
+    return 1;
+  }), error => error instanceof AlefError && error.code === 'NOT_FOUND');
+  assert.equal(ran, false, 'the work never ran');
+  assert.deepEqual(order, ['sqlite.exec:FAIL', 'sqlite.exec:ROLLBACK']);
+  await db.exec('AFTER');
+  assert.equal(order.at(-1), 'sqlite.exec:AFTER', 'the line is free again');
+});
+
+test('rows keep plain values, even ones that look like tags, and turn every tag', async () => {
+  const db = await opened();
+  replies.set('sqlite.query', {
+    json: [{
+      big: { $int: '7' },
+      bytes: { $blob: 'AAH/' },
+      inf: { $real: 'Infinity' },
+      neg: { $real: '-Infinity' },
+      text: '$int',
+      obj: { other: 'left alone' },
+    }],
+  });
+  const [row] = await db.query('SELECT');
+  assert.equal(row.big, 7n);
+  assert.deepEqual([...row.bytes], [0, 1, 255]);
+  assert.equal(row.inf, Infinity);
+  assert.equal(row.neg, -Infinity);
+  assert.equal(row.text, '$int', 'a plain string that looks like a tag stays a string');
+  assert.deepEqual(row.obj, { other: 'left alone' }, 'an object without a tag is left alone');
+  assert.deepEqual(Object.keys(row), ['big', 'bytes', 'inf', 'neg', 'text', 'obj'], 'keys are kept as given');
 });

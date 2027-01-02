@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { AlefError, on } from '../src/index.ts';
-import { barrier, installRuntime, jsonFrame, liveStream } from './fake-runtime.mjs';
+import { AlefError, nativeWindow, on } from '../src/index.ts';
+import { barrier, errorFrame, installRuntime, jsonFrame, liveStream } from './fake-runtime.mjs';
 
 const feed = liveStream();
 let readGate;
@@ -17,6 +17,8 @@ const body = feed.reply.body.pipeThrough(new TransformStream({
   },
 }));
 let subscribeStatus = 200;
+let streamBody = () => ({ ...feed.reply, body });
+let windowRead = 0;
 const runtime = installRuntime({
   handler(request) {
     if (request.url === 'native://call/runtime.events.subscribe') {
@@ -24,7 +26,14 @@ const runtime = installRuntime({
         ? { json: { stream: 5 } }
         : { status: subscribeStatus, json: { code: 'INTERNAL', message: 'subscribe failed' } };
     }
-    if (request.url === 'native://stream/5') return { ...feed.reply, body };
+    if (request.url === 'native://stream/5') return streamBody();
+    if (request.url === 'native://call/window.apply') {
+      const { action } = JSON.parse(request.body);
+      if (action === 'getState') {
+        windowRead += 1;
+        return { json: { revision: windowRead, label: 'main', title: 'snapshot' } };
+      }
+    }
     return undefined;
   },
 });
@@ -53,6 +62,15 @@ function countingSignal() {
 
 const emit = (name, payload) => feed.push(jsonFrame({ name, payload }));
 const settle = () => barrier(feed, on, 'test.events.marker');
+
+/** Waits for a real-time condition; the reconnect backoff needs a timer before it acts. */
+async function waitFor(check, label, timeout = 2500) {
+  const deadline = Date.now() + timeout;
+  while (!check()) {
+    if (Date.now() >= deadline) throw new Error(`missing ${label}`);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
 
 test('a failed subscription rejects, leaves no handler behind and is retried by the next on()', async () => {
   subscribeStatus = 500;
@@ -174,6 +192,42 @@ test('a handler that throws neither stops the others nor the stream', async (t) 
   assert.deepEqual(seen, [1, 2]);
   offBad();
   offGood();
+});
+
+test('two subscriptions of the same callback are independent leases', async () => {
+  const seen = [];
+  const handler = value => seen.push(value);
+  const offFirst = await on('duplicate', handler);
+  const offSecond = await on('duplicate', handler);
+  offFirst();
+  emit('duplicate', 1);
+  await settle();
+  assert.deepEqual(seen, [1], 'one lease remains after the first off()');
+  offSecond();
+  emit('duplicate', 2);
+  await settle();
+  assert.deepEqual(seen, [1], 'no delivery after the last off()');
+});
+
+test('a broken event stream resubscribes and watched state is read again', { timeout: 3000 }, async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const snapshots = [];
+  const stopWatch = await nativeWindow.watch(state => snapshots.push(state.revision));
+  assert.deepEqual(snapshots, [1], 'the initial snapshot is read');
+  const before = runtime.calls('runtime.events.subscribe').length;
+  const seen = [];
+  const off = await on('recovering', value => seen.push(value));
+  const nextFeed = liveStream();
+  streamBody = () => nextFeed.reply;
+  feed.push(errorFrame({ code: 'INTERNAL', message: 'stream broke' }));
+  await waitFor(() => runtime.calls('runtime.events.subscribe').length > before, 'resubscribe call');
+  nextFeed.push(jsonFrame({ name: 'recovering', payload: 'again' }));
+  await waitFor(() => seen.length > 0, 'delivery after recovery');
+  await waitFor(() => snapshots.length >= 2, 'state re-read');
+  assert.deepEqual(seen, ['again']);
+  assert.deepEqual(snapshots, [1, 2], 'the restored watch re-read the newer revision');
+  off();
+  stopWatch();
 });
 
 test('unsubscribing removes the abort listener it added to the signal', async () => {

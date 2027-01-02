@@ -73,6 +73,30 @@ const NAME = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/;
 // Live handlers by tool name; the `ai.tool_call` subscription opens with the first handle().
 const handlers = new Map<string, { registration: number; run: ToolHandler }>();
 let dispatchOffs: (() => void)[] | undefined;
+// Serializes the "open the dispatch subscriptions" step of concurrent first handles.
+let openingDispatch: Promise<void> | undefined;
+
+/** Opens the dispatch subscriptions; a failure unlistens what it opened and leaves `dispatchOffs` unset. */
+function openDispatch(): Promise<void> {
+  const result = (openingDispatch ?? Promise.resolve()).then(async () => {
+    if (dispatchOffs !== undefined) return;
+    const offs: (() => void)[] = [];
+    try {
+      offs.push(await on<ToolCallEvent>('ai.tool_call', dispatch));
+      offs.push(await on<{ chat: number }>('ai.chat_closed', payload => {
+        if (typeof payload !== 'object' || payload === null) return;
+        const { chat: chatId } = payload as { chat?: unknown };
+        if (typeof chatId === 'number') abortChat(chatId);
+      }));
+      dispatchOffs = offs;
+    } catch (error) {
+      offs.forEach(off => off());
+      throw error;
+    }
+  });
+  openingDispatch = result.catch(() => undefined);
+  return result;
+}
 
 // Pending handler entries by chat id; a chat that ends (or fails) aborts its handlers.
 const pending = new Map<number, Set<{ controller: AbortController; registration: number }>>();
@@ -221,15 +245,17 @@ const ai = {
       }
       const { registration } = await call<{ registration: number; inert: boolean }>('ai.tools.handle', { name });
       handlers.set(name, { registration, run: handler });
-      if (dispatchOffs === undefined) {
-        dispatchOffs = [
-          await on<ToolCallEvent>('ai.tool_call', dispatch),
-          await on<{ chat: number }>('ai.chat_closed', payload => {
-            if (typeof payload !== 'object' || payload === null) return;
-            const { chat: chatId } = payload as { chat?: unknown };
-            if (typeof chatId === 'number') abortChat(chatId);
-          }),
-        ];
+      try {
+        await openDispatch();
+      } catch (error) {
+        const live = handlers.get(name);
+        if (live && live.registration === registration) handlers.delete(name);
+        try {
+          await call('ai.tools.unhandle', { registration });
+        } catch {
+          // Best effort: the local entry is gone even when the runtime cannot be told.
+        }
+        throw error;
       }
       return async () => {
         const live = handlers.get(name);

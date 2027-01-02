@@ -201,6 +201,17 @@ test('a named list loads from the mutations folder and a path list from the repo
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('the spawned command gets a large output buffer so a noisy run is not misread as invalid', () => {
+  const root = setup({ [TARGET]: GOOD });
+  try {
+    let seen;
+    const spawn = (_command, _args, options) => { seen = options; return { status: 0, stdout: '', stderr: '' }; };
+    const outcome = runMutation(mutation({ to: 'a - b // MUTATED' }), { env: {}, root, spawn });
+    assert.equal(outcome.outcome, 'ESCAPED');
+    assert.ok(seen.maxBuffer >= 1024 * 1024, 'maxBuffer must be at least 1 MiB');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('a direct runMutation classifies an escaped mutation without touching the process exit code', () => {
   const root = setup({ [TARGET]: GOOD });
   try {

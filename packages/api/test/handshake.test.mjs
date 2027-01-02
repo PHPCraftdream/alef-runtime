@@ -14,7 +14,9 @@ const rejection = async (promise, code) => {
 // The failures run first: none of them may be remembered by the later, successful handshake.
 test('without a capability in the URL fragment there is no runtime', async () => {
   const runtime = installRuntime({ hash: '' });
-  await rejection(connect(), 'NOT_AVAILABLE');
+  const error = await rejection(connect(), 'NOT_AVAILABLE');
+  assert.match(error.message, /URL fragment/);
+  assert.match(error.message, /location\.hash/);
   assert.equal(runtime.requests.length, 0, 'no request is made without a capability');
 });
 

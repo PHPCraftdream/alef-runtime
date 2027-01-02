@@ -10,9 +10,14 @@ import { barrier, installRuntime, jsonFrame, liveStream } from '../../fake-runti
 const feed = liveStream(); // the stream of `runtime.events.subscribe`
 const replies = new Map(); // command -> fake reply
 const opened = new Map(); // stream id -> the bodies handed out, one per open; the test feeds the last
+let subscribeFails = false; // true: `runtime.events.subscribe` is answered with an error
 const runtime = installRuntime({
   handler(request) {
-    if (request.url === 'native://call/runtime.events.subscribe') return { json: { stream: 5 } };
+    if (request.url === 'native://call/runtime.events.subscribe') {
+      return subscribeFails
+        ? { status: 503, json: { code: 'NOT_AVAILABLE', message: 'events unavailable' } }
+        : { json: { stream: 5 } };
+    }
     if (request.url === 'native://stream/5') return feed.reply;
     const id = /^native:\/\/stream\/(\d+)$/.exec(request.url)?.[1];
     if (id !== undefined) {
@@ -46,6 +51,38 @@ async function waitFor(check, limit = 2000) {
 
 const bounded = (name, fn) => test(name, { timeout: 5000 }, fn);
 const chatArgs = { role: 'coder', messages: [{ role: 'user', content: 'hi' }] };
+
+bounded('a failed dispatch subscription rolls back the registration and a later handle works', async () => {
+  replies.set('ai.tools.handle', { json: { registration: 91, inert: false } });
+  replies.set('ai.tools.unhandle', { json: null });
+  subscribeFails = true;
+  try {
+    await assert.rejects(ai.tools.handle('summarizeSelection', () => null));
+  } finally {
+    subscribeFails = false;
+  }
+  assert.deepEqual(args('ai.tools.unhandle'), [{ registration: 91 }]);
+  replies.set('ai.tools.handle', { json: { registration: 92, inert: false } });
+  let seen = 0;
+  const unregister = await ai.tools.handle('summarizeSelection', () => { seen += 1; return null; });
+  try {
+    await settle();
+    replies.set('ai.chat', { json: { chat: 7, stream: 77 } });
+    const consumed = (async () => { for await (const part of ai.chat(chatArgs)) { void part; } })();
+    const body = await openStream('77');
+    feed.push(jsonFrame({
+      name: 'ai.tool_call',
+      payload: { chat: 7, callId: 'call-91', name: 'summarizeSelection', arguments: {} },
+    }));
+    await waitFor(() => args('ai.tools.result').some(result => result.callId === 'call-91'));
+    assert.equal(seen, 1, 'the handler of the later handle runs');
+    body.push(jsonFrame({ type: 'end', reason: 'completed' }));
+    body.end();
+    await consumed;
+  } finally {
+    await unregister();
+  }
+});
 
 bounded('request and sessions use runtime-owned history and close once', async () => {
   replies.set('ai.request', { json: { chat: 17, stream: 171 } });

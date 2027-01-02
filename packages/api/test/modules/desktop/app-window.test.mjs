@@ -6,18 +6,48 @@ import { installRuntime, jsonFrame, liveStream, quiet } from '../../fake-runtime
 
 const feed = liveStream();
 const replies = new Map();
+let gate;
 const runtime = installRuntime({
   handler(request) {
     if (request.url === 'native://call/runtime.events.subscribe') return { json: { stream: 5 } };
     if (request.url === 'native://stream/5') return feed.reply;
-    return replies.get(request.url.replace('native://call/', '')) ?? { json: null };
+    const command = request.url.replace('native://call/', '');
+    if (gate?.command === command && gate.when(JSON.parse(request.body))) {
+      const held = gate;
+      gate = undefined;
+      held.seen.resolve();
+      return held.reply.promise;
+    }
+    return replies.get(command) ?? { json: null };
   },
 });
 
 const emit = (name, payload) => feed.push(jsonFrame({ name, payload }));
 const settle = () => quiet(runtime);
 const lastArgs = command => runtime.argsOf(runtime.calls(command).at(-1));
+const argsOf = command => runtime.calls(command).map(request => runtime.argsOf(request));
 const infoOf = label => ({ label, revision: 1, title: label });
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(yes => { resolve = yes; });
+  return { promise, resolve };
+}
+
+/** Holds the reply of the next matching `command` call until `release` is called. */
+function hold(command, when) {
+  const seen = deferred();
+  const reply = deferred();
+  const entry = { command, when, seen, reply };
+  gate = entry;
+  return {
+    seen: seen.promise,
+    release(value) {
+      if (gate === entry) gate = undefined;
+      reply.resolve(value);
+    },
+  };
+}
 
 test('current() reads the state of this document\'s window and asks without a label of its own', async () => {
   replies.set('window.state', { json: infoOf('main') });
@@ -177,6 +207,99 @@ test('a refused interception rejects the subscription and leaves nothing behind'
   const stop = await win.on('close-requested', () => {});
   stop();
   await settle();
+});
+
+test('close-requested: duplicate callbacks are independent leases', async () => {
+  const win = new AppWindow('main', true);
+  const heard = [];
+  const handler = event => heard.push(event.label);
+  const first = await win.on('close-requested', handler);
+  const second = await win.on('close-requested', handler);
+  first();
+  emit('window.close-requested', { label: 'main', id: 51 });
+  await settle();
+  assert.deepEqual(heard, ['main'], 'the remaining lease still answers');
+  second();
+  await settle();
+  assert.deepEqual(lastArgs('window.closeIntercept'), { enabled: false });
+});
+
+test('close-requested: a held disable is answered before the next enable is sent', { timeout: 3000 }, async () => {
+  const win = new AppWindow('main', true);
+  let stopFirst;
+  let second;
+  let disable;
+  try {
+    const before = runtime.calls('window.closeIntercept').length;
+    disable = hold('window.closeIntercept', args => args.enabled === false);
+    stopFirst = await win.on('close-requested', () => {});
+    stopFirst();
+    await disable.seen;
+    const heard = [];
+    let secondSettled = false;
+    second = win.on('close-requested', event => {
+      heard.push(event.label);
+    }).then(stop => {
+      secondSettled = true;
+      return stop;
+    });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(secondSettled, false, 'the second on() waits behind the held disable');
+    assert.deepEqual(
+      argsOf('window.closeIntercept').slice(before),
+      [{ enabled: true }, { enabled: false }],
+      'no new enable yet',
+    );
+    disable.release({ json: null });
+    const stopSecond = await second;
+    assert.deepEqual(
+      argsOf('window.closeIntercept').slice(before),
+      [{ enabled: true }, { enabled: false }, { enabled: true }],
+    );
+    emit('window.close-requested', { label: 'main', id: 31 });
+    await settle();
+    assert.deepEqual(heard, ['main']);
+    assert.deepEqual(lastArgs('window.closeAnswer'), { id: 31, prevent: false });
+    stopSecond();
+    await settle();
+    assert.deepEqual(lastArgs('window.closeIntercept'), { enabled: false });
+  } finally {
+    disable?.release({ json: null });
+    const stop = await Promise.resolve(second).catch(() => undefined);
+    stop?.();
+    stopFirst?.();
+    gate = undefined;
+    await settle();
+  }
+});
+
+test('close-requested: abort during enable rejects and lifts interception', { timeout: 3000 }, async () => {
+  const win = new AppWindow('main', true);
+  const controller = new AbortController();
+  const handled = [];
+  let enable;
+  try {
+    const before = runtime.calls('window.closeIntercept').length;
+    enable = hold('window.closeIntercept', args => args.enabled === true);
+    const pending = win.on('close-requested', () => handled.push(1), { signal: controller.signal });
+    await enable.seen;
+    controller.abort();
+    enable.release({ json: null });
+    await assert.rejects(pending, { name: 'AbortError' });
+    await settle();
+    assert.deepEqual(argsOf('window.closeIntercept').slice(before), [{ enabled: true }, { enabled: false }]);
+    assert.deepEqual(lastArgs('window.closeIntercept'), { enabled: false });
+    const answers = runtime.calls('window.closeAnswer').length;
+    emit('window.close-requested', { label: 'main', id: 41 });
+    await settle();
+    assert.deepEqual(handled, [], 'the aborted handler was removed');
+    assert.equal(runtime.calls('window.closeAnswer').length, answers, 'nothing answers a later close');
+  } finally {
+    enable?.release({ json: null });
+    controller.abort();
+    gate = undefined;
+    await settle();
+  }
 });
 
 test('screen asks for the displays and the cursor', async () => {

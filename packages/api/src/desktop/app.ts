@@ -89,9 +89,17 @@ async function listenForOpenUrl(handler: OpenUrlHandler, options: Cancelable): P
 
 type QuitHandler = AppEvents['before-quit'];
 
-// A document answers the quit questions it asked for; one subscription serves all its handlers.
-const quitHandlers = new Set<QuitHandler>();
-let quitSubscription: Promise<() => void> | undefined;
+// A document answers the quit questions it asked for; one lease entry per subscription.
+const quitHandlers = new Set<{ handler: QuitHandler }>();
+let quitUnsubscribe: (() => void) | undefined;
+let quitOperations: Promise<void> | undefined;
+
+// Serialize enable/disable with their replies, so a queued last-unlisten cannot disable a newer handler.
+function changeQuitInterception(operation: () => Promise<void>): Promise<void> {
+  const result = (quitOperations ?? Promise.resolve()).then(operation);
+  quitOperations = result.catch(() => undefined);
+  return result;
+}
 
 async function answerQuit(payload: { id: number }): Promise<void> {
   let prevented = false;
@@ -103,9 +111,9 @@ async function answerQuit(payload: { id: number }): Promise<void> {
       prevented = true;
     },
   };
-  for (const handler of [...quitHandlers]) {
+  for (const entry of [...quitHandlers]) {
     try {
-      await handler(event);
+      await entry.handler(event);
     } catch (error) {
       console.error('Alef before-quit handler failed:', error);
     }
@@ -114,44 +122,50 @@ async function answerQuit(payload: { id: number }): Promise<void> {
 }
 
 async function listenForQuit(handler: QuitHandler, options: Cancelable): Promise<Unlisten> {
-  quitHandlers.add(handler);
+  options.signal?.throwIfAborted();
+  const entry = { handler };
+  quitHandlers.add(entry);
+  let active = true;
+  const stop = (): void => {
+    if (!active) return;
+    active = false;
+    options.signal?.removeEventListener('abort', stop);
+    quitHandlers.delete(entry);
+    void changeQuitInterception(async () => {
+      if (quitHandlers.size !== 0 || !quitUnsubscribe) return;
+      const unsubscribe = quitUnsubscribe;
+      quitUnsubscribe = undefined;
+      unsubscribe();
+      await call<void>('app.quitIntercept', { enabled: false });
+    }).catch((error: unknown) => console.error('Alef quit interception could not be lifted:', error));
+  };
+  options.signal?.addEventListener('abort', stop, { once: true });
   try {
-    quitSubscription ??= (async () => {
+    await changeQuitInterception(async () => {
+      if (!active || quitUnsubscribe) return;
       const unsubscribe = await on<{ id: number }>(
         'app.before-quit',
         payload => void answerQuit(payload).catch((error: unknown) => console.error('Alef quit answer failed:', error)),
       );
       try {
+        if (quitHandlers.size === 0) {
+          unsubscribe();
+          return;
+        }
+        // Explicit readiness, not generic subscription: another event listener may exist first.
         await call<void>('app.quitIntercept', { enabled: true });
+        quitUnsubscribe = unsubscribe;
       } catch (error) {
         unsubscribe();
         throw error;
       }
-      return unsubscribe;
-    })();
-    await quitSubscription;
+    });
+    options.signal?.throwIfAborted();
+    return stop;
   } catch (error) {
-    quitHandlers.delete(handler);
-    if (quitHandlers.size === 0) quitSubscription = undefined;
+    stop();
     throw error;
   }
-  let active = true;
-  const stop = (): void => {
-    if (!active) return;
-    active = false;
-    quitHandlers.delete(handler);
-    if (quitHandlers.size > 0) return;
-    const subscription = quitSubscription;
-    quitSubscription = undefined;
-    void subscription
-      ?.then(unsubscribe => {
-        unsubscribe();
-        return call<void>('app.quitIntercept', { enabled: false });
-      })
-      .catch((error: unknown) => console.error('Alef quit interception could not be lifted:', error));
-  };
-  options.signal?.addEventListener('abort', stop, { once: true });
-  return stop;
 }
 
 /** A stream of the runtime that is asked for when the first piece is wanted, as the web platform has a stream of a file. */

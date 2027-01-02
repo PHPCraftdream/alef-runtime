@@ -57,8 +57,17 @@ function fromWire(value: unknown): unknown {
   return value;
 }
 
-const rowFromWire = <T>(row: Record<string, unknown>): T =>
-  Object.fromEntries(Object.entries(row).map(([name, value]) => [name, fromWire(value)])) as T;
+// In place: a reply may hold 100000 rows, so no copy of the row is made.
+const rowFromWire = <T>(row: Record<string, unknown>): T => {
+  for (const name of Object.keys(row)) {
+    const value = row[name];
+    if (value !== null && typeof value === 'object') {
+      const converted = fromWire(value);
+      if (converted !== value) row[name] = converted;
+    }
+  }
+  return row as T;
+};
 
 /** What the commands of a database share: the id, the line of transactions and whether it is being iterated. */
 class Line {
@@ -263,10 +272,13 @@ export class SqliteDatabase {
    */
   transaction<R>(work: (tx: SqliteTransaction) => Promise<R>, options: Cancelable = {}): Promise<R> {
     return this.line.inTurn(async () => {
-      await execute(this.line, { db: this.id, sql: 'BEGIN' }, undefined, options);
+      // An aborted signal must not leave a BEGIN sent and no ROLLBACK behind: reject before sending.
+      options.signal?.throwIfAborted();
       try {
+        // BEGIN and COMMIT carry no signal: once sent they run to the end, and only the work is abortable.
+        await execute(this.line, { db: this.id, sql: 'BEGIN' }, undefined, {});
         const result = await work(new SqliteTransaction(this.line));
-        await execute(this.line, { db: this.id, sql: 'COMMIT' }, undefined, options);
+        await execute(this.line, { db: this.id, sql: 'COMMIT' }, undefined, {});
         return result;
       } catch (error) {
         // The failure of the work is the news; a rollback that fails too only follows it.
