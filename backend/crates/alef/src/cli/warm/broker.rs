@@ -3,7 +3,7 @@
 //! the constant per-user process. The main thread owns the tray (or waits
 //! for the stop signal without one); a worker thread drives the [`Broker`]
 //! pump loop and the shutdown, and the IPC server runs on its own thread.
-//! The tray is rebuilt when the stored interface language changes (polled
+//! The tray is relabelled when the stored interface language changes (polled
 //! by the tray dispatcher); an admin shutdown or a tray quit ends the run.
 //! One broker per session: a second start reports "already running" and
 //! exits successfully.
@@ -22,7 +22,9 @@ use alef_broker::pool::{Jitter, PoolConfig, SystemClock};
 use alef_broker::protocol::message::{ClientMsg, OsBytes};
 use alef_broker::protocol::warm::{decode_warm_admin_msg, WarmAdminMsg};
 use alef_core::security::permissions::language::{Language, SettingsStore};
-use alef_runtime::{BrokerTray, BrokerTrayCommand, BrokerTrayConfig, BrokerTrayHandle};
+use alef_runtime::{
+    BrokerTray, BrokerTrayCommand, BrokerTrayConfig, BrokerTrayHandle, BrokerTrayLabels,
+};
 
 use super::control::spawn_detached;
 use super::endpoint::endpoint;
@@ -47,8 +49,8 @@ impl Jitter for NoJitter {
 struct BrokerHandler {
     broker: Arc<AppBroker>,
     stop: Sender<()>,
-    /// Set with `stop` on an admin shutdown; tells the tray loop apart from
-    /// a language-change rebuild.
+    /// Set with `stop` on an admin shutdown; tells the tray loop that this
+    /// exit is a quit, not a language change.
     quit: Arc<AtomicBool>,
 }
 
@@ -58,14 +60,15 @@ impl Handler for BrokerHandler {
     }
 
     fn on_raw_frame(&self, conn: &mut dyn ReplyTo, conn_id: u64, body: &[u8]) -> io::Result<()> {
-        if matches!(
-            decode_warm_admin_msg(body).as_ref(),
-            Ok(WarmAdminMsg::Shutdown(_))
-        ) {
-            let _ = self.stop.send(());
+        let is_shutdown = matches!(decode_warm_admin_msg(body), Ok(WarmAdminMsg::Shutdown(_)));
+        // Answer the admin request (writing Ack) before signalling shutdown.
+        let res = self.broker.on_raw_frame(conn, conn_id, body);
+        if is_shutdown {
+            // Set `quit` before `stop` so the main thread never misses a shutdown.
             self.quit.store(true, Ordering::SeqCst);
+            let _ = self.stop.send(());
         }
-        self.broker.on_raw_frame(conn, conn_id, body)
+        res
     }
 
     fn keeps(&self, conn_id: u64) -> bool {
@@ -160,6 +163,7 @@ pub(crate) fn run_broker(no_tray: bool) -> Result<u8, Failure> {
     let server_thread = {
         let server = Arc::clone(&server);
         let token = Arc::new(token);
+        let server_stop = stop_tx.clone();
         let handler = Arc::new(BrokerHandler {
             broker: Arc::clone(&broker),
             stop: stop_tx.clone(),
@@ -167,17 +171,21 @@ pub(crate) fn run_broker(no_tray: bool) -> Result<u8, Failure> {
         });
         std::thread::Builder::new()
             .name("broker-ipc".into())
-            .spawn(move || server.run(token, Some(identity), handler))
+            .spawn(move || {
+                if server.serve(token, Some(identity), handler).is_err() {
+                    let _ = server_stop.send(());
+                }
+            })
             .map_err(|e| Failure::Runtime(format!("broker thread: {e}")))?
     };
 
-    // The tray is created on the main thread and rebuilt when the language
+    // The tray is created on the main thread and relabelled when the language
     // changes; the command channel and the shared handle cell outlive any
     // single tray instance.
     let tray_available = !no_tray;
     let (commands, tray_rx) = crossbeam_channel::bounded::<BrokerTrayCommand>(16);
     let tray_handle: Arc<Mutex<Option<BrokerTrayHandle>>> = Arc::new(Mutex::new(None));
-    let mut language = if tray_available {
+    let language = if tray_available {
         SettingsStore::new(alef_launch::consent::runtime_home()).language()
     } else {
         Language::English
@@ -210,18 +218,22 @@ pub(crate) fn run_broker(no_tray: bool) -> Result<u8, Failure> {
                                 break;
                             }
                         },
-                        // Poll the stored language; a change asks the main
-                        // thread to rebuild the tray. exit() is called only
-                        // when the language actually differs, so run()
-                        // returning Ok always means quit or a rebuild.
+                        // Poll the stored language; a change relabels the
+                        // live tray in place.
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                             let current =
                                 SettingsStore::new(alef_launch::consent::runtime_home()).language();
-                            let mut guard =
-                                dispatcher_tray.lock().unwrap_or_else(|e| e.into_inner());
                             if current != built {
+                                let guard =
+                                    dispatcher_tray.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(handle) = guard.as_ref() {
-                                    handle.exit();
+                                    let next = tray_labels(current);
+                                    handle.relabel(BrokerTrayLabels {
+                                        tooltip: next.tooltip.to_owned(),
+                                        show_apps_label: next.apps.to_owned(),
+                                        show_settings_label: next.settings.to_owned(),
+                                        quit_label: next.quit.to_owned(),
+                                    });
                                 }
                                 built = current;
                             }
@@ -239,6 +251,7 @@ pub(crate) fn run_broker(no_tray: bool) -> Result<u8, Failure> {
         let broker = Arc::clone(&broker);
         let server = Arc::clone(&server);
         let worker_tray = Arc::clone(&tray_handle);
+        let worker_quit = Arc::clone(&quit);
         std::thread::Builder::new()
             .name("broker-pump".into())
             .spawn(move || {
@@ -250,6 +263,7 @@ pub(crate) fn run_broker(no_tray: bool) -> Result<u8, Failure> {
                     }
                 }
                 broker.shutdown();
+                worker_quit.store(true, Ordering::SeqCst);
                 server.stop();
                 if let Some(handle) = worker_tray
                     .lock()
@@ -263,52 +277,40 @@ pub(crate) fn run_broker(no_tray: bool) -> Result<u8, Failure> {
             .map_err(|e| Failure::Runtime(format!("broker thread: {e}")))?
     };
 
-    // The main thread: the tray blocks here and is rebuilt on a language
-    // change (the icon disappears and reappears: the platform backends are
-    // not taught to relabel the tray in place), or the process waits quietly.
+    // The main thread: the tray blocks here until quit or an admin shutdown,
+    // or the process waits quietly without one.
     if tray_available {
-        loop {
-            let labels = tray_labels(language);
-            let config = BrokerTrayConfig {
-                icon_png: crate::cli::DEFAULT_ICON.to_vec(),
-                tooltip: labels.tooltip.to_owned(),
-                show_apps_label: labels.apps.to_owned(),
-                show_settings_label: labels.settings.to_owned(),
-                quit_label: labels.quit.to_owned(),
-                commands: commands.clone(),
-            };
-            match BrokerTray::new(config) {
-                Ok(tray) => {
-                    // Shared with the pump worker and the dispatcher; exit
-                    // is idempotent.
-                    *tray_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray.handle());
-                    match tray.run() {
-                        // An Ok return means a quit or a language change:
-                        // the dispatcher exits the tray for nothing else.
-                        Ok(()) => {}
-                        Err(error) => {
-                            eprintln!(
-                                "alef: the tray is unavailable ({error}); waiting for `alef warm stop`"
-                            );
-                            let _ = done_rx.recv();
-                            break;
-                        }
-                    }
-                    if quit.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    // A language change: reload for the next build.
-                    language = SettingsStore::new(alef_launch::consent::runtime_home()).language();
+        let labels = tray_labels(language);
+        let config = BrokerTrayConfig {
+            icon_png: crate::cli::DEFAULT_ICON.to_vec(),
+            tooltip: labels.tooltip.to_owned(),
+            show_apps_label: labels.apps.to_owned(),
+            show_settings_label: labels.settings.to_owned(),
+            quit_label: labels.quit.to_owned(),
+            commands,
+        };
+        match BrokerTray::new(config) {
+            Ok(tray) => {
+                {
+                    let mut guard = tray_handle.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(tray.handle());
                 }
-                // Creation failure (an invalid icon, say) is not a language
-                // issue: give up instead of spinning.
-                Err(error) => {
-                    eprintln!(
-                        "alef: the tray is unavailable ({error}); waiting for `alef warm stop`"
-                    );
-                    let _ = done_rx.recv();
-                    break;
+                // Close the startup race: shutdown may have arrived before
+                // `tray_handle` was populated.
+                if !quit.load(Ordering::SeqCst) {
+                    if let Err(error) = tray.run() {
+                        eprintln!(
+                            "alef: the tray is unavailable ({error}); waiting for `alef warm stop`"
+                        );
+                    }
                 }
+                let _ = done_rx.recv();
+            }
+            // Creation failure (an invalid icon, say) is not a language
+            // issue: give up instead of spinning.
+            Err(error) => {
+                eprintln!("alef: the tray is unavailable ({error}); waiting for `alef warm stop`");
+                let _ = done_rx.recv();
             }
         }
     } else {
@@ -326,4 +328,58 @@ pub(crate) fn run_broker(no_tray: bool) -> Result<u8, Failure> {
     #[cfg(unix)]
     let _ = std::fs::remove_file(&socket_path);
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alef_broker::ipc::Endpoint;
+    use alef_broker::protocol::message::BrokerMsg;
+    use alef_broker::protocol::warm::{encode_warm_admin_msg, AdminShutdown, WarmAdminMsg};
+
+    struct MockReply {
+        quit: Arc<AtomicBool>,
+        acked: bool,
+    }
+
+    impl ReplyTo for MockReply {
+        fn send(&mut self, _msg: &BrokerMsg) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn send_raw(&mut self, _body: &[u8]) -> io::Result<()> {
+            assert!(!self.quit.load(Ordering::SeqCst));
+            self.acked = true;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn admin_shutdown_writes_ack_and_sets_quit_before_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = Endpoint::for_session(dir.path(), "admin-shutdown-test");
+        let broker = Arc::new(Broker::new(
+            PoolConfig::default(),
+            ProcessSpawner::new(std::path::PathBuf::from("unused"), Vec::new(), ep),
+            SystemClock::new(),
+            NoJitter,
+            "test".into(),
+        ));
+        let (stop_tx, stop_rx) = channel::<()>();
+        let quit = Arc::new(AtomicBool::new(false));
+        let handler = BrokerHandler {
+            broker,
+            stop: stop_tx,
+            quit: Arc::clone(&quit),
+        };
+        let body = encode_warm_admin_msg(&WarmAdminMsg::Shutdown(AdminShutdown)).unwrap();
+        let mut reply = MockReply {
+            quit: Arc::clone(&quit),
+            acked: false,
+        };
+        handler.on_raw_frame(&mut reply, 1, &body).unwrap();
+        assert!(reply.acked);
+        assert!(quit.load(Ordering::SeqCst));
+        assert!(stop_rx.try_recv().is_ok());
+    }
 }

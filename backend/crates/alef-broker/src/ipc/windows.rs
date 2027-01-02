@@ -28,15 +28,14 @@
 use std::ffi::c_void;
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::Mutex;
-use std::thread;
 use std::time::Duration;
 
 use windows_sys::core::PWSTR;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE,
-    ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, PSID,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, PSID, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -50,8 +49,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT,
+    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
@@ -106,7 +105,8 @@ fn wait_ms(timeout: Option<Duration>) -> u32 {
 /// once, in [`PipeListener::bind`], so the name is owned or we fail.
 pub struct PipeListener {
     name: Vec<u16>, // NUL-terminated wide pipe name
-    handle: Mutex<HANDLE>,
+    user_sid: String,
+    handle: Mutex<Option<HANDLE>>,
     stop_event: HANDLE,
 }
 
@@ -124,25 +124,27 @@ impl PipeListener {
         let stop_event = new_event()?;
         Ok(PipeListener {
             name: ep.windows_pipe_wide(),
-            handle: Mutex::new(handle),
+            user_sid: user_sid.to_owned(),
+            handle: Mutex::new(Some(handle)),
             stop_event,
         })
     }
 
     /// Create the next listening instance (no FIRST flag: we own the name).
     fn next_instance(&self) -> io::Result<HANDLE> {
-        let sid = current_user_sid()?;
-        create_instance(&self.name, &sid, false)
+        create_instance(&self.name, &self.user_sid, false)
     }
 }
 
 impl Drop for PipeListener {
     fn drop(&mut self) {
-        if let Ok(h) = self.handle.lock() {
-            if *h != INVALID_HANDLE_VALUE {
-                // Invariant: h is a listening pipe instance we own.
-                unsafe {
-                    CloseHandle(*h);
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(h) = guard.take() {
+                if h != INVALID_HANDLE_VALUE {
+                    // Invariant: h is a listening pipe instance we own.
+                    unsafe {
+                        CloseHandle(h);
+                    }
                 }
             }
         }
@@ -156,7 +158,14 @@ impl Drop for PipeListener {
 impl Listener for PipeListener {
     fn accept(&self) -> io::Result<Box<dyn Conn>> {
         let mut guard = self.handle.lock().expect("pipe listener mutex");
-        let listening = *guard;
+        let listening = match *guard {
+            Some(h) => h,
+            None => {
+                let h = self.next_instance()?;
+                *guard = Some(h);
+                h
+            }
+        };
         let conn_event = new_event()?;
         let result = accept_overlapped(listening, conn_event, self.stop_event);
         // Invariant: conn_event is ours; the overlapped op has been reaped
@@ -167,11 +176,35 @@ impl Listener for PipeListener {
         match result {
             Ok(()) => {
                 // Immediately open the next listening instance for clients.
-                *guard = self.next_instance()?;
-                drop(guard);
-                Ok(Box::new(PipeConn::new(listening, true)?))
+                match self.next_instance() {
+                    Ok(next) => {
+                        *guard = Some(next);
+                        drop(guard);
+                        Ok(Box::new(PipeConn::new(listening, true)?))
+                    }
+                    Err(e) => {
+                        // Do not leave the already-connected handle in `guard`, and do not leak it.
+                        *guard = None;
+                        drop(guard);
+                        unsafe {
+                            CloseHandle(listening);
+                        }
+                        Err(e)
+                    }
+                }
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                // If this was not a `wake()` stop (where `listening` was merely
+                // cancelled), the instance is no longer usable for
+                // `ConnectNamedPipe`: close it so the next accept creates a fresh one.
+                if e.kind() != ErrorKind::ConnectionAborted {
+                    *guard = None;
+                    unsafe {
+                        CloseHandle(listening);
+                    }
+                }
+                Err(e)
+            }
         }
     }
 
@@ -200,6 +233,14 @@ fn accept_overlapped(listening: HANDLE, conn_event: HANDLE, stop_event: HANDLE) 
             return Ok(()); // client connected before the call
         }
         if raw != ERROR_IO_PENDING {
+            if is_disconnect(raw) {
+                // Client connected and vanished before accept; the caller must
+                // replace the broken instance.
+                return Err(io::Error::new(
+                    ErrorKind::ConnectionReset,
+                    "client disconnected before accept",
+                ));
+            }
             return Err(err);
         }
     }
@@ -371,14 +412,7 @@ fn overlapped_io(
     // Invariant: wait on our own event only.
     let w = unsafe { WaitForSingleObject(event, wait_ms(timeout)) };
     if w == WAIT_TIMEOUT {
-        unsafe {
-            CancelIoEx(handle, std::ptr::null_mut());
-            let mut got: u32 = 0;
-            // Blocking wait: reap the cancelled operation before dropping
-            // the OVERLAPPED (FALSE would leave it potentially pending).
-            GetOverlappedResult(handle, &mut ovl, &mut got, 1);
-        }
-        return Err(OverlappedOutcome::TimedOut);
+        return cancel_and_reap(handle, &ovl);
     }
     if w != WAIT_OBJECT_0 {
         return Err(OverlappedOutcome::Failed(
@@ -395,6 +429,27 @@ fn overlapped_io(
     Ok(got)
 }
 
+/// Cancel `ovl` on `handle` and reap its result. Returns `Ok(got)` if the
+/// operation completed before cancellation took effect, `TimedOut` if it was
+/// cancelled (`ERROR_OPERATION_ABORTED`), or `Failed(code)` otherwise.
+fn cancel_and_reap(handle: HANDLE, ovl: &OVERLAPPED) -> Result<u32, OverlappedOutcome> {
+    unsafe {
+        CancelIoEx(handle, ovl);
+        let mut got: u32 = 0;
+        // Blocking wait: reap the cancelled (or already-completed) operation
+        // before dropping OVERLAPPED.
+        if GetOverlappedResult(handle, ovl, &mut got, 1) != 0 {
+            return Ok(got);
+        }
+        let err = win_err().raw_os_error().unwrap_or(0) as u32;
+        if err == ERROR_OPERATION_ABORTED {
+            return Err(OverlappedOutcome::TimedOut);
+        }
+        Err(OverlappedOutcome::Failed(err))
+    }
+}
+
+#[derive(Debug)]
 enum OverlappedOutcome {
     /// Completed with the given raw Win32 error code.
     Failed(u32),
@@ -570,10 +625,21 @@ pub fn open_client(
             }
             _ => return Err(err),
         }
-        if std::time::Instant::now() >= deadline {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
             return Err(io::Error::new(ErrorKind::TimedOut, "pipe busy"));
+        };
+        let wait = wait_ms(Some(remaining)).max(1);
+        // Invariant: name_wide is NUL-terminated; WaitNamedPipeW blocks in the kernel
+        // until an instance is free or the timeout elapses.
+        if unsafe { WaitNamedPipeW(name_wide.as_ptr(), wait) } == 0 {
+            let err = win_err();
+            if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+                return Err(io::Error::new(ErrorKind::NotFound, "no broker pipe"));
+            }
+            if err.raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32) {
+                return Err(io::Error::new(ErrorKind::TimedOut, "pipe busy"));
+            }
         }
-        std::thread::yield_now();
     };
     if let Some(expected) = expected_sid {
         let mut pid: u32 = 0;
@@ -703,6 +769,44 @@ mod tests {
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+    fn filetime_ticks(ft: &FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
+    }
+
+    /// Current thread's kernel+user CPU time in milliseconds.
+    fn thread_cpu_ms() -> f64 {
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let ok = unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        assert!(ok != 0, "GetThreadTimes failed: {}", win_err());
+        (filetime_ticks(&kernel) + filetime_ticks(&user)) as f64 / 10_000.0
+    }
+
     /// Join `handle` with a 30 s deadline; panic with `what` on overrun.
     fn join_bounded<T: Send + 'static>(what: &'static str, handle: JoinHandle<T>) -> T {
         let (tx, rx) = channel();
@@ -780,6 +884,59 @@ mod tests {
     }
 
     #[test]
+    fn accept_recovers_after_client_disconnects_before_connect() {
+        let ep = Endpoint::for_session(std::path::Path::new("unused"), "win-accept-recover-test");
+        let sid = current_user_sid().unwrap();
+        let listener = PipeListener::bind(&ep, &sid).unwrap();
+
+        // Client connects and vanishes before accept() runs: the listening
+        // instance is broken (ConnectNamedPipe reports ERROR_NO_DATA).
+        let raw = open_client(&ep.windows_pipe_wide(), Duration::from_secs(2), None)
+            .expect("client open");
+        unsafe {
+            CloseHandle(raw);
+        }
+        match listener.accept() {
+            Err(e) => assert_eq!(
+                e.kind(),
+                ErrorKind::ConnectionReset,
+                "vanished client must be reported as ConnectionReset: {e}"
+            ),
+            // A racing ERROR_PIPE_CONNECTED reports success; either way the
+            // next accept must work.
+            Ok(conn) => drop(conn),
+        }
+
+        // The broken instance was replaced: a real client is accepted next.
+        thread::scope(|s| {
+            let name = ep.windows_pipe_wide();
+            let (release_tx, release_rx) = channel::<()>();
+            let client = s.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let handle = loop {
+                    match open_client(&name, Duration::from_millis(500), None) {
+                        Ok(h) => break h,
+                        Err(e) if e.kind() == ErrorKind::NotFound && Instant::now() < deadline => {
+                            thread::yield_now();
+                        }
+                        Err(e) => panic!("client open failed: {e}"),
+                    }
+                };
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                unsafe {
+                    CloseHandle(handle);
+                }
+            });
+            let accepted = listener.accept();
+            let _ = release_tx.send(());
+            client.join().expect("client thread");
+            if let Err(e) = accepted {
+                panic!("accept must recover after the broken instance: {e}");
+            }
+        });
+    }
+
+    #[test]
     fn concurrent_read_and_write_do_not_block() {
         let ep = Endpoint::for_session(std::path::Path::new("unused"), "win-echo-test");
         let sid = current_user_sid().unwrap();
@@ -832,5 +989,100 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(10));
         join_bounded("echo server", server);
         drop(client);
+    }
+
+    #[test]
+    fn cancel_and_reap_preserves_already_completed_bytes() {
+        let ep = Endpoint::for_session(std::path::Path::new("unused"), "win-m1-completed-test");
+        let sid = current_user_sid().unwrap();
+        let listener = PipeListener::bind(&ep, &sid).unwrap();
+        let handle = open_client(&ep.windows_pipe_wide(), Duration::from_secs(2), None)
+            .expect("client open");
+        let _server = listener.accept().expect("accept");
+        let mut client = PipeConn::new(handle, false).expect("client conn");
+        client.write_all(b"READY").expect("client write");
+
+        let mut buf = [0u8; 5];
+        unsafe {
+            ResetEvent(client.read_event);
+        }
+        let mut ovl = new_overlapped(client.read_event);
+        // Invariant: client.handle is an overlapped connected pipe; ovl outlives the op.
+        let ok = unsafe {
+            ReadFile(
+                client.handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                std::ptr::null_mut(),
+                &mut ovl,
+            )
+        };
+        assert!(
+            ok != 0 || win_err().raw_os_error() == Some(ERROR_IO_PENDING as i32),
+            "ReadFile failed: {}",
+            win_err()
+        );
+        let w = unsafe { WaitForSingleObject(client.read_event, 5000) };
+        assert_eq!(w, WAIT_OBJECT_0, "read must complete before cancellation");
+        let got = cancel_and_reap(client.handle, &ovl).expect("must preserve completed bytes");
+        assert_eq!(got, 5);
+        assert_eq!(&buf[..5], b"READY");
+    }
+
+    #[test]
+    fn overlapped_read_timeout_returns_would_block_and_keeps_stream_usable() {
+        let ep = Endpoint::for_session(std::path::Path::new("unused"), "win-m1-timeout-test");
+        let sid = current_user_sid().unwrap();
+        let listener = PipeListener::bind(&ep, &sid).unwrap();
+        let handle = open_client(&ep.windows_pipe_wide(), Duration::from_secs(2), None)
+            .expect("client open");
+        let mut server = listener.accept().expect("accept");
+        let mut client = PipeConn::new(handle, false).expect("client conn");
+        server
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let mut buf = [0u8; 8];
+        let err = server.read(&mut buf).expect_err("read must time out");
+        assert_eq!(err.kind(), ErrorKind::WouldBlock, "{err}");
+        client.write_all(b"ok").expect("client write");
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let n = server.read(&mut buf).expect("second read");
+        assert_eq!(n, 2);
+        assert_eq!(&buf[..2], b"ok");
+    }
+
+    #[test]
+    fn open_client_waits_without_busy_spin_when_pipe_is_busy() {
+        let ep = Endpoint::for_session(std::path::Path::new("unused"), "win-l6-busy-test");
+        let sid = current_user_sid().unwrap();
+        let listener = PipeListener::bind(&ep, &sid).unwrap();
+        let name = ep.windows_pipe_wide();
+        // Occupies the only listening instance: no accept() has run yet, so
+        // every further CreateFileW fails with ERROR_PIPE_BUSY.
+        let h1 = open_client(&name, Duration::from_secs(2), None).expect("first client");
+        let cpu_before = thread_cpu_ms();
+        thread::scope(|s| {
+            let (tx, rx) = channel::<()>();
+            let server = s.spawn(move || {
+                thread::sleep(Duration::from_millis(80));
+                let _conn = listener.accept().expect("accept first");
+                let _ = rx.recv();
+            });
+            let h2 = open_client(&name, Duration::from_secs(5), None)
+                .expect("second client after busy wait");
+            let cpu_ms = thread_cpu_ms() - cpu_before;
+            let _ = tx.send(());
+            server.join().expect("server thread");
+            unsafe {
+                CloseHandle(h1);
+                CloseHandle(h2);
+            }
+            assert!(
+                cpu_ms < 30.0,
+                "open_client must block in WaitNamedPipeW, not spin: burned {cpu_ms:.1} ms CPU"
+            );
+        });
     }
 }

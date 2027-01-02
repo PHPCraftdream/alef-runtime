@@ -160,7 +160,7 @@ ${readFileSync(brokerLog, 'utf8').split(String.fromCharCode(10)).map(line => `  
 
       /** The polite shutdown, with a pid kill as the bounded fallback; never a kill by name. */
       async function stopBroker() {
-        await runCli(['warm', 'stop'], { deadlineMs: 30000 });
+        const stopped = await runCli(['warm', 'stop'], { deadlineMs: 30000 });
         const deadline = Date.now() + 15000;
         for (;;) {
           const { status } = await pollStatus(state => state.broker.running === false, 'the broker to stop', 100);
@@ -174,6 +174,7 @@ ${readFileSync(brokerLog, 'utf8').split(String.fromCharCode(10)).map(line => `  
           }
           await new Promise(resolve => setTimeout(resolve, 250));
         }
+        return stopped;
       }
 
       /** One `alef run <site>` (the warm-capable client); returns after exit with a deadline. */
@@ -331,7 +332,7 @@ ${readFileSync(brokerLog, 'utf8').split(String.fromCharCode(10)).map(line => `  
 
         // -- 7. stop ---------------------------------------------------------------------------
         {
-          await stopBroker();
+          const stopped = await stopBroker();
           const gone = await pollStatus(state => state.broker.running === false, 'the broker to report stopped', 15000);
           let pidGone = true;
           if (brokerPid !== null) {
@@ -350,6 +351,7 @@ ${readFileSync(brokerLog, 'utf8').split(String.fromCharCode(10)).map(line => `  
             walk(runtimeDir);
           }
           const checks = {
+            'the first stop exits 0 and says stopped': stopped.code === 0 && stopped.all.some(line => line.includes('stopped')),
             'status says not running': gone.ok,
             [`the pid ${brokerPid} no longer exists`]: pidGone,
             ...(process.platform === 'win32' ? {} : { 'no broker.sock under XDG_RUNTIME_DIR': socketGone }),
