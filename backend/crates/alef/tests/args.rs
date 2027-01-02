@@ -2,9 +2,11 @@
 //! Integration tests of the launcher command line, including the DevTools flag.
 use std::{ffi::OsString, path::PathBuf};
 
+use alef_broker::autostart::Backend as _;
 use alef_core::security::consent::{Decision, Right};
 use alef_launch::args::{
-    parse_args, AiCommand, Command, Launch, PermissionsCommand, SpareKind, WarmCommand, USAGE,
+    is_broker_autostart, parse_args, AiCommand, Command, Launch, PermissionsCommand, SpareKind,
+    WarmCommand, USAGE,
 };
 use url::Url;
 
@@ -713,6 +715,76 @@ fn broker_takes_only_the_no_tray_flag() {
         vec!["broker", "--no-tray", "--no-tray"],
     ] {
         assert!(parse(&bad).is_err(), "{bad:?}");
+    }
+}
+
+/// A memory backend shared between `Autostart` and the test so the raw record can be inspected.
+struct SharedBackend(std::sync::Arc<alef_broker::autostart::MemoryBackend>);
+
+impl alef_broker::autostart::Backend for SharedBackend {
+    fn read(&self) -> Result<Option<String>, alef_broker::autostart::AutostartError> {
+        self.0.read()
+    }
+
+    fn write(&self, raw: &str) -> Result<(), alef_broker::autostart::AutostartError> {
+        self.0.write(raw)
+    }
+
+    fn remove(&self) -> Result<(), alef_broker::autostart::AutostartError> {
+        self.0.remove()
+    }
+
+    fn format(&self) -> alef_broker::autostart::Format {
+        self.0.format()
+    }
+}
+
+#[test]
+fn broker_autostart_entry_parses_and_is_detected() {
+    let entry = alef_broker::autostart::Entry::new(
+        std::env::temp_dir().join("alef.exe"),
+        vec![OsString::from("broker")],
+    );
+    let backend = std::sync::Arc::new(alef_broker::autostart::MemoryBackend::new());
+    let autostart =
+        alef_broker::autostart::Autostart::new(SharedBackend(std::sync::Arc::clone(&backend)));
+    autostart.enable(&entry).expect("enable");
+    let raw = backend.read().expect("read").expect("a raw record");
+    let parsed = alef_broker::autostart::cmdline::parse_run_value(&raw).expect("parse run value");
+    assert_eq!(
+        parse_args(parsed.args.clone()).unwrap(),
+        Command::Broker { no_tray: false }
+    );
+    assert!(is_broker_autostart(&parsed.args));
+
+    for line in [
+        &["broker", "--no-tray", "--alef-runtime-autostart"][..],
+        &["broker", "--alef-runtime-autostart", "--no-tray"][..],
+    ] {
+        assert_eq!(parse(line).unwrap(), Command::Broker { no_tray: true });
+        let arguments: Vec<OsString> = line.iter().map(OsString::from).collect();
+        assert!(is_broker_autostart(&arguments), "{line:?}");
+    }
+
+    assert!(parse(&[
+        "broker",
+        "--alef-runtime-autostart",
+        "--alef-runtime-autostart"
+    ])
+    .unwrap_err()
+    .contains("INVALID_ARGUMENT"));
+    assert!(parse(&["broker", "--unknown"])
+        .unwrap_err()
+        .contains("INVALID_ARGUMENT"));
+
+    for arguments in [
+        &[][..],
+        &["broker"][..],
+        &["broker", "--no-tray"][..],
+        &["run", "app", "--alef-runtime-autostart"][..],
+    ] {
+        let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+        assert!(!is_broker_autostart(&arguments), "{arguments:?}");
     }
 }
 

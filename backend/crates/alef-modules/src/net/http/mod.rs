@@ -166,18 +166,40 @@ fn open_body(ctx: &CallContext, method: &Method, answer: Answer) -> serde_json::
     reply
 }
 
+/// A request task that aborts when dropped unless it ran to its answer: a call that leaves
+/// mid-wait (canceled, disconnected) must not leave the request running in the background.
+struct Guard(Option<JoinHandle<Result<Answer, AlefError>>>);
+
+impl Guard {
+    fn new(task: JoinHandle<Result<Answer, AlefError>>) -> Self {
+        Self(Some(task))
+    }
+
+    async fn wait(mut self) -> Result<Result<Answer, AlefError>, tokio::task::JoinError> {
+        let outcome = self.0.as_mut().expect("a task").await;
+        self.0.take();
+        outcome
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
 /// A request that waits for the body the page writes through a stream; its answer is asked for next.
 struct Pending {
-    task: Mutex<Option<JoinHandle<Result<Answer, AlefError>>>>,
+    task: Mutex<Option<Guard>>,
     method: Method,
 }
 
 impl Resource for Pending {
     fn close(self: Box<Self>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         Box::pin(async move {
-            if let Some(task) = self.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                task.abort();
-            }
+            drop(self.task.lock().unwrap_or_else(|e| e.into_inner()).take());
         })
     }
 }
@@ -332,7 +354,7 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                 tokio::spawn(run(spec, payload, authorize, timeout, jar))
             };
             let id = ctx.resources().insert(Box::new(Pending {
-                task: Mutex::new(Some(task)),
+                task: Mutex::new(Some(Guard::new(task))),
                 method,
             }))?;
             json(&json!({ "request": id.0, "upload": upload.0 }))
@@ -340,6 +362,7 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
 
     registry
         .command::<Exchange>("http.response")?
+        .waits()
         .handler(|ctx, args| async move {
             let id = ResourceId(args.request);
             let (task, method) = ctx.resources().with_as::<Pending, _>(id, |pending| {
@@ -355,10 +378,20 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
             let task =
                 task.ok_or_else(|| invalid("the answer of this request was asked for already"))?;
             let outcome = task
+                .wait()
                 .await
                 .map_err(|error| AlefError::new(ErrorCode::Internal, error.to_string()))?;
             ctx.resources().take(id)?.close().await;
             Ok(Reply::Json(open_body(&ctx, &method, outcome?)))
+        })?;
+
+    registry
+        .command::<Exchange>("http.abort")?
+        .permission(Permission::NetHttp, |_| None)
+        .handler(|ctx, args| async move {
+            let id = ResourceId(args.request);
+            ctx.resources().take(id)?.close().await;
+            Ok(Reply::Json(serde_json::Value::Null))
         })?;
 
     let shadow = context.shadow.clone();

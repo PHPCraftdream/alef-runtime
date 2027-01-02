@@ -65,7 +65,9 @@ fn parse_desktop_shape(raw: &str) -> Option<Vec<String>> {
             has_header = true;
         } else if let Some(value) = line.strip_prefix("Exec=") {
             if exec.is_none() {
-                exec = Some(value.to_string());
+                // Exec is a desktop entry string value first (Level 2), then
+                // the Exec argument quoting inside it (Level 1).
+                exec = Some(unescape_desktop_value(value)?);
             }
         }
     }
@@ -73,6 +75,44 @@ fn parse_desktop_shape(raw: &str) -> Option<Vec<String>> {
         return None;
     }
     parse_exec(&exec?)
+}
+
+/// Escape a desktop entry string value (spec "Possible value types"):
+/// `\` -> `\\`, newline -> `\n`, CR -> `\r`, tab -> `\t`.
+fn desktop_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 8);
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Undo desktop entry string value escapes; `None` on a trailing lone
+/// backslash (damaged value).
+fn unescape_desktop_value(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            's' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    Some(out)
 }
 
 fn render_exec(entry: &Entry) -> String {
@@ -84,18 +124,22 @@ fn render_exec(entry: &Entry) -> String {
         if i > 0 {
             out.push(' ');
         }
-        out.push('"');
+        // Level 1: quote the Exec argument and apply Exec escapes.
+        let mut quoted = String::new();
+        quoted.push('"');
         for c in arg.to_string_lossy().chars() {
             match c {
-                '%' => out.push_str("%%"),
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                '$' => out.push_str("\\$"),
-                '`' => out.push_str("\\`"),
-                _ => out.push(c),
+                '%' => quoted.push_str("%%"),
+                '\\' => quoted.push_str("\\\\"),
+                '"' => quoted.push_str("\\\""),
+                '$' => quoted.push_str("\\$"),
+                '`' => quoted.push_str("\\`"),
+                _ => quoted.push(c),
             }
         }
-        out.push('"');
+        quoted.push('"');
+        // Level 2: the whole Exec value is a desktop entry string value.
+        out.push_str(&desktop_value(&quoted));
     }
     out
 }
@@ -197,13 +241,30 @@ mod tests {
     #[test]
     fn percent_is_doubled_in_exec() {
         let rendered = render_desktop(MARKER, &entry(abs("a"), &["50%"])).expect("render");
-        // The Exec field doubles a backslash of a Windows path.
-        let exe = abs("a").display().to_string().replace('\\', "\\\\");
+        // Two escaping levels: Exec quoting then desktop string value.
+        let exe = abs("a").display().to_string().replace('\\', "\\\\\\\\");
         assert!(rendered.contains(&format!("Exec=\"{exe}\" \"50%%\"")));
         assert_eq!(
             parse_desktop(MARKER, &rendered),
             Parsed::Entry(entry(abs("a"), &["50%"]))
         );
+    }
+
+    #[test]
+    fn exec_uses_two_level_desktop_escaping() {
+        let entry = entry(abs("alef"), &["$HOME", "`cmd`", "\"q\"", "\\", "50%"]);
+        let rendered = render_desktop(MARKER, &entry).expect("render");
+        let exec_line = rendered
+            .lines()
+            .find_map(|l| l.strip_prefix("Exec="))
+            .expect("Exec line");
+        assert!(
+            exec_line.ends_with(
+                "\"\\\\$HOME\" \"\\\\`cmd\\\\`\" \"\\\\\"q\\\\\"\" \"\\\\\\\\\" \"50%%\""
+            ),
+            "Exec line was: {exec_line}"
+        );
+        assert_eq!(parse_desktop(MARKER, &rendered), Parsed::Entry(entry));
     }
 
     #[test]

@@ -428,6 +428,8 @@ pub(super) fn read_dir(place: &Place) -> Result<Vec<DirEntry>, AlefError> {
 
 /// How many entries of a big folder travel in one frame.
 const BATCH: usize = 500;
+/// The most serialized JSON one stream frame may carry, well under the 1 MiB window.
+pub(super) const FRAME_LIMIT: usize = 768 * 1024;
 
 /// Opens a folder for reading; the mistakes of the first look come now.
 pub(super) fn open_dir(place: &Place) -> Result<fs::ReadDir, AlefError> {
@@ -436,29 +438,44 @@ pub(super) fn open_dir(place: &Place) -> Result<fs::ReadDir, AlefError> {
 }
 
 /// Hands the entries of an opened folder to `send` in batches, in the order of the disk, until the
-/// folder ends or `send` says no (the one who reads has gone).
+/// folder ends or `send` says no (the one who reads has gone). A batch is closed before its
+/// serialized JSON would pass `FRAME_LIMIT`; one entry heavier than that fails.
 pub(super) fn send_batches(
     place: &Place,
     entries: impl IntoIterator<Item = std::io::Result<fs::DirEntry>>,
     mut send: impl FnMut(Vec<DirEntry>) -> bool,
 ) -> Result<(), AlefError> {
     let mut batch = Vec::with_capacity(BATCH);
+    let mut bytes = 0usize;
     for entry in entries {
-        match entry_of(place, entry) {
-            Ok(Some(item)) => {
-                batch.push(item);
-                if batch.len() == BATCH && !send(std::mem::take(&mut batch)) {
-                    return Ok(());
-                }
-            }
-            Ok(None) => {}
+        let entry = match entry_of(place, entry) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => continue,
             Err(error) => {
+                // What was read before the failure still reaches the reader.
                 if !batch.is_empty() {
                     send(batch);
                 }
                 return Err(error);
             }
+        };
+        let size = serde_json::to_vec(&entry)
+            .map_err(|error| invalid(&error.to_string()))?
+            .len();
+        if !batch.is_empty() && (batch.len() == BATCH || bytes + size > FRAME_LIMIT) {
+            if !send(std::mem::take(&mut batch)) {
+                return Ok(());
+            }
+            bytes = 0;
         }
+        if size > FRAME_LIMIT {
+            return Err(AlefError::new(
+                ErrorCode::InvalidArgument,
+                "entry exceeds stream frame limit",
+            ));
+        }
+        bytes += size + 1;
+        batch.push(entry);
     }
     if !batch.is_empty() {
         send(batch);

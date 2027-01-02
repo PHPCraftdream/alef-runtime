@@ -27,7 +27,9 @@ pub use window::{
 
 // Broker tray: an independent notification-area icon for the windowless
 // `alef broker` process (no windows, no Servo, no document Owner).
-pub use ui::broker_tray::{BrokerTray, BrokerTrayCommand, BrokerTrayConfig, BrokerTrayHandle};
+pub use ui::broker_tray::{
+    BrokerTray, BrokerTrayCommand, BrokerTrayConfig, BrokerTrayHandle, BrokerTrayLabels,
+};
 
 /// Delays `runtime.consent.request` in end-to-end mode; see `bridge::e2e`.
 #[cfg(feature = "e2e")]
