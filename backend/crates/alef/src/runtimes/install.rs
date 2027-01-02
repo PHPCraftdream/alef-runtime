@@ -71,6 +71,7 @@ pub fn install_in(root: &Path, version: &str, source_binary: &Path) -> Result<Pa
 }
 
 /// Owns a staged temporary file and deletes it on drop unless disarmed.
+#[derive(Debug)]
 struct TempFileGuard {
     path: Option<PathBuf>,
 }

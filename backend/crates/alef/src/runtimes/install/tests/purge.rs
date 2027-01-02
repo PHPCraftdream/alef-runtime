@@ -48,7 +48,7 @@ impl Drop for Scratch {
 #[derive(Default)]
 struct Fake {
     installed: bool,
-    on_remove: Option<Box<dyn FnMut()>>,
+    on_remove: Option<Box<dyn FnMut() + Send>>,
 }
 
 impl Integration for Fake {
@@ -340,10 +340,10 @@ fn purge_removes_data_before_metadata_and_package_last() {
         .join(format!("{}.ktav", app_identity.key()));
     let pin_path = trust::pin_path(&home.join("trust"), id);
 
-    let observed = std::rc::Rc::new(std::cell::RefCell::new(
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(
         None::<(bool, bool, bool, bool, bool)>,
     ));
-    let obs = std::rc::Rc::clone(&observed);
+    let obs = std::sync::Arc::clone(&observed);
     let d = data_dir.clone();
     let s = shadow.clone();
     let a = app.clone();
@@ -352,14 +352,18 @@ fn purge_removes_data_before_metadata_and_package_last() {
     let mut fake = Fake {
         installed: true,
         on_remove: Some(Box::new(move || {
-            *obs.borrow_mut() = Some((d.exists(), s.exists(), a.exists(), c.exists(), p.exists()));
+            *obs.lock().unwrap() =
+                Some((d.exists(), s.exists(), a.exists(), c.exists(), p.exists()));
         })),
     };
     let mut announced = Vec::new();
     run(&scratch, id, true, &mut fake, &mut announced).unwrap();
 
     // When integration.remove ran: data & shadow already gone; app, consent & pin still present.
-    assert_eq!(*observed.borrow(), Some((false, false, true, true, true)));
+    assert_eq!(
+        *observed.lock().unwrap(),
+        Some((false, false, true, true, true))
+    );
 
     // Announce order: data/config/cache/shadow all announced before consent & pin.
     let pos = |target: &PathBuf| {
