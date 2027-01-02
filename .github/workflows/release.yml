@@ -19,8 +19,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTC_WRAPPER: sccache
-  SCCACHE_GHA_ENABLED: "true"
 
 jobs:
   plan:
@@ -42,15 +40,6 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
         run: node scripts/release/plan.mjs --event "$EVENT" --ref "$REF"
-      - name: Real mode needs NPM_TOKEN and the release environment
-        if: steps.plan.outputs.real == 'true'
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [ -z "$NPM_TOKEN" ]; then
-            echo "::error::real publishing needs the NPM_TOKEN repository secret and the protected 'release' environment; push a release-check/* branch for a dry run"
-            exit 1
-          fi
       # Чистые unit-тесты планировщика: npm ci не нужен.
       - name: Planner and release unit tests
         run: node --test scripts/ci/plan.test.mjs scripts/release/tests/plan.test.mjs scripts/release/tests/size.test.mjs scripts/release/tests/installer.test.mjs
@@ -89,26 +78,12 @@ jobs:
             ~/.cargo/git/db
           key: cargo-registry-${{ matrix.name }}-${{ hashFiles('backend/Cargo.lock') }}
 
-      # The build scripts (webrender shaders) write absolute paths of the checkout into backend/target: the key carries the repository name, or a renamed repository restores output that points at the old directory.
-      - name: Cache backend/target
+      # The published binary uses only a release-owned target cache, never CI or mutation caches.
+      - name: Cache release backend/target
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: backend/target
-          key: cargo-target-${{ matrix.name }}-${{ github.event.repository.name }}-${{ hashFiles('backend/Cargo.lock') }}
-          restore-keys: |
-            cargo-target-${{ matrix.name }}-${{ github.event.repository.name }}-
-
-      - uses: mozilla-actions/sccache-action@054db53350805f83040bf3e6e9b8cf5a139aa7c9 # v0.0.7
-
-      # The Actions cache service has outages (the first run died on `sccache: error: Server startup
-      # failed`): the cache is an optimisation, so build with plain rustc when it cannot start.
-      - name: sccache health check
-        shell: bash
-        run: |
-          if ! sccache --start-server; then
-            echo "::warning::sccache cannot start (cache service down); building without it"
-            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-          fi
+          key: release-cargo-target-${{ matrix.name }}-${{ github.event.repository.name }}-${{ hashFiles('backend/Cargo.lock') }}
 
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: runner.os == 'Windows'
@@ -257,6 +232,15 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Real publishing needs NPM_TOKEN
+        if: needs.plan.outputs.real == 'true'
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "::error::real publishing needs the NPM_TOKEN secret in the protected 'release' environment; push a release-check/* branch for a dry run"
+            exit 1
+          fi
       # registry-url пишет .npmrc с ${NODE_AUTH_TOKEN} — без него переменная окружения не действует.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -264,11 +248,40 @@ jobs:
           cache: npm
           registry-url: https://registry.npmjs.org
       - name: npm ci
-        run: npm ci
+        run: npm ci --ignore-scripts
+      # Ждём зелёный CI того же коммита, чтобы релиз не обошёл проверки.
+      - name: Wait for green CI of the same commit
+        if: needs.plan.outputs.real == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          for attempt in $(seq 1 20); do
+            state=$(gh api "repos/$REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&per_page=100" \
+              --jq '[.workflow_runs[] | select(.event == "push")] | sort_by(.created_at) | last | "\(.status // "none") \(.conclusion // "none")"' 2>/dev/null || echo "none none")
+            status=${state%% *}
+            conclusion=${state#* }
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" = "success" ]; then
+                echo "CI for $HEAD_SHA passed"
+                exit 0
+              fi
+              echo "::error::CI for $HEAD_SHA finished with conclusion '$conclusion'"
+              exit 1
+            fi
+            echo "attempt $attempt: CI status is '$status', waiting"
+            sleep 30
+          done
+          echo "::error::timed out waiting for green CI of $HEAD_SHA"
+          exit 1
       # API-4: dist/ of @alef-runtime/api is a build artifact, not checked in; staging runs through
       # publish-package.mjs, which executes no lifecycle scripts.
       - name: Build @alef-runtime/api dist
         run: node packages/api/build.mjs
+      - name: Build @alef-runtime/mcp dist
+        run: node packages/mcp/build.mjs
       # Действия download-artifact в репозитории нет — качаем через gh run download.
       - name: Download build artifacts
         env:
@@ -359,7 +372,7 @@ jobs:
     name: github-release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    needs: [plan, build]
+    needs: [plan, build, npm-publish]
     # Единственная джоба с contents: write — создание релиза и загрузка архивов; чтение артефактов run — actions: read.
     if: needs.plan.outputs.real == 'true'
     environment: release
@@ -385,4 +398,10 @@ jobs:
           TAG: ${{ github.ref_name }}
         shell: bash
         run: |
-          gh release create "$TAG" --title "Alef ${TAG#v}" --generate-notes artifacts/*/alef-*.zip artifacts/*/alef-*.tar.gz artifacts/*/alef-*.sha256
+          files=(artifacts/*/alef-*.zip artifacts/*/alef-*.tar.gz artifacts/*/alef-*.sha256)
+          # A rerun finds the release of the first attempt: the assets go onto it.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber "${files[@]}"
+          else
+            gh release create "$TAG" --title "Alef ${TAG#v}" --generate-notes "${files[@]}"
+          fi
