@@ -222,23 +222,37 @@ mod devtools_preferences_tests {
     use super::*;
     #[test]
     fn disabled_by_default_and_bound_only_to_ipv4_loopback_when_enabled() {
-        let off = preferences_for(None);
+        let packaged = Url::parse("https://app.alef/").unwrap();
+        let off = preferences_for(None, &packaged);
         assert!(!off.devtools_server_enabled);
         assert!(off.devtools_server_listen_address.is_empty());
-        let on = preferences_for(Some(43123));
+        let on = preferences_for(Some(43123), &packaged);
         assert!(on.devtools_server_enabled);
         assert_eq!(on.devtools_server_listen_address, "127.0.0.1:43123");
+    }
+
+    #[test]
+    fn only_a_page_of_a_development_server_gets_no_http_cache() {
+        let disabled = |entry: &str| {
+            preferences_for(None, &Url::parse(entry).unwrap()).network_http_cache_disabled
+        };
+        assert!(disabled("http://127.0.0.1:3000/"));
+        assert!(!disabled("https://app.alef/"));
+        assert!(!disabled("native://app/"));
     }
 }
 
 /// IndexedDB needs the pref; the secure context is guaranteed by the https origin. The DevTools
-/// server is off unless a port is given, and then listens on IPv4 loopback only.
-pub(crate) fn preferences_for(devtools_port: Option<u16>) -> Preferences {
+/// server is off unless a port is given, and then listens on IPv4 loopback only. A page of a
+/// development server (`--dev-url`, the only `http` entry) gets no HTTP cache: in servo-net 0.9.0 a
+/// 304 that arrives before the first body is complete leaves the script empty.
+pub(crate) fn preferences_for(devtools_port: Option<u16>, entry: &Url) -> Preferences {
     let mut preferences = Preferences {
         dom_indexeddb_enabled: true,
         // With temporary_storage a non-empty path makes Servo disable its shared
         // OS-tempdir HTTP disk cache (servo-net disk_cache.rs storage_dir).
         network_http_disk_cache: "disabled-by-alef".into(),
+        network_http_cache_disabled: entry.scheme() == "http",
         ..Default::default()
     };
     if let Some(port) = devtools_port {
