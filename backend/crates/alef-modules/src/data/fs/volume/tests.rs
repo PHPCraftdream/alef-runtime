@@ -36,6 +36,19 @@ fn volume(root: &str) -> Volume {
 }
 
 #[test]
+fn changed_ignores_free_space_only_fluctuations_and_detects_metadata_changes() {
+    let old = volume("/");
+    let mut free = old.clone();
+    free.free = Some(42);
+    assert!(!super::changed(std::slice::from_ref(&old), &[free]));
+    let mut metadata = old.clone();
+    metadata.label = Some("disk".into());
+    assert!(super::changed(std::slice::from_ref(&old), &[metadata]));
+    assert!(super::changed(&[], std::slice::from_ref(&old)));
+    assert!(super::changed(&[old], &[]));
+}
+
+#[test]
 fn diff_reports_sorted_mount_unmount_and_change_with_exact_payloads() {
     let before = [volume("/b"), volume("/gone")];
     let mut changed = volume("/b");
