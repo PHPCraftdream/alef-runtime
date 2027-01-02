@@ -6,18 +6,20 @@ use std::io;
 use std::time::Instant;
 
 use super::input::clipboard::clipboard_action;
+use super::input::key::logical_key;
+use super::state::wake::FRAME_INTERVAL;
 use super::App;
 use crate::ui::Wake;
 use euclid::Scale;
 use servo::{
-    Code, CompositionEvent, CompositionState, DevicePoint, ImeEvent, InputEvent, Key, KeyState,
+    Code, CompositionEvent, CompositionState, DevicePoint, ImeEvent, InputEvent, KeyState,
     KeyboardEvent, Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
-    MouseLeftViewportEvent, MouseMoveEvent, NamedKey, WheelEvent,
+    MouseLeftViewportEvent, MouseMoveEvent, WheelEvent,
 };
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::keyboard::{Key as WinitKey, KeyLocation, PhysicalKey};
+use winit::keyboard::{KeyLocation, PhysicalKey};
 use winit::window::{CursorIcon, Icon, WindowId};
 
 #[derive(Clone, Copy)]
@@ -205,8 +207,10 @@ impl ApplicationHandler<Wake> for App {
 
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
-            for state in &self.windows {
-                if state.animating.get() {
+            let now = Instant::now();
+            for state in &mut self.windows {
+                if state.animating.get() && state.shown() {
+                    state.next_frame = now + FRAME_INTERVAL;
                     state.window.request_redraw();
                 }
             }
@@ -389,13 +393,7 @@ impl ApplicationHandler<Wake> for App {
                 state.modifiers.set(Modifiers::META, native.super_key());
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let key = match event.logical_key {
-                    WinitKey::Character(text) => Key::Character(text.to_string()),
-                    WinitKey::Named(named) => format!("{named:?}")
-                        .parse()
-                        .unwrap_or(Key::Named(NamedKey::Unidentified)),
-                    _ => Key::Named(NamedKey::Unidentified),
-                };
+                let key = logical_key(event.logical_key);
                 let code = match event.physical_key {
                     PhysicalKey::Code(code) => {
                         format!("{code:?}").parse().unwrap_or(Code::Unidentified)
