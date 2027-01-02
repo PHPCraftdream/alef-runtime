@@ -28,21 +28,29 @@ pub(crate) fn split(line: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quoted = false;
+    let mut in_word = false;
     for character in line.chars() {
         match character {
-            '"' => quoted = !quoted,
+            '"' => {
+                quoted = !quoted;
+                in_word = true;
+            }
             c if c.is_whitespace() && !quoted => {
-                if !word.is_empty() {
+                if in_word {
                     words.push(std::mem::take(&mut word));
+                    in_word = false;
                 }
             }
-            c => word.push(c),
+            c => {
+                word.push(c);
+                in_word = true;
+            }
         }
     }
     if quoted {
         return None;
     }
-    if !word.is_empty() {
+    if in_word {
         words.push(word);
     }
     Some(words)
@@ -91,7 +99,15 @@ impl Shell {
     /// The program (a bare name for the resolver) and the arguments that carry the line.
     pub(crate) fn command(&self, line: &str) -> (&'static str, Vec<String>) {
         match self {
-            Self::Cmd => ("cmd.exe", vec!["/C".to_owned(), line.to_owned()]),
+            Self::Cmd => (
+                "cmd.exe",
+                vec![
+                    "/D".to_owned(),
+                    "/S".to_owned(),
+                    "/C".to_owned(),
+                    format!("\"{line}\""),
+                ],
+            ),
             Self::Sh => ("/bin/sh", vec!["-c".to_owned(), line.to_owned()]),
             Self::PowerShell => (
                 "powershell.exe",
@@ -392,6 +408,25 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_quoted_argument_is_kept_as_an_empty_word() {
+        assert_eq!(
+            split(r#"git commit --allow-empty-message -m """#),
+            Some(vec![
+                "git".to_owned(),
+                "commit".to_owned(),
+                "--allow-empty-message".to_owned(),
+                "-m".to_owned(),
+                String::new()
+            ])
+        );
+        assert_eq!(split(r#""""#), Some(vec![String::new()]));
+        assert_eq!(
+            split(r#"a "" b"#),
+            Some(vec!["a".to_owned(), String::new(), "b".to_owned()])
+        );
+    }
+
+    #[test]
     fn an_unterminated_quote_is_no_line_at_all() {
         assert_eq!(split("say \"hello"), None);
     }
@@ -447,7 +482,7 @@ mod tests {
     fn a_shell_line_goes_to_the_program_of_the_platform() {
         let (program, args) = Shell::Cmd.command("echo hi");
         assert_eq!(program, "cmd.exe");
-        assert_eq!(args, ["/C", "echo hi"]);
+        assert_eq!(args, ["/D", "/S", "/C", "\"echo hi\""]);
         let (program, args) = Shell::Sh.command("echo hi");
         assert_eq!(program, "/bin/sh");
         assert_eq!(args, ["-c", "echo hi"]);

@@ -492,5 +492,8 @@ fn servo_options_carry_the_profile_dir_and_temporary_storage() {
 #[test]
 fn preferences_disable_the_disk_http_cache_under_temporary_storage() {
     assert!(servo_opts(None).temporary_storage);
-    assert!(!preferences_for(None).network_http_disk_cache.is_empty());
+    let packaged = url::Url::parse("https://app.alef/").unwrap();
+    assert!(!preferences_for(None, &packaged)
+        .network_http_disk_cache
+        .is_empty());
 }

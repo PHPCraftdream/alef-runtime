@@ -107,9 +107,16 @@ impl Worker {
 
 /// What an application may not do whatever it writes: attach another file, or load code. (A plain
 /// VACUUM attaches a database with no file, `ATTACH ''`, to copy into: that is let through.)
+/// SQLite gives the file name of an `ATTACH` to this check only when it is a string literal; a name
+/// written any other way comes as an unknown action, and that is refused too.
 fn guard(context: AuthContext<'_>) -> Authorization {
     match context.action {
-        AuthAction::Attach { filename } if !filename.is_empty() => Authorization::Deny,
+        AuthAction::Attach { filename } if filename.is_empty() => Authorization::Allow,
+        AuthAction::Attach { .. }
+        | AuthAction::Unknown {
+            code: rusqlite::ffi::SQLITE_ATTACH,
+            ..
+        } => Authorization::Deny,
         AuthAction::Function {
             function_name: "load_extension",
         } => Authorization::Deny,

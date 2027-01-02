@@ -186,10 +186,7 @@ pub(in crate::data::fs) fn start(
                 let _ = writer.send_json(tally.frame(batch)).await;
                 writer.end();
             }
-            Err(error) => writer.fail(AlefError::new(
-                ErrorCode::Internal,
-                format!("fs: {error}"),
-            )),
+            Err(error) => writer.fail(AlefError::new(ErrorCode::Internal, format!("fs: {error}"))),
         }
     });
     crate::json(&serde_json::json!({ "stream": id.0 }))

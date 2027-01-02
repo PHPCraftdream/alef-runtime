@@ -249,6 +249,9 @@ async fn terminal_dimensions_and_environment_are_validated() {
     for pair in [
         ["PATH", "x"],
         ["LD_PRELOAD", "x"],
+        ["BASH_FUNC_git%%", "x"],
+        ["COR_ENABLE_PROFILING", "x"],
+        ["DOTNET_STARTUP_HOOKS", "x"],
         ["A=B", "x"],
         ["A", "x\0"],
     ] {

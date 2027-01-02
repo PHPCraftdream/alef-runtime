@@ -2,13 +2,14 @@
 //! Export and import of the data of one application: a `.zip` archive of its data directory
 //! with a Ktav manifest (`alef-data.ktav`) that lists every file with its size and SHA-256.
 //! The Servo browser profile and file locks never travel: they are runtime-owned, not user data.
+use alef_core::security::{authority::Authority, consent::Identity};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::{
     collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use super::zip::{ZipArchive, ZipWriter};
@@ -16,9 +17,11 @@ use super::zip::{ZipArchive, ZipWriter};
 /// The archive file that carries the manifest.
 pub const MANIFEST_NAME: &str = "alef-data.ktav";
 const FORMAT: u32 = 1;
-const MAX_FILES: usize = 100_000;
+/// zip32 holds at most 65 534 entries and the manifest is one of them.
+const MAX_FILES: usize = 65_533;
 const MAX_TOTAL: u64 = 64 << 30;
-const MAX_FILE: u64 = 4 << 30; // zip32 per-entry limit
+/// zip32 per-entry limit; `0xFFFFFFFF` marks zip64, which this format refuses.
+const MAX_FILE: u64 = u32::MAX as u64 - 1;
 
 /// What an export archived or an import replaced.
 #[derive(Debug, Clone, Default)]
@@ -95,7 +98,8 @@ fn excluded(relative: &Path, is_dir: bool, metadata: &fs::Metadata) -> bool {
     if relative
         .components()
         .next()
-        .is_some_and(|part| part.as_os_str() == "servo")
+        .and_then(|part| part.as_os_str().to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("servo"))
     {
         return true;
     }
@@ -130,25 +134,29 @@ fn collect(data_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
         let full = data_dir.join(&relative);
         let read = fs::read_dir(&full)
             .map_err(|error| format!("cannot read {}: {error}", full.display()))?;
-        let mut children: Vec<_> = read.filter_map(|entry| entry.ok()).collect();
+        let mut children = Vec::new();
+        for entry in read {
+            children
+                .push(entry.map_err(|error| format!("cannot read {}: {error}", full.display()))?);
+        }
         children.sort_by_key(|entry| entry.file_name());
         for child in children {
             let child_relative = relative.join(child.file_name());
-            let Ok(metadata) = fs::symlink_metadata(child.path()) else {
-                continue;
-            };
+            let metadata = fs::symlink_metadata(child.path())
+                .map_err(|error| format!("cannot read {}: {error}", child.path().display()))?;
             if excluded(&child_relative, metadata.is_dir(), &metadata) {
                 continue;
             }
             if metadata.is_dir() {
                 stack.push(child_relative);
             } else if metadata.is_file() {
-                files.push((
-                    child_relative
-                        .to_string_lossy()
-                        .replace(std::path::MAIN_SEPARATOR, "/"),
-                    child.path(),
-                ));
+                let name = child_relative.to_str().ok_or_else(|| {
+                    format!(
+                        "the data folder holds a name that is not UTF-8: {}",
+                        child_relative.display()
+                    )
+                })?;
+                files.push((name.replace(std::path::MAIN_SEPARATOR, "/"), child.path()));
             }
         }
     }
@@ -190,7 +198,7 @@ fn inspect_bytes(bytes: &[u8], app_id: &str) -> Result<DataStats, String> {
     let mut manifest: Option<Manifest> = None;
     if parsed
         .entries()
-        .filter(|entry| entry.name == MANIFEST_NAME)
+        .filter(|entry| entry.name.eq_ignore_ascii_case(MANIFEST_NAME))
         .count()
         > 1
     {
@@ -212,6 +220,12 @@ fn inspect_bytes(bytes: &[u8], app_id: &str) -> Result<DataStats, String> {
             manifest = Some(parsed_manifest);
             continue;
         }
+        if entry.name.eq_ignore_ascii_case(MANIFEST_NAME) {
+            return Err(format!(
+                "archive entry {} conflicts with {MANIFEST_NAME}",
+                entry.name
+            ));
+        }
         check_path(entry.name)?;
         if !paths.insert(entry.name.to_lowercase()) {
             return Err(format!("duplicate archive entry {}", entry.name));
@@ -226,10 +240,7 @@ fn inspect_bytes(bytes: &[u8], app_id: &str) -> Result<DataStats, String> {
         }
         // No compression-ratio rule: the preallocated files of an application (a journal of zeros)
         // compress a thousandfold. The limits above and the totals shown before the import bound it.
-        total += uncompressed;
-        if total > MAX_TOTAL {
-            return Err("the archive expands above 64 GiB (archive bomb?)".into());
-        }
+        total = within_total(total, uncompressed)?;
     }
     let manifest =
         manifest.ok_or_else(|| format!("the archive has no {MANIFEST_NAME} manifest"))?;
@@ -240,7 +251,7 @@ fn inspect_bytes(bytes: &[u8], app_id: &str) -> Result<DataStats, String> {
     let mut listed_total = 0u64;
     for file in &manifest.files {
         check_path(&file.path)?;
-        if file.path == MANIFEST_NAME {
+        if file.path.eq_ignore_ascii_case(MANIFEST_NAME) {
             return Err("the manifest lists itself".into());
         }
         let key = file.path.to_lowercase();
@@ -290,15 +301,27 @@ fn check_path(path: &str) -> Result<(), String> {
     if path.starts_with('/') {
         return Err(format!("absolute entry path {path}"));
     }
-    if path.len() >= 2 && path.as_bytes()[1] == b':' && path.as_bytes()[0].is_ascii_alphabetic() {
-        return Err(format!("drive letter in entry path {path}"));
+    if path.contains(':') {
+        return Err(format!("colon in entry path {path}"));
     }
     if path.chars().any(|c| c.is_control() || c == '\0') {
         return Err(format!("control character in entry path {path}"));
     }
+    if path
+        .split('/')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("servo"))
+    {
+        return Err(format!(
+            "the web profile path is not allowed in an archive: {path}"
+        ));
+    }
     for component in path.split('/') {
         if component.is_empty() || component == "." || component == ".." {
             return Err(format!("bad path component in {path}"));
+        }
+        if component.ends_with('.') || component.ends_with(' ') {
+            return Err(format!("trailing dot or space in entry path {path}"));
         }
         let stem = component.split('.').next().unwrap_or(component);
         if matches!(
@@ -332,6 +355,34 @@ fn check_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses to archive what an import would refuse: an invalid name, two names that differ only
+/// in case, or the name the manifest itself needs.
+/// The size of all the data so far with `add` more, unless it would pass what an import takes.
+fn within_total(total: u64, add: u64) -> Result<u64, String> {
+    total
+        .checked_add(add)
+        .filter(|sum| *sum <= MAX_TOTAL)
+        .ok_or_else(|| "the archive expands above 64 GiB (archive bomb?)".into())
+}
+
+fn check_export_paths(files: &[(String, PathBuf)]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for (relative, _) in files {
+        check_path(relative)?;
+        if relative.eq_ignore_ascii_case(MANIFEST_NAME) {
+            return Err(format!(
+                "the data folder holds {relative}, which the archive manifest needs"
+            ));
+        }
+        if !seen.insert(relative.to_lowercase()) {
+            return Err(format!(
+                "the data folder holds two names that differ only in case: {relative}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Archives the data directory of an application. The Servo profile, file locks, symlinks and
 /// Unix sockets or pipes are left out; an empty directory archives as just the manifest.
 /// The archive appears at `dest` only once it is complete.
@@ -339,11 +390,21 @@ pub fn export_app_data(data_dir: &Path, app_id: &str, dest: &Path) -> Result<Dat
     if !data_dir.is_dir() {
         return Err(format!("no data directory for app {app_id}"));
     }
+    let _lock = match try_exclusive(data_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return Err(format!(
+                "app {app_id} appears to be running; close it before exporting data"
+            ))
+        }
+        Err(error) => return Err(format!("cannot lock the data of {app_id}: {error}")),
+    };
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
     let files = collect(data_dir)?;
+    check_export_paths(&files)?;
     let stamp = now();
     let mut manifest_files = Vec::with_capacity(files.len());
     let mut stats = DataStats::default();
@@ -360,7 +421,8 @@ pub fn export_app_data(data_dir: &Path, app_id: &str, dest: &Path) -> Result<Dat
                 .add(relative, &contents)
                 .map_err(|error| error.to_string())?;
             stats.files += 1;
-            stats.bytes += contents.len() as u64;
+            // An export an import would refuse must not succeed.
+            stats.bytes = within_total(stats.bytes, contents.len() as u64)?;
         }
         let manifest = Manifest {
             format: FORMAT,
@@ -385,19 +447,21 @@ pub fn export_app_data(data_dir: &Path, app_id: &str, dest: &Path) -> Result<Dat
         std::process::id(),
         now()
     ));
-    fs::write(&temp, &archive).map_err(|error| format!("cannot write the archive: {error}"))?;
+    if let Err(error) = fs::write(&temp, &archive) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("cannot write the archive: {error}"));
+    }
     place_file(&temp, dest)?;
     Ok(stats)
 }
 
 fn place_file(temp: &Path, dest: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    if dest.is_file() {
-        fs::remove_file(dest).map_err(|error| format!("cannot replace the archive: {error}"))?;
+    // `fs::rename` replaces an existing file on every supported platform.
+    if let Err(error) = fs::rename(temp, dest) {
+        let _ = fs::remove_file(temp);
+        return Err(format!("cannot place the archive: {error}"));
     }
-    #[cfg(unix)]
-    let _ = dest;
-    fs::rename(temp, dest).map_err(|error| format!("cannot place the archive: {error}"))
+    Ok(())
 }
 
 /// Whether the application holds its single-instance endpoint right now. Overridable in tests.
@@ -405,6 +469,68 @@ fn app_is_running(app_id: &str) -> bool {
     let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
     let (_, _, cache) = crate::application::plan::application_base_dirs(&home);
     alef_modules::desktop::app::instance::is_running(app_id, &home, &cache.join(app_id))
+}
+
+fn hex64(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn authority_of(identity: &Identity) -> Result<Option<Authority>, String> {
+    let Some(signer) = identity.signer.as_deref() else {
+        return Ok(None);
+    };
+    if let Some(fingerprint) = signer.strip_prefix("pkg-signed:") {
+        return if hex64(fingerprint) {
+            Ok(Some(Authority::SignedPackage {
+                fingerprint: fingerprint.to_owned(),
+            }))
+        } else {
+            Err(format!("invalid package signer of {}", identity.app_id))
+        };
+    }
+    if let Some(digest) = signer.strip_prefix("pkg-unsigned:") {
+        return if hex64(digest) {
+            Ok(Some(Authority::UnsignedPackage {
+                archive_digest: digest.to_owned(),
+            }))
+        } else {
+            Err(format!("invalid package digest of {}", identity.app_id))
+        };
+    }
+    Ok(None)
+}
+
+fn is_package_identity(identity: &Identity) -> bool {
+    identity
+        .signer
+        .as_deref()
+        .is_some_and(|s| s.starts_with("pkg-signed:") || s.starts_with("pkg-unsigned:"))
+}
+
+/// The data, config and cache folders of an application identity, exactly where the launch
+/// pipeline keeps them: `<base>/alef-packages/<authority token>` for a package, `<base>/<id>`
+/// for a directory application.
+pub fn identity_dirs(identity: &Identity) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+    let bases = crate::application::plan::application_base_dirs(&home);
+    identity_dirs_with_bases(identity, bases)
+}
+
+/// [`identity_dirs`] with injected bases, so tests never touch the process environment.
+fn identity_dirs_with_bases(
+    identity: &Identity,
+    bases: (PathBuf, PathBuf, PathBuf),
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let id = identity.app_id.as_str();
+    let Some(authority) = authority_of(identity)? else {
+        return Ok((bases.0.join(id), bases.1.join(id), bases.2.join(id)));
+    };
+    let mut vars =
+        crate::application::plan::package_path_vars(id).map_err(|error| error.message)?;
+    alef_modules::namespace_paths(&mut vars, &bases.0, &bases.1, &bases.2, id, &authority);
+    Ok((vars.app_data, vars.app_config, vars.app_cache))
 }
 
 /// The lock file next to the data folder (not inside it: the folder is renamed by an import).
@@ -436,24 +562,58 @@ pub fn hold_running(data_dir: &Path) -> io::Result<fs::File> {
     }
 }
 
-/// Whether some instance holds the shared lock of the data folder; an unreadable state counts as
-/// running (an import must not guess).
-fn data_lock_held(data_dir: &Path) -> bool {
-    let Ok(file) = open_lock(data_dir) else {
-        return true;
-    };
+/// Takes the exclusive lock of the data folder, held while an import or export runs; `None`
+/// means a live application holds the shared one.
+fn try_exclusive(data_dir: &Path) -> io::Result<Option<fs::File>> {
+    let file = open_lock(data_dir)?;
     match file.try_lock() {
-        Ok(()) => false,
-        Err(_) => true,
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// How long a starting application waits for an import or export to release the data folder.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_RETRY: Duration = Duration::from_millis(50);
+
+/// Takes the shared lock of a starting application, waiting a little while an import or export
+/// holds the exclusive one; starting unlocked would let the next import miss the instance.
+pub async fn hold_running_wait(data_dir: &Path) -> io::Result<fs::File> {
+    hold_running_for(data_dir, LOCK_WAIT, LOCK_RETRY).await
+}
+
+async fn hold_running_for(
+    data_dir: &Path,
+    wait: Duration,
+    every: Duration,
+) -> io::Result<fs::File> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match hold_running(data_dir) {
+            Ok(file) => return Ok(file),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(every).await;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
 /// Replaces the data directory of an application with the contents of an archive. The archive is
 /// fully inspected and checksum-verified first; the extraction goes into a sibling staging
-/// directory and the old data are kept at `<data_dir>.before-import`.
-pub fn import_app_data(data_dir: &Path, app_id: &str, archive: &Path) -> Result<DataStats, String> {
-    import_with(data_dir, app_id, archive, || {
-        data_lock_held(data_dir) || app_is_running(app_id)
+/// directory and the old data are kept at `<data_dir>.before-import`. The exclusive data lock is
+/// held from the start to the last rename.
+pub fn import_app_data(
+    identity: &Identity,
+    data_dir: &Path,
+    archive: &Path,
+) -> Result<DataStats, String> {
+    import_with(data_dir, &identity.app_id, archive, || {
+        !is_package_identity(identity) && app_is_running(&identity.app_id)
     })
 }
 
@@ -463,10 +623,14 @@ fn import_with(
     archive: &Path,
     is_running: impl Fn() -> bool,
 ) -> Result<DataStats, String> {
+    let running = || format!("app {app_id} appears to be running; close it before importing data");
+    let _lock = match try_exclusive(data_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Err(running()),
+        Err(error) => return Err(format!("cannot lock the data of {app_id}: {error}")),
+    };
     if is_running() {
-        return Err(format!(
-            "app {app_id} appears to be running; close it before importing data"
-        ));
+        return Err(running());
     }
     let bytes = fs::read(archive).map_err(|error| format!("cannot read the archive: {error}"))?;
     let stats = inspect_bytes(&bytes, app_id)?;

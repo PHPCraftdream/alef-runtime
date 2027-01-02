@@ -180,9 +180,12 @@ export function computePlan(input) {
     return plan;
   }
 
+  // Only backend/** and tests/** can touch Rust; a change elsewhere selects no crate at all.
+  const rustScope = files.some(f => f.startsWith('backend/') || f.startsWith('tests/'));
   const crates = affectedCrates(files, allCrates, crateGraph);
-  plan.crates_all = crates.length === 0;
-  plan.crates = crates.length === 0 ? 'all' : crates;
+  const cratesAll = crates.length === 0 && rustScope;
+  plan.crates_all = cratesAll;
+  plan.crates = cratesAll ? 'all' : crates;
 
   const js = affectedJs(files, packages, null, false);
   plan.js_all = false;

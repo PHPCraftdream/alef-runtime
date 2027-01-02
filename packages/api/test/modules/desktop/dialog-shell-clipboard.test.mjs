@@ -171,10 +171,14 @@ test('images travel as PNG bytes, and no image is null', async () => {
 });
 
 test('files are read as they are and written as a body of paths with the operation', async () => {
-  const held = { paths: ['/home/a', '/home/тест'], operation: 'cut' };
+  const held = { paths: ['/home/a', '/home/тест'], operation: 'cut', truncated: false };
   const read = await sent('clipboard.readFiles', () => clipboard.readFiles(), { json: held });
   assert.deepEqual(read.result, held);
   assert.equal(read.args, null);
+  const cutShort = { paths: ['/home/a'], operation: 'copy', truncated: true };
+  const limited = await sent('clipboard.readFiles', () => clipboard.readFiles(), { json: cutShort });
+  assert.deepEqual(limited.result, cutShort);
+  assert.equal(limited.result.truncated, true);
 
   const paths = ['/home/a b'];
   const copied = await sent('clipboard.writeFiles', () => clipboard.writeFiles(paths));
