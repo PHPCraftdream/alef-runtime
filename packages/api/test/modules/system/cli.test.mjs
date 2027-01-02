@@ -6,15 +6,25 @@ import { binaryFrame, jsonFrame, endFrame, installRuntime, join, liveStream } fr
 
 const replies = new Map();
 const streams = new Map();
+// stream id -> promise the fake runtime waits on before it hands out the stream body.
+const gates = new Map();
+// Called with every runtime request, so a test can wait for a call deterministically.
+const callWaiters = new Set();
 /** Calls the runtime keeps waiting until their signal is aborted (when they carry one). */
 const hold = new Set();
 let onHold = () => {};
 /** A call that never reaches the runtime (it has no signal to hold on) must not hang the test. */
 const soon = promise => Promise.race([promise, new Promise(resolve => setTimeout(resolve, 500))]);
 const runtime = installRuntime({
-  handler(request) {
+  async handler(request) {
+    for (const waiter of [...callWaiters]) waiter(request);
     const stream = /^native:\/\/stream\/(\d+)$/.exec(request.url);
-    if (stream) return streams.get(Number(stream[1])) ?? { status: 404, json: { code: 'NOT_FOUND', message: 'stream not found' } };
+    if (stream) {
+      const id = Number(stream[1]);
+      const gate = gates.get(id);
+      if (gate) await gate;
+      return streams.get(id) ?? { status: 404, json: { code: 'NOT_FOUND', message: 'stream not found' } };
+    }
     const name = request.url.replace('native://call/', '');
     if (hold.has(name) && request.signal) {
       onHold();
@@ -23,6 +33,22 @@ const runtime = installRuntime({
     return replies.get(name) ?? { json: null };
   },
 });
+
+/** Waits until the runtime is told to close stream `id`; rejects after 2000 ms without the call. */
+async function closed(id) {
+  if (runtime.calls('runtime.stream.close').some(request => runtime.argsOf(request).id === id)) return;
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`missing stream ${id} close call`)), 2000);
+    const waiter = request => {
+      if (request.url === 'native://call/runtime.stream.close' && runtime.argsOf(request).id === id) {
+        clearTimeout(timer);
+        callWaiters.delete(waiter);
+        resolve();
+      }
+    };
+    callWaiters.add(waiter);
+  });
+}
 
 test('run transports declared params, options and binary or string stdin without a shell', async () => {
   const result = { code: 3, signal: null, stdout: 'out', stderr: 'err' };
@@ -404,6 +430,18 @@ test('pty stream cancellation and input abort close their runtime streams', asyn
   reader.releaseLock();
   await terminal.writable.abort();
   assert.deepEqual(runtime.calls('runtime.stream.close').slice(before).map(request => runtime.argsOf(request)), [{ id: 172 }, { id: 171 }]);
+});
+
+test('pty output cancelled before the runtime stream opened closes it when it opens', async () => {
+  replies.set('cli.pty', { json: { process: 17, pid: 5252, output: 174, input: 171 } });
+  streams.set(171, endless());
+  let release;
+  gates.set(174, new Promise(resolve => { release = resolve; }));
+  streams.set(174, { chunks: [join(binaryFrame(encode('late')), endFrame())] });
+  const terminal = await cli.pty('node', [], { cols: 80, rows: 24 });
+  await terminal.readable.cancel();
+  release();
+  await closed(174);
 });
 
 test('pty open, resize, kill and uncached wait propagate runtime errors', async () => {

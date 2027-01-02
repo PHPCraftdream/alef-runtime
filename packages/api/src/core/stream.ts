@@ -52,8 +52,11 @@ class FrameDecoder {
     this.#reader = reader;
   }
 
-  /** Next frame, or `null` when the body ended. Chunk boundaries of the body do not matter. */
-  async next(): Promise<RawFrame | null> {
+  /**
+   * Next frame, or `null` when the body ended. Chunk boundaries of the body do not matter.
+   * `beforeWait` runs before a read that may block, so the caller can release backpressure first.
+   */
+  async next(beforeWait?: () => void): Promise<RawFrame | null> {
     for (;;) {
       if (this.#buffer.length >= HEADER) {
         const view = new DataView(this.#buffer.buffer, this.#buffer.byteOffset, this.#buffer.byteLength);
@@ -65,6 +68,7 @@ class FrameDecoder {
           return frame;
         }
       }
+      beforeWait?.();
       const { done, value } = await this.#reader.read();
       if (done) return null;
       this.#buffer = concat(this.#buffer, value);
@@ -76,21 +80,31 @@ class StreamReadable implements Readable {
   readonly id: number;
   #frames: FrameDecoder;
   #controller: AbortController;
+  #detach: () => void;
   #unacked = 0;
+  #flush = false;
   #inFlight: Promise<void> | null = null;
   #closed = false;
 
-  constructor(id: number, frames: FrameDecoder, controller: AbortController) {
+  constructor(id: number, frames: FrameDecoder, controller: AbortController, detach: () => void) {
     this.id = id;
     this.#frames = frames;
     this.#controller = controller;
+    this.#detach = detach;
   }
 
-  /** Acks without making the reader wait for the reply: one in flight, the rest accumulates. */
-  #ack(): void {
-    if (this.#closed || this.#inFlight || this.#unacked < ACK_BATCH) return;
+  /**
+   * Acks without making the reader wait for the reply: one in flight, the rest accumulates.
+   * `force` sends the remainder however small, before a read would block for the runtime.
+   */
+  #ack(force = false): void {
+    if (this.#closed) return;
+    if (force && this.#unacked > 0) this.#flush = true;
+    if (this.#inFlight) return;
+    if (this.#unacked === 0 || (!this.#flush && this.#unacked < ACK_BATCH)) return;
     const bytes = this.#unacked;
     this.#unacked = 0;
+    this.#flush = false;
     this.#inFlight = call('runtime.stream.ack', { id: this.id, bytes })
       .catch(() => {
         // the stream is already gone; the read reports the reason
@@ -104,7 +118,7 @@ class StreamReadable implements Readable {
   async *[Symbol.asyncIterator](): AsyncGenerator<StreamFrame> {
     try {
       for (;;) {
-        const frame = await this.#frames.next();
+        const frame = await this.#frames.next(() => this.#ack(true));
         if (frame === null || frame.kind === KIND.end) {
           this.#closed = true; // ended by the runtime: nothing left to cancel
           return;
@@ -128,6 +142,7 @@ class StreamReadable implements Readable {
   }
 
   async close(): Promise<void> {
+    this.#detach();
     if (this.#closed) return;
     this.#closed = true;
     this.#controller.abort();
@@ -151,10 +166,13 @@ export async function openReadable(id: number, options: { signal?: AbortSignal }
   const response = await send(`native://stream/${id}`, { headers: bearer(token), signal: controller.signal });
   if (!response.ok) throw await errorFromResponse(response);
   if (!response.body) throw new AlefError('TRANSPORT', 'The stream has no body.');
-  const readable = new StreamReadable(id, new FrameDecoder(response.body.getReader()), controller);
+  let readable: StreamReadable;
+  const onAbort = (): void => void readable.close();
+  const detach = (): void => options.signal?.removeEventListener('abort', onAbort);
+  readable = new StreamReadable(id, new FrameDecoder(response.body.getReader()), controller, detach);
   if (options.signal?.aborted) await readable.close();
   options.signal?.throwIfAborted();
-  options.signal?.addEventListener('abort', () => void readable.close(), { once: true });
+  options.signal?.addEventListener('abort', onAbort, { once: true });
   return readable;
 }
 
@@ -170,11 +188,12 @@ export async function openWritable(id: number, options: { signal?: AbortSignal }
         await call('runtime.stream.write', { id }, { body: chunk.subarray(at, at + chunkSize), signal: options.signal });
       }
     },
+    // end and abort ignore the caller's signal: cleanup must run even when it is already aborted.
     async end(): Promise<void> {
-      await call('runtime.stream.end', { id }, { signal: options.signal });
+      await call('runtime.stream.end', { id });
     },
     async abort(): Promise<void> {
-      await call('runtime.stream.close', { id }, { signal: options.signal });
+      await call('runtime.stream.close', { id });
     },
   };
 }

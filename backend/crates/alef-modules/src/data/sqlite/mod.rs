@@ -290,7 +290,7 @@ pub(crate) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                             }
                         }
                         Err(error) => {
-                            writer.error(error);
+                            writer.fail(error);
                             return;
                         }
                     }

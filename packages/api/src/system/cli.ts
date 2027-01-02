@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { AlefError } from '../core/errors.ts';
 import { call } from '../core/transport.ts';
-import { openReadable, type Readable, type StreamFrame } from '../core/stream.ts';
-import { bytesOf, sinkOf } from '../core/web-stream.ts';
+import { openReadable } from '../core/stream.ts';
+import { bytesOf, readableOf, sinkOf } from '../core/web-stream.ts';
 import type { Cancelable } from '../core/events.ts';
 
 const encoder = new TextEncoder();
@@ -137,26 +137,14 @@ export class Pty extends EventTarget {
     super();
     this.#id = opened.process;
     this.pid = opened.pid;
-    let readable: Readable;
-    let frames: AsyncIterator<StreamFrame>;
-    this.readable = new ReadableStream<Uint8Array>({
-      async start() {
-        readable = await openReadable(opened.output);
-        frames = readable[Symbol.asyncIterator]();
-      },
-      pull: async controller => {
-        for (;;) {
-          const next = await frames.next();
-          if (next.done) { controller.close(); return; }
-          const frame = next.value;
-          if (frame.kind === 'binary') { controller.enqueue(frame.data); return; }
-          const value = frame.value as { kind?: string; dropped?: number };
-          if (value?.kind === 'overflow' && typeof value.dropped === 'number') {
-            this.dispatchEvent(new PtyOverflowEvent(value.dropped));
-          }
+    this.readable = readableOf({
+      open: () => openReadable(opened.output),
+      onFrame: frame => {
+        const value = frame.value as { kind?: string; dropped?: number };
+        if (value?.kind === 'overflow' && typeof value.dropped === 'number') {
+          this.dispatchEvent(new PtyOverflowEvent(value.dropped));
         }
       },
-      async cancel() { await readable?.close(); },
     });
     this.writable = sinkOf(opened.input);
   }
