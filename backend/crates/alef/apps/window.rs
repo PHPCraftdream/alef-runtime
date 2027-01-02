@@ -128,11 +128,11 @@ fn install(registry: &mut Registry, host: Arc<dyn Host>, home: PathBuf) -> Resul
     install_automation(registry)?;
     Ok(())
 }
-/// The data directory of application `id`: `<data base>/<id>` (the same the CLI and the
-/// launch plan use, including the `ALEF_APP_HOME` override).
-fn data_dir(id: &str) -> Result<PathBuf, AlefError> {
-    alef_launch::plan::package_path_vars(id)
-        .map(|vars| vars.app_data)
+/// The data directory of application `identity`: `<base>/alef-packages/<token>` for a package
+/// and `<base>/<id>` for a directory application (the same the CLI and launch plan use).
+fn data_dir(identity: &Identity) -> Result<PathBuf, AlefError> {
+    alef_launch::apps::data::identity_dirs(identity)
+        .map(|(data, _, _)| data)
         .map_err(internal)
 }
 fn resolve(
@@ -194,7 +194,7 @@ fn export_data(
 ) -> Result<serde_json::Value, AlefError> {
     let entry = resolve(home, store, &args.identity)?;
     let stats = alef_launch::apps::data::export_app_data(
-        &data_dir(&entry.id)?,
+        &data_dir(&entry.identity)?,
         &entry.id,
         Path::new(&args.path),
     )
@@ -245,10 +245,9 @@ fn import_data(
         )));
     }
     let archive = Path::new(&args.path);
-    let dir = data_dir(&entry.id)?;
-    alef_launch::apps::data::inspect_archive(archive, &entry.id).map_err(invalid)?;
-    let stats =
-        alef_launch::apps::data::import_app_data(&dir, &entry.id, archive).map_err(invalid)?;
+    let dir = data_dir(&entry.identity)?;
+    let stats = alef_launch::apps::data::import_app_data(&entry.identity, &dir, archive)
+        .map_err(invalid)?;
     Ok(json!({
         "files": stats.files,
         "bytes": stats.bytes,
