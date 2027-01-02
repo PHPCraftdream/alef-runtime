@@ -158,3 +158,14 @@ test('The HTTP client uses the runtime wrapper, token and session headers and pe
   } finally { await server.close(); runtime.http.serve = originalServe; runtime.http.request = originalRequest; }
   assert.equal(fake.closed, true);
 });
+test('A session left idle gives way when all slots are taken.', { timeout: 3000 }, async () => {
+  const fixture = await setup({ maxSessions: 1, sessionIdle: 0 });
+  const bearer = { authorization: 'Bearer secret' };
+  try {
+    const first = await fixture.fake.request('POST', initialize(), bearer);
+    const second = await fixture.fake.request('POST', initialize(), bearer);
+    assert.equal(second.status, 200);
+    const gone = { ...bearer, 'mcp-session-id': first.headers.get('mcp-session-id'), 'mcp-protocol-version': '2025-11-25' };
+    assert.equal((await fixture.fake.request('POST', { jsonrpc: '2.0', id: 3, method: 'ping' }, gone)).status, 404);
+  } finally { await fixture.close(); }
+});

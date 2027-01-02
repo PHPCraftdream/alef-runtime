@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { noSymlinks } from '../../keys.mjs';
 import { verify } from '../../verify.mjs';
 import { writeZip } from '../../zip.mjs';
-import { buildDeb, escapeDesktopValue, quoteDesktopExec, renderBuildInstallerCmd, renderInfoPlist, renderNsisInstaller, writeGzip, writeTar } from './bundle-formats.mjs';
+import { buildDeb, debianVersion, escapeDesktopValue, quoteDesktopExec, renderBuildInstallerCmd, renderInfoPlist, renderNsisInstaller, writeGzip, writeTar } from './bundle-formats.mjs';
 import { parseVersion, readManifestFields, satisfiesRange } from './bundle-manifest.mjs';
 import { fetchRuntime, PLATFORMS, toolVersion } from './fetch-runtime.mjs';
 const GIB = 1024 * 1024 * 1024;
@@ -412,7 +412,7 @@ export async function bundle(packagePath, options = {}) {
     }
     await publishFile(path.join(outDir, `${stem}.deb`), buildDeb({
       control: {
-        Package: pkg, Version: manifest.version, Architecture: 'amd64',
+        Package: pkg, Version: debianVersion(manifest.version), Architecture: 'amd64',
         Maintainer: options.maintainer ?? 'Alef Bundle <bundle@alef.invalid>',
         Description: `${manifest.name} application packaged with the Alef runtime.`,
         'Installed-Size': String(Math.ceil(totalLayoutBytes / 1024)),

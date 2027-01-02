@@ -9,7 +9,10 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::PathBuf,
     ptr,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::{
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+        Arc,
+    },
     thread,
 };
 use windows::{
@@ -50,9 +53,11 @@ fn internal() -> AlefError {
     )
 }
 
+type Verbs = Arc<HashMap<u32, (String, bool)>>;
 /// Cross-thread state contains only a bounded sender, never an apartment-bound COM object.
 pub(super) struct StaMenu {
     tx: SyncSender<Command>,
+    verbs: Verbs,
 }
 enum Command {
     Invoke {
@@ -64,7 +69,7 @@ enum Command {
 }
 struct StaInit {
     rx: Receiver<Command>,
-    ready: SyncSender<Result<Vec<ContextMenuItem>, AlefError>>,
+    ready: SyncSender<Result<(Vec<ContextMenuItem>, Verbs), AlefError>>,
     paths: Vec<PathBuf>,
     extended: bool,
 }
@@ -91,8 +96,11 @@ impl StaMenu {
             .name("alef-context-menu-sta".into())
             .spawn(move || sta_main(init))
             .map_err(|_| internal())?;
-        let items = ready_rx.recv().map_err(|_| internal())??;
-        Ok((StaMenu { tx }, items))
+        let (items, verbs) = ready_rx.recv().map_err(|_| internal())??;
+        Ok((StaMenu { tx, verbs }, items))
+    }
+    pub(super) fn verb(&self, offset: u32) -> Option<String> {
+        self.verbs.get(&offset).map(|(v, _)| v.clone())
     }
     pub(super) fn invoke(
         &self,
@@ -127,7 +135,8 @@ fn sta_main(init: StaInit) {
     let cleanup = ComCleanup;
     match create_menu(&init.paths, init.extended) {
         Ok((context, menu, items, verbs)) => {
-            let _ = init.ready.send(Ok(items));
+            let verbs: Verbs = Arc::new(verbs);
+            let _ = init.ready.send(Ok((items, verbs.clone())));
             pump(init.rx, context, menu, verbs);
         }
         Err(err) => {
@@ -409,12 +418,7 @@ fn walk_reader<R: MenuReader>(
     visit(reader, root, depth, parent_enabled, &mut count, verbs)
 }
 
-fn pump(
-    rx: Receiver<Command>,
-    context: IContextMenu,
-    menu: MenuHandle,
-    verbs: HashMap<u32, (String, bool)>,
-) {
+fn pump(rx: Receiver<Command>, context: IContextMenu, menu: MenuHandle, verbs: Verbs) {
     loop {
         match rx.try_recv() {
             Ok(Command::Invoke {

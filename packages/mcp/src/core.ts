@@ -24,7 +24,15 @@ export class Peer {
   #closed = false;
   constructor(transport: Transport) {
     this.#transport = transport;
-    transport.start(message => { void this.dispatch(message).then(reply => reply === undefined ? undefined : transport.send(reply)).catch(error => this.end(error)); }, error => this.end(error));
+    transport.start(message => { void this.dispatch(message).then(reply => reply === undefined ? undefined : this.#answer(reply)).catch(error => this.end(error)); }, error => this.end(error));
+  }
+  // A reply that cannot be sent (too large) is answered with an error: other requests live on.
+  async #answer(reply: unknown): Promise<void> {
+    try { await this.#transport.send(reply); }
+    catch (error) {
+      if (!object(reply) || !requestId(reply.id)) throw error;
+      await this.#transport.send(failure(reply.id, new RpcError(errors.internal, 'Response could not be sent.')));
+    }
   }
   end(error: unknown = new Error('MCP connection closed.')): void {
     if (this.#closed) return;

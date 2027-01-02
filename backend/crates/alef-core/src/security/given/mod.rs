@@ -4,4 +4,4 @@
 pub mod authority;
 pub mod consent;
 pub mod grants;
-mod risk;
+pub(crate) mod risk;

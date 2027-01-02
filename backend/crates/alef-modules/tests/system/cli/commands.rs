@@ -639,3 +639,45 @@ async fn closing_the_session_kills_a_started_command() {
     )
     .await;
 }
+
+/// A declared command pointing at a `.cmd` script passes a parameter with quotes, `&` and `%VAR%`
+/// without command injection, and refuses line breaks.
+#[cfg(windows)]
+#[tokio::test]
+async fn run_passes_tricky_parameter_to_batch_command_without_injection() {
+    let dir = tempdir().unwrap();
+    let script = dir.path().join("echo_arg.cmd");
+    std::fs::write(
+        &script,
+        "@echo off\r\nnode -e \"process.stdout.write(JSON.stringify(process.argv.slice(1)))\" %1\r\n",
+    )
+    .unwrap();
+    let more = item(
+        "batch-echo",
+        &script.to_string_lossy().replace('\\', "/"),
+        &[":: {value}"],
+        "Echoes one parameter through a batch file",
+    );
+    let fixture = Fixture::new(Some(&manifest_with(&[], None, &more)), &[]).await;
+    let marker = dir.path().join("pwned.txt");
+    let payload = format!(r#"x"&echo pwned>"{}"&"#, marker.display());
+    let reply = run(
+        &fixture,
+        json!({ "name": "batch-echo", "params": { "value": payload } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["code"], 0);
+    assert!(!marker.exists(), "command injection ran");
+    assert_eq!(
+        serde_json::from_str::<Value>(reply["stdout"].as_str().unwrap()).unwrap(),
+        json!([payload])
+    );
+    let error = run(
+        &fixture,
+        json!({ "name": "batch-echo", "params": { "value": "line1\nline2" } }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+}
