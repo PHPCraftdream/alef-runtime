@@ -3,10 +3,9 @@ use super::super::meta::dto::Volume;
 use alef_core::AlefError;
 use std::collections::BTreeMap;
 #[cfg(windows)]
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Condvar, Mutex, OnceLock,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(windows, test))]
+use std::sync::{Condvar, Mutex, MutexGuard};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
@@ -27,14 +26,6 @@ impl DriveCache {
             mask: 0,
             tick: 0,
             volumes: BTreeMap::new(),
-        }
-    }
-    pub(super) fn seed(&mut self, mask: u32, vols: &[Volume]) {
-        self.mask = mask;
-        self.tick = 0;
-        for v in vols {
-            let i = (v.root.as_bytes()[0].to_ascii_uppercase() - b'A') as u32;
-            self.volumes.insert(i, v.clone());
         }
     }
     pub(super) fn poll_with(
@@ -127,129 +118,220 @@ fn list_for_mask(mask: u32) -> Vec<Volume> {
 pub(super) fn list_fresh() -> Result<Vec<Volume>, AlefError> {
     Ok(list_for_mask(drive_mask()?))
 }
-#[cfg(windows)]
-struct HubState {
+
+#[cfg(any(windows, test))]
+type Snapshot = Result<Vec<Volume>, (alef_core::ErrorCode, String)>;
+
+#[cfg(any(windows, test))]
+struct PollerState {
     subscribers: usize,
-    latest: Result<Vec<Volume>, (alef_core::ErrorCode, String)>,
+    /// One thread polls while this is set; only that thread, or the failure to make it, clears it.
+    running: bool,
+    /// Whether the running poller has published anything yet.
+    ready: bool,
     generation: u64,
-    stop: bool,
+    latest: Snapshot,
 }
-#[cfg(windows)]
-struct SharedHub {
-    state: Mutex<HubState>,
+
+/// What the one polling thread and its subscribers share. Joining and retiring are decided under
+/// one lock, so a subscriber is never left without a poller.
+#[cfg(any(windows, test))]
+struct PollerHub {
+    state: Mutex<PollerState>,
     changed: Condvar,
 }
-#[cfg(windows)]
-static HUB: OnceLock<SharedHub> = OnceLock::new();
-#[cfg(windows)]
-fn hub() -> &'static SharedHub {
-    HUB.get_or_init(|| SharedHub {
-        state: Mutex::new(HubState {
-            subscribers: 0,
-            latest: Ok(Vec::new()),
-            generation: 0,
-            stop: false,
-        }),
-        changed: Condvar::new(),
-    })
-}
-#[cfg(windows)]
-pub(super) struct Subscription {
-    hub: &'static SharedHub,
-}
-#[cfg(windows)]
-impl Subscription {
-    pub(super) fn open() -> Result<Self, AlefError> {
-        let h = hub();
-        let mut s = h.state.lock().unwrap();
-        if s.subscribers == 0 {
-            drop(s);
-            let seed = drive_mask()?;
-            let initial = list_for_mask(seed);
-            let mut s = h.state.lock().unwrap();
-            if s.subscribers == 0 {
-                s.stop = false;
-                s.latest = Ok(initial.clone());
-                s.generation = s.generation.wrapping_add(1);
-                let mut cache = DriveCache::new();
-                cache.seed(seed, &initial);
-                std::thread::spawn(move || {
-                    let h = hub();
-                    let mut cache = cache;
-                    loop {
-                        let s = h.state.lock().unwrap();
-                        if s.stop || s.subscribers == 0 {
-                            break;
-                        }
-                        drop(s);
-                        if let Ok(Some(v)) = cache.poll_with(false, drive_mask, volume_for_drive) {
-                            let mut s = h.state.lock().unwrap();
-                            s.latest = Ok(v);
-                            s.generation = s.generation.wrapping_add(1);
-                            h.changed.notify_all()
-                        }
-                        for _ in 0..40 {
-                            std::thread::sleep(std::time::Duration::from_millis(25));
-                            let s = h.state.lock().unwrap();
-                            if s.stop || s.subscribers == 0 {
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-            s.subscribers += 1;
-            Ok(Self { hub: h })
-        } else {
-            s.subscribers += 1;
-            Ok(Self { hub: h })
+
+#[cfg(any(windows, test))]
+impl PollerHub {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(PollerState {
+                subscribers: 0,
+                running: false,
+                ready: false,
+                generation: 0,
+                latest: Ok(Vec::new()),
+            }),
+            changed: Condvar::new(),
         }
     }
-    pub(super) fn snapshot(&self) -> Result<Vec<Volume>, AlefError> {
-        let s = self.hub.state.lock().unwrap();
-        s.latest.clone().map_err(|(c, m)| AlefError::new(c, m))
+
+    fn lock(&self) -> MutexGuard<'_, PollerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
-    pub(super) fn wait_change(
-        &mut self,
-        last_gen: u64,
+
+    /// Counts a subscriber in; `true` when the caller has to start the polling thread.
+    fn join(&self) -> bool {
+        let mut s = self.lock();
+        s.subscribers += 1;
+        if s.running {
+            return false;
+        }
+        s.running = true;
+        s.ready = false;
+        true
+    }
+
+    fn leave(&self) {
+        let mut s = self.lock();
+        s.subscribers = s.subscribers.saturating_sub(1);
+        self.changed.notify_all();
+    }
+
+    fn publish(&self, snapshot: Snapshot) {
+        let mut s = self.lock();
+        s.latest = snapshot;
+        s.ready = true;
+        s.generation = s.generation.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    /// The polling thread could not be made: those who wait are told, the next one tries again.
+    fn abandon(&self, error: &AlefError) {
+        self.publish(Err((error.code, error.message.clone())));
+        self.lock().running = false;
+    }
+
+    fn alone(&self) -> bool {
+        self.lock().subscribers == 0
+    }
+
+    /// `true` when nobody listens and the polling thread is to end.
+    fn retire_if_alone(&self) -> bool {
+        let mut s = self.lock();
+        if s.subscribers > 0 {
+            return false;
+        }
+        s.running = false;
+        true
+    }
+
+    /// The loop of the polling thread; a failed poll is published and tried again.
+    fn run(
+        &self,
+        mut poll: impl FnMut() -> Result<Option<Vec<Volume>>, AlefError>,
+        mut rest: impl FnMut(),
+    ) {
+        loop {
+            match poll() {
+                Ok(Some(volumes)) => self.publish(Ok(volumes)),
+                Ok(None) => {}
+                Err(error) => self.publish(Err((error.code, error.message.clone()))),
+            }
+            rest();
+            if self.retire_if_alone() {
+                return;
+            }
+        }
+    }
+
+    fn wait_ready(&self) {
+        let mut s = self.lock();
+        while !s.ready {
+            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn snapshot(&self) -> Result<Vec<Volume>, AlefError> {
+        let latest = self.lock().latest.clone();
+        latest.map_err(|(code, message)| AlefError::new(code, message))
+    }
+
+    /// The next publication after `seen`; `None` once the watch is stopped.
+    #[cfg(windows)]
+    fn wait_change(
+        &self,
+        seen: u64,
         stop: &AtomicBool,
     ) -> Result<Option<(u64, Vec<Volume>)>, AlefError> {
-        let mut s = self.hub.state.lock().unwrap();
-        while s.generation == last_gen && !stop.load(Ordering::Acquire) && !s.stop {
+        let mut s = self.lock();
+        while s.generation == seen && !stop.load(Ordering::Acquire) {
             s = self
-                .hub
                 .changed
                 .wait_timeout(s, std::time::Duration::from_millis(25))
-                .unwrap()
-                .0
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         if stop.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let g = s.generation;
-        let v = s.latest.clone().map_err(|(c, m)| AlefError::new(c, m))?;
-        Ok(Some((g, v)))
+        let generation = s.generation;
+        let volumes = s
+            .latest
+            .clone()
+            .map_err(|(code, message)| AlefError::new(code, message))?;
+        Ok(Some((generation, volumes)))
+    }
+}
+
+#[cfg(windows)]
+static HUB: PollerHub = PollerHub::new();
+
+/// Waits a second, or less when the last subscriber leaves.
+#[cfg(windows)]
+fn rest() {
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        if HUB.alone() {
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) struct Subscription {
+    hub: &'static PollerHub,
+}
+#[cfg(windows)]
+impl Subscription {
+    pub(super) fn open() -> Result<Self, AlefError> {
+        let start = HUB.join();
+        let subscription = Self { hub: &HUB };
+        if start {
+            let spawned = std::thread::Builder::new()
+                .name("alef-drives".to_owned())
+                .spawn(|| {
+                    let mut cache = DriveCache::new();
+                    HUB.run(
+                        || cache.poll_with(false, drive_mask, volume_for_drive),
+                        rest,
+                    );
+                });
+            if let Err(error) = spawned {
+                let error = super::super::meta::fault::fault(error);
+                HUB.abandon(&error);
+                return Err(error);
+            }
+        }
+        HUB.wait_ready();
+        Ok(subscription)
+    }
+    pub(super) fn snapshot(&self) -> Result<Vec<Volume>, AlefError> {
+        self.hub.snapshot()
+    }
+    pub(super) fn wait_change(
+        &mut self,
+        seen: u64,
+        stop: &AtomicBool,
+    ) -> Result<Option<(u64, Vec<Volume>)>, AlefError> {
+        self.hub.wait_change(seen, stop)
     }
 }
 #[cfg(windows)]
 impl Drop for Subscription {
     fn drop(&mut self) {
-        let mut s = self.hub.state.lock().unwrap();
-        s.subscribers -= 1;
-        if s.subscribers == 0 {
-            s.stop = true;
-            self.hub.changed.notify_all()
-        }
+        self.hub.leave();
     }
 }
 #[cfg(windows)]
 pub(super) fn list() -> Result<Vec<Volume>, AlefError> {
-    let h = hub();
-    let s = h.state.lock().unwrap();
-    if s.subscribers > 0 {
-        s.latest.clone().map_err(|(c, m)| AlefError::new(c, m))
+    let polled = {
+        let s = HUB.lock();
+        s.subscribers > 0 && s.ready
+    };
+    if polled {
+        HUB.snapshot()
     } else {
-        drop(s);
         list_fresh()
     }
 }
@@ -266,6 +348,59 @@ mod tests {
             free: None,
             read_only: false,
         }
+    }
+    #[test]
+    fn a_subscriber_is_never_left_without_a_poller() {
+        let h = PollerHub::new();
+        assert!(h.join(), "the first one starts the poller");
+        assert!(!h.join(), "one is running");
+        h.leave();
+        assert!(!h.retire_if_alone());
+        h.leave();
+        assert!(h.retire_if_alone());
+        assert!(h.join(), "a retired poller is replaced");
+    }
+
+    #[test]
+    fn a_first_failure_is_published_and_the_poller_goes_on() {
+        let h = PollerHub::new();
+        assert!(h.join());
+        let calls = std::cell::Cell::new(0);
+        h.run(
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    return Err(AlefError::new(
+                        alef_core::ErrorCode::NotAvailable,
+                        "no drives",
+                    ));
+                }
+                Ok(Some(vec![v(2)]))
+            },
+            || {
+                if calls.get() == 1 {
+                    h.wait_ready();
+                    let error = h.snapshot().expect_err("the failure is told");
+                    assert_eq!(error.code, alef_core::ErrorCode::NotAvailable);
+                } else {
+                    h.leave();
+                }
+            },
+        );
+        assert_eq!(calls.get(), 2);
+        assert_eq!(h.snapshot().expect("recovered")[0].root, "2");
+        assert!(h.join(), "the poller left with the last subscriber");
+    }
+
+    #[test]
+    fn a_new_poller_is_not_ready_with_the_list_of_the_old_one() {
+        let h = PollerHub::new();
+        assert!(h.join());
+        h.publish(Ok(vec![v(1)]));
+        h.leave();
+        assert!(h.retire_if_alone());
+        assert!(h.join());
+        assert!(!h.lock().ready);
     }
     #[test]
     fn drive_cache_skips_detail_queries_when_mask_unchanged() {

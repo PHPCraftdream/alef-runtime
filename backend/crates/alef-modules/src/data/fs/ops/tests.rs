@@ -336,6 +336,18 @@ fn entry_of_falls_back_when_metadata_fails() {
     assert_eq!(entry.size, 0);
     assert_eq!(entry.modified, None);
     assert!(!entry.readonly);
+    let entry = build_dir_entry(
+        &place,
+        "file".into(),
+        Err(std::io::Error::new(ErrorKind::PermissionDenied, "denied")),
+        || Ok(fs::metadata(&file).unwrap().file_type()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(entry.kind, FileKind::File);
+    assert_eq!(entry.size, 0);
+    assert_eq!(entry.modified, None);
+    assert!(!entry.readonly);
     assert!(build_dir_entry(
         &place,
         "file".into(),

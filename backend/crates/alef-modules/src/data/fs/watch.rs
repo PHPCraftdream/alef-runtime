@@ -261,7 +261,11 @@ fn tidy(batch: Vec<WatchEvent>, lost: bool, shown: &str) -> Vec<WatchEvent> {
         {
             continue;
         }
-        last.insert(event.path.clone(), told.len());
+        let idx = told.len();
+        last.insert(event.path.clone(), idx);
+        if let Some(to) = &event.to {
+            last.insert(to.clone(), idx);
+        }
         told.push(event);
     }
     told
@@ -514,6 +518,17 @@ mod tests {
     }
 
     #[test]
+    fn tidy_preserves_back_and_forth_rename_order() {
+        let (a, b) = (Path::new("a"), Path::new("b"));
+        let batch = vec![
+            happened(WatchKind::Rename, a, Some(b)),
+            happened(WatchKind::Rename, b, Some(a)),
+            happened(WatchKind::Rename, a, Some(b)),
+        ];
+        assert_eq!(tidy(batch.clone(), false, "shown"), batch);
+    }
+
+    #[test]
     fn tidy_preserves_create_remove_order() {
         let path = Path::new("a");
         let batch = vec![
@@ -556,7 +571,9 @@ mod tests {
 
     #[tokio::test]
     async fn missing_root_ends_stream_with_error() {
-        let root = std::env::temp_dir().join(format!("alef-watch-missing-{}", std::process::id()));
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let root = dir.path().to_path_buf();
+        dir.close().expect("remove temp dir");
         let place = Place::for_test(root.clone(), root, None);
         let (_tx, arrived) = mpsc::channel(QUEUE);
         let hub = alef_core::session::streams::StreamHub::new(512, 256);
@@ -570,10 +587,14 @@ mod tests {
             (),
             Duration::from_millis(10),
         ));
-        let result = tokio::time::timeout(Duration::from_secs(1), reader.next_frame()).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), reader.next_frame()).await;
+        // Not the `closed` a dropped writer leaves: the pump itself says the folder is gone.
         assert!(
-            matches!(result, Ok(Some(Frame::Error(_)))),
-            "stream should receive error frame"
+            matches!(
+                result,
+                Ok(Some(Frame::Error(error))) if error.code == alef_core::ErrorCode::NotFound
+            ),
+            "stream should say that the folder is gone"
         );
     }
 

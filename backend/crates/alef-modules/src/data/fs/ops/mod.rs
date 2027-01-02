@@ -211,11 +211,13 @@ pub(super) fn open_for_handle(
         return Err(coded(ErrorCode::IsADirectory));
     }
     #[cfg(unix)]
-    let opts = {
+    let owned_opts = {
         let mut opts = options.clone();
         nonblock(&mut opts);
         opts
     };
+    #[cfg(unix)]
+    let opts = &owned_opts;
     #[cfg(not(unix))]
     let opts = options;
     let file = checked_open(&place.real, opts, |o, path| o.open(path))?;

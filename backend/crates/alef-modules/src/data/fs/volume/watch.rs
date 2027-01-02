@@ -10,7 +10,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
 use std::time::Duration;
 #[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
 use std::time::Instant;
@@ -18,8 +17,8 @@ use tokio::sync::{mpsc, oneshot};
 
 #[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
 const POLL: Duration = Duration::from_secs(1);
-#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
 /// The longest a blocking wait of the worker may last: a process that ends waits for the thread.
+#[cfg_attr(windows, allow(dead_code))]
 const STEP: Duration = Duration::from_millis(25);
 
 /// Waits out a poll period, or less when the watch is stopped.
