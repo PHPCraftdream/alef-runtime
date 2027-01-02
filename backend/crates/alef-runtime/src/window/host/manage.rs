@@ -250,6 +250,7 @@ impl App {
                         ))
                         .preferences(crate::bridge::assets::origin::preferences_for(
                             self.devtools_port,
+                            &self.url,
                         ))
                         .protocol_registry(self.registry.borrow_mut().take().ok_or_else(|| {
                             io::Error::other("Protocol registry already consumed")
