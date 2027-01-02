@@ -183,6 +183,85 @@ async fn sql_cannot_reach_another_file_or_load_code() {
 }
 
 #[tokio::test]
+async fn attach_is_refused_when_its_file_is_a_parameter_or_an_expression() {
+    let directory = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let app = fixture_in(directory.path(), Decision::Allow).await;
+    let db = open(&app, &directory.path().join("a.db"), json!({})).await;
+    exec(&app, db, "CREATE TABLE t (a)", Value::Null).await;
+
+    // A real database outside the scope, with something worth reading.
+    let secret = elsewhere.path().join("secret.db");
+    {
+        let connection = rusqlite::Connection::open(&secret).unwrap();
+        connection
+            .execute_batch("CREATE TABLE s (v); INSERT INTO s VALUES ('hidden');")
+            .unwrap();
+    }
+    let made = elsewhere.path().join("made.db");
+    let secret_text = secret.to_string_lossy().into_owned();
+    let quoted = secret_text.replace('\'', "''");
+    let made_text = made.to_string_lossy().into_owned();
+
+    let attempts = [
+        ("ATTACH ? AS other".to_owned(), json!([secret_text])),
+        (format!("ATTACH ('{quoted}') AS other"), Value::Null),
+        (format!("ATTACH '{quoted}' || '' AS other"), Value::Null),
+        (format!("ATTACH ('{quoted}' || '') AS other"), Value::Null),
+        ("ATTACH ? AS other".to_owned(), json!([made_text])),
+    ];
+    for (sql, params) in attempts {
+        let error = failure(
+            &app,
+            "sqlite.exec",
+            json!({ "db": db, "sql": sql, "params": params }),
+        )
+        .await;
+        assert_eq!(error.code, ErrorCode::PermissionDenied, "{sql} {params}");
+        let error = failure(
+            &app,
+            "sqlite.query",
+            json!({ "db": db, "sql": "SELECT v FROM other.s" }),
+        )
+        .await;
+        assert_eq!(
+            error.code,
+            ErrorCode::InvalidArgument,
+            "{sql}: the database outside the scope is not reachable"
+        );
+    }
+    let error = failure(
+        &app,
+        "sqlite.prepare",
+        json!({ "db": db, "sql": "ATTACH ? AS other" }),
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::PermissionDenied);
+
+    for (sql, params) in [
+        (format!("VACUUM INTO ('{quoted}' || '')"), Value::Null),
+        ("VACUUM INTO ?".to_owned(), json!([made_text])),
+    ] {
+        let error = failure(
+            &app,
+            "sqlite.exec",
+            json!({ "db": db, "sql": sql, "params": params }),
+        )
+        .await;
+        assert_eq!(error.code, ErrorCode::PermissionDenied, "{sql}");
+    }
+    assert!(!made.exists(), "no file outside the scope was made");
+
+    // The allowed path still works.
+    exec(&app, db, "VACUUM", Value::Null).await;
+    exec(&app, db, "PRAGMA user_version = 3", Value::Null).await;
+    assert_eq!(
+        rows(&app, db, "PRAGMA user_version", Value::Null).await,
+        [json!({ "user_version": 3 })]
+    );
+}
+
+#[tokio::test]
 async fn a_database_belongs_to_its_document_and_closes_with_it() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = fixture_in(directory.path(), Decision::Allow).await;
