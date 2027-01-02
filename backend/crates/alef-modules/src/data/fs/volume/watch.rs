@@ -6,23 +6,24 @@ use alef_core::{
     session::{Resource, Session},
     AlefError, ErrorCode,
 };
-#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
-use std::time::Instant;
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
+use std::time::Duration;
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
+use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
 const POLL: Duration = Duration::from_secs(1);
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
 /// The longest a blocking wait of the worker may last: a process that ends waits for the thread.
 const STEP: Duration = Duration::from_millis(25);
 
 /// Waits out a poll period, or less when the watch is stopped.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
 fn pause(stop: &AtomicBool) {
     let until = Instant::now() + POLL;
     while !stop.load(Ordering::Acquire) {
@@ -85,19 +86,28 @@ pub(super) async fn start(
         let mut setup = Some(setup_tx);
         let init = (|| {
             let mut source = Source::open()?;
+            #[cfg(windows)]
+            let mut snapshot = source.snapshot()?;
+            #[cfg(not(windows))]
             let mut snapshot = super::list()?;
             if let Some(tx) = setup.take() {
                 let _ = tx.send(Ok(snapshot.clone()));
             }
             while !worker_stop.load(Ordering::Acquire) {
-                if !source.wait(&worker_stop)? || worker_stop.load(Ordering::Acquire) {
-                    continue;
-                }
-                let next = super::list()?;
-                if next != snapshot {
-                    snapshot = next.clone();
-                    if snapshots.blocking_send(Ok(next)).is_err() {
-                        break;
+                #[cfg(windows)]
+                let next = source.wait_volumes(&worker_stop)?;
+                #[cfg(not(windows))]
+                let next = if source.wait(&worker_stop)? && !worker_stop.load(Ordering::Acquire) {
+                    Some(super::list()?)
+                } else {
+                    None
+                };
+                if let Some(next) = next {
+                    if super::changed(&snapshot, &next) {
+                        snapshot = next.clone();
+                        if snapshots.blocking_send(Ok(next)).is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -186,6 +196,10 @@ struct Source {
     _watcher: notify::RecommendedWatcher,
     #[cfg(target_os = "macos")]
     events: std::sync::mpsc::Receiver<()>,
+    #[cfg(windows)]
+    sub: super::native::Subscription,
+    #[cfg(windows)]
+    last_gen: Option<u64>,
 }
 impl Source {
     fn open() -> Result<Self, AlefError> {
@@ -220,13 +234,30 @@ impl Source {
         }
         #[cfg(windows)]
         {
-            Ok(Self {})
+            Ok(Self {
+                sub: super::native::Subscription::open()?,
+                last_gen: None,
+            })
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             Ok(Self {})
         }
     }
+    #[cfg(windows)]
+    fn snapshot(&self) -> Result<Vec<Volume>, AlefError> {
+        self.sub.snapshot()
+    }
+    #[cfg(windows)]
+    fn wait_volumes(&mut self, stop: &AtomicBool) -> Result<Option<Vec<Volume>>, AlefError> {
+        let gen = self.last_gen.unwrap_or(0);
+        let result = self.sub.wait_change(gen, stop)?;
+        if let Some((next_gen, _)) = &result {
+            self.last_gen = Some(*next_gen);
+        }
+        Ok(result.map(|(_, vols)| vols))
+    }
+    #[cfg(not(windows))]
     fn wait(&mut self, stop: &AtomicBool) -> Result<bool, AlefError> {
         if stop.load(Ordering::Acquire) {
             return Ok(false);
@@ -264,7 +295,7 @@ impl Source {
             self.mountinfo
                 .read_to_end(&mut acknowledge)
                 .map_err(super::super::meta::fault::fault)?;
-            return Ok(true);
+            Ok(true)
         }
         #[cfg(target_os = "macos")]
         {
@@ -276,15 +307,9 @@ impl Source {
                 }
             }
         }
-        #[cfg(windows)]
-        {
-            pause(stop);
-            return Ok(!stop.load(Ordering::Acquire));
-        }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            pause(stop);
-            Ok(false)
+            Ok(!stop.load(Ordering::Acquire))
         }
     }
 }

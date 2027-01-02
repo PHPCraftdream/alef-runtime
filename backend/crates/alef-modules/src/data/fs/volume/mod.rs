@@ -114,6 +114,26 @@ pub(super) fn register(
 
 mod watch;
 
+/// True when metadata or membership changes; free-space-only fluctuations are ignored.
+pub(super) fn changed(before: &[Volume], after: &[Volume]) -> bool {
+    use std::collections::BTreeMap;
+    let before: BTreeMap<_, _> = before.iter().map(|v| (v.root.as_str(), v)).collect();
+    let after: BTreeMap<_, _> = after.iter().map(|v| (v.root.as_str(), v)).collect();
+    if before.len() != after.len() {
+        return true;
+    }
+    before.iter().any(|(root, old)| match after.get(root) {
+        None => true,
+        Some(new) => {
+            old.label != new.label
+                || old.kind != new.kind
+                || old.file_system != new.file_system
+                || old.total != new.total
+                || old.read_only != new.read_only
+        }
+    })
+}
+
 /// Other metadata changes are reported; free-space fluctuations alone are ignored.
 pub(super) fn diff(before: &[Volume], after: &[Volume]) -> Vec<VolumeEvent> {
     use std::collections::BTreeMap;

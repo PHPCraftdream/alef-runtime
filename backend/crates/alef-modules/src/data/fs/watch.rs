@@ -4,6 +4,7 @@
 //! once. The watcher lives with the stream: when the page closes the stream or the document goes
 //! away, the watch ends.
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -36,6 +37,7 @@ use crate::json;
 const DEBOUNCE: Duration = Duration::from_millis(60);
 /// What may wait for the stream to take it before events are given up.
 const QUEUE: usize = 1024;
+const ROOT_CHECK: Duration = Duration::from_secs(3);
 
 /// What one system event says, in terms of the places the application knows.
 fn told(place: &Place, event: &Event) -> Vec<WatchEvent> {
@@ -156,33 +158,81 @@ pub(super) async fn start(
 async fn pump<W: Send + 'static>(
     writer: StreamWriter,
     place: Place,
-    mut arrived: mpsc::Receiver<notify::Result<Event>>,
+    arrived: mpsc::Receiver<notify::Result<Event>>,
     lost: Arc<AtomicBool>,
     watched: W,
 ) {
+    pump_with_check(writer, place, arrived, lost, watched, ROOT_CHECK).await;
+}
+
+async fn pump_with_check<W: Send + 'static>(
+    writer: StreamWriter,
+    place: Place,
+    mut arrived: mpsc::Receiver<notify::Result<Event>>,
+    lost: Arc<AtomicBool>,
+    watched: W,
+    root_check: Duration,
+) {
+    let root = place.real.clone();
     let shown = place.shown.to_string_lossy().into_owned();
+    let mut checks = tokio::time::interval_at(tokio::time::Instant::now() + root_check, root_check);
+    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut writer = Some(writer);
     let run = async {
-        loop {
+        while let Some(w) = writer.as_mut() {
             let first = tokio::select! {
-                _ = writer.closed() => break,
-                event = arrived.recv() => match event { Some(event) => event, None => break },
+                _ = w.closed() => break,
+                _ = checks.tick() => {
+                    let root = root.clone();
+                    if !tokio::task::spawn_blocking(move || std::fs::metadata(&root).is_ok()).await.unwrap_or(false) {
+                        if let Some(writer) = writer.take() {
+                            writer.error(coded(ErrorCode::NotFound));
+                        }
+                        return;
+                    }
+                    continue;
+                },
+                event = arrived.recv() => match event {
+                    Some(event) => event,
+                    None => {
+                        let root = root.clone();
+                        if !tokio::task::spawn_blocking(move || std::fs::metadata(&root).is_ok()).await.unwrap_or(false) {
+                            if let Some(writer) = writer.take() {
+                                writer.error(coded(ErrorCode::NotFound));
+                            }
+                            return;
+                        }
+                        break;
+                    }
+                },
             };
-            let mut batch = told_all(&place, [first]);
+            let mut batch = told_all(&place, [first], &shown);
             let moment = tokio::time::sleep(DEBOUNCE);
             tokio::pin!(moment);
-            loop {
+            while let Some(w) = writer.as_mut() {
                 tokio::select! {
-                    _ = writer.closed() => break,
+                    _ = w.closed() => break,
                     () = &mut moment => break,
                     more = arrived.recv() => match more {
-                        Some(event) => batch.extend(told_all(&place, [event])),
-                        None => break,
+                        Some(event) => batch.extend(told_all(&place, [event], &shown)),
+                        None => {
+                            let root = root.clone();
+                            if !tokio::task::spawn_blocking(move || std::fs::metadata(&root).is_ok()).await.unwrap_or(false) {
+                                if let Some(w) = writer.take() {
+                                    w.error(coded(ErrorCode::NotFound));
+                                }
+                                return;
+                            }
+                            break;
+                        },
                     },
                 }
             }
+            let Some(w) = writer.as_mut() else {
+                break;
+            };
             for event in tidy(batch, lost.swap(false, Ordering::SeqCst), &shown) {
-                if writer
-                    .send_json(serde_json::to_value(&event).unwrap_or_default())
+                if w.send_json(serde_json::to_value(&event).unwrap_or_default())
                     .await
                     .is_err()
                 {
@@ -198,15 +248,21 @@ async fn pump<W: Send + 'static>(
 /// The events of a moment: each told once, and a call to look again when events were lost.
 fn tidy(batch: Vec<WatchEvent>, lost: bool, shown: &str) -> Vec<WatchEvent> {
     let mut told: Vec<WatchEvent> = Vec::new();
+    let mut last: HashMap<String, usize> = HashMap::new();
     let overflow = lost.then(|| WatchEvent {
         kind: WatchKind::Overflow,
         path: shown.to_owned(),
         to: None,
     });
     for event in batch.into_iter().chain(overflow) {
-        if !told.contains(&event) {
-            told.push(event);
+        if last
+            .get(&event.path)
+            .is_some_and(|index| told.get(*index) == Some(&event))
+        {
+            continue;
         }
+        last.insert(event.path.clone(), told.len());
+        told.push(event);
     }
     told
 }
@@ -214,19 +270,33 @@ fn tidy(batch: Vec<WatchEvent>, lost: bool, shown: &str) -> Vec<WatchEvent> {
 fn told_all(
     place: &Place,
     events: impl IntoIterator<Item = notify::Result<Event>>,
+    shown: &str,
 ) -> Vec<WatchEvent> {
     events
         .into_iter()
         .flat_map(|event| match event {
+            Ok(event) if event.need_rescan() => vec![WatchEvent {
+                kind: WatchKind::Overflow,
+                path: shown.to_owned(),
+                to: None,
+            }],
             Ok(event) => told(place, &event),
-            Err(_) => Vec::new(),
+            Err(_) => vec![WatchEvent {
+                kind: WatchKind::Overflow,
+                path: shown.to_owned(),
+                to: None,
+            }],
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use notify::event::{AccessKind, CreateKind, DataChange, MetadataKind, RemoveKind};
+    use alef_core::protocol::frame::Frame;
+    use notify::{
+        event::{AccessKind, CreateKind, DataChange, Flag, MetadataKind, RemoveKind},
+        Error as NotifyError,
+    };
 
     use super::*;
     use std::{future::Future, thread::ThreadId};
@@ -430,6 +500,81 @@ mod tests {
             &event(EventKind::Create(CreateKind::File), &[&other]),
         );
         assert_eq!(got, vec![happened(WatchKind::Create, &other, None)]);
+    }
+
+    #[test]
+    fn tidy_preserves_create_remove_create_order() {
+        let path = Path::new("a");
+        let batch = vec![
+            happened(WatchKind::Create, path, None),
+            happened(WatchKind::Remove, path, None),
+            happened(WatchKind::Create, path, None),
+        ];
+        assert_eq!(tidy(batch.clone(), false, "shown"), batch);
+    }
+
+    #[test]
+    fn tidy_preserves_create_remove_order() {
+        let path = Path::new("a");
+        let batch = vec![
+            happened(WatchKind::Create, path, None),
+            happened(WatchKind::Remove, path, None),
+        ];
+        assert_eq!(tidy(batch.clone(), false, "shown"), batch);
+    }
+
+    #[test]
+    fn tidy_collapses_adjacent_duplicates_only() {
+        let path = Path::new("a");
+        let first = happened(WatchKind::Create, path, None);
+        let remove = happened(WatchKind::Remove, path, None);
+        assert_eq!(
+            tidy(
+                vec![first.clone(), first.clone(), remove.clone(), first.clone()],
+                false,
+                "shown"
+            ),
+            vec![first.clone(), remove, first]
+        );
+    }
+
+    #[test]
+    fn told_all_turns_rescan_and_errors_into_overflow() {
+        let root = PathBuf::from("root");
+        let place = Place::for_test(root.clone(), root, None);
+        let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        let events = told_all(
+            &place,
+            [Ok(rescan), Err(NotifyError::generic("overflow"))],
+            "shown",
+        );
+        assert_eq!(
+            events,
+            vec![happened(WatchKind::Overflow, Path::new("shown"), None); 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_root_ends_stream_with_error() {
+        let root = std::env::temp_dir().join(format!("alef-watch-missing-{}", std::process::id()));
+        let place = Place::for_test(root.clone(), root, None);
+        let (_tx, arrived) = mpsc::channel(QUEUE);
+        let hub = alef_core::session::streams::StreamHub::new(512, 256);
+        let (writer, id) = hub.open_outgoing();
+        let mut reader = hub.reader(id).expect("outgoing reader");
+        tokio::spawn(pump_with_check(
+            writer,
+            place,
+            arrived,
+            Arc::new(AtomicBool::new(false)),
+            (),
+            Duration::from_millis(10),
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(1), reader.next_frame()).await;
+        assert!(
+            matches!(result, Ok(Some(Frame::Error(_)))),
+            "stream should receive error frame"
+        );
     }
 
     #[test]

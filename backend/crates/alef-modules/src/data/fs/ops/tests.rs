@@ -109,7 +109,6 @@ impl Swap {
 
 impl Drop for Swap {
     fn drop(&mut self) {
-        // Unlink the junction before TempDir recursively cleans up, also on assertion failure.
         #[cfg(windows)]
         let _ = fs::remove_dir(&self.inside);
         #[cfg(unix)]
@@ -300,4 +299,68 @@ fn checked_open_denies_swapped_create_and_create_new() {
         assert_eq!(fs::read(swap.outside.join("new")).unwrap(), b"");
         assert_eq!(result.unwrap_err().code, ErrorCode::PermissionDenied);
     }
+}
+
+#[test]
+fn send_batches_flushes_accumulated_entries_before_stream_error() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("a"), b"a").unwrap();
+    fs::write(temp.path().join("b"), b"b").unwrap();
+    let mut entries: Vec<_> = fs::read_dir(temp.path()).unwrap().collect();
+    entries.push(Err(std::io::Error::other("io error")));
+    let place = Place::for_test(temp.path().to_path_buf(), temp.path().to_path_buf(), None);
+    let mut batches = Vec::new();
+    assert!(send_batches(&place, entries, |batch| {
+        batches.push(batch);
+        true
+    })
+    .is_err());
+    assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 2);
+}
+
+#[test]
+fn entry_of_falls_back_when_metadata_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("file");
+    fs::write(&file, b"data").unwrap();
+    let place = Place::for_test(temp.path().to_path_buf(), temp.path().to_path_buf(), None);
+    let entry = build_dir_entry(
+        &place,
+        "file".into(),
+        Err(std::io::Error::new(ErrorKind::PermissionDenied, "denied")),
+        || Err(std::io::Error::new(ErrorKind::PermissionDenied, "denied")),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(entry.kind, FileKind::Other);
+    assert_eq!(entry.size, 0);
+    assert_eq!(entry.modified, None);
+    assert!(!entry.readonly);
+    assert!(build_dir_entry(
+        &place,
+        "file".into(),
+        Err(std::io::Error::new(ErrorKind::NotFound, "gone")),
+        || unreachable!()
+    )
+    .unwrap()
+    .is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn read_file_and_open_for_handle_reject_fifo() {
+    use std::ffi::CString;
+    let temp = tempfile::tempdir().unwrap();
+    let fifo = temp.path().join("fifo");
+    let path = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let place = Place::for_test(fifo.clone(), fifo, None);
+    assert!(read_file(&place, 1024).is_err());
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    assert!(open_for_handle(&place, &options, false).is_err());
+    let regular = temp.path().join("regular");
+    fs::write(&regular, b"ok").unwrap();
+    let place = Place::for_test(regular.clone(), regular, None);
+    assert_eq!(read_file(&place, 1024).unwrap(), b"ok");
 }
