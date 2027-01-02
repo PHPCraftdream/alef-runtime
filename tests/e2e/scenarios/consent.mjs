@@ -688,7 +688,7 @@ if (mode === 'write') {
 }
 `;
         writeFileSync(join(pkgSite, 'dist', 'page.js'), pkgPage);
-        const key = await createKey('apps-data', { home: keyHome });
+        await createKey('apps-data', { home: keyHome });
         const packed = await pack(pkgSite, { home: keyHome, key: 'apps-data', out: pkgFile });
         const installed = cli(['install', pkgFile, '--trust-key', packed.fingerprint]);
         expect('signed package installs', installed.code === 0,
