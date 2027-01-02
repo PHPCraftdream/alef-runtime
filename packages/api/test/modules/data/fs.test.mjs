@@ -131,8 +131,8 @@ test('a transfer aborted before its stream is open is stopped all the same', { t
   replies.set('fs.copy', { get json() { controller.abort(); return { stream: 33 }; } });
   const before = runtime.calls('runtime.stream.close').length;
   await assert.rejects(fs.copy('/a', '/b', { signal: controller.signal, onProgress() {} }), { name: 'AbortError' });
-  const sent = runtime.calls('runtime.stream.close').slice(before);
-  assert.deepEqual(sent.map(request => runtime.argsOf(request)), [{ id: 33 }]);
+  const stopped = runtime.calls('runtime.stream.close').slice(before);
+  assert.deepEqual(stopped.map(request => runtime.argsOf(request)), [{ id: 33 }]);
 });
 
 test('a failure keeps the code of its cause and the signal reaches fetch', async () => {
