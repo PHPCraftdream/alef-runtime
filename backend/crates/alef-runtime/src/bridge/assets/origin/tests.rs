@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::FutureExt;
 use std::future::Future;
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
@@ -142,6 +143,49 @@ async fn an_archive_permit_is_still_held_after_the_read_hands_its_bytes_over() {
     );
     drop(asset);
     assert_eq!(archive.free_admissions(), super::super::archive::RUNNING);
+}
+
+// Disk reads are admitted like archive reads, with slots of their own: a fifth read waits while
+// four handed-over bodies are still alive, and releasing one body lets that same read complete.
+#[tokio::test]
+async fn disk_reads_are_bounded_by_admission_and_release_permits_after_handoff() {
+    let (_app, source) = disk_source();
+    let site = Arc::new(Site {
+        host: "org2eexample2eapp.alef".into(),
+        origin: "https://org2eexample2eapp.alef".into(),
+        allowed: Vec::new(),
+        assets: source,
+        csp: DEFAULT_ORIGIN_CSP.into(),
+    });
+    let super::super::Source::Disk(disk) = site.assets.as_ref() else {
+        panic!("the fixture must be disk-backed");
+    };
+    let mut held = Vec::new();
+    for _ in 0..super::super::DISK_RUNNING {
+        held.push(
+            bounded(read(&site, &Method::GET, "/app.js"))
+                .await
+                .expect("existing asset"),
+        );
+    }
+    assert_eq!(disk.admissions.free_admissions(), 0);
+    // No timer needed: with all four slots held, the first poll waits on admission.
+    let mut fifth = std::pin::pin!(read(&site, &Method::GET, "/app.js"));
+    assert!(
+        fifth.as_mut().now_or_never().is_none(),
+        "a fifth disk read must wait while all four slots are held"
+    );
+    // Releasing one handed-over body frees its slot for the read that waits.
+    drop(held.pop());
+    let last = bounded(fifth).await.expect("existing asset");
+    assert_eq!(last.bytes, b"script");
+    assert_eq!(disk.admissions.free_admissions(), 0);
+    drop(last);
+    drop(held);
+    assert_eq!(
+        disk.admissions.free_admissions(),
+        super::super::DISK_RUNNING
+    );
 }
 
 #[test]

@@ -184,6 +184,7 @@ pub fn run_headless(bridge: &mut Bridge, page_log: Option<PageLog>) -> Result<()
         if let Some(devtools) = &devtools_delegate {
             devtools.poll();
             if devtools.failed() {
+                crate::bridge::assets::origin::clear_pending();
                 return Err(io::Error::other(crate::ui::devtools::unavailable_message(
                     bridge.devtools.as_ref().map_or(7000, |(port, _, _)| *port),
                 ))
@@ -196,6 +197,7 @@ pub fn run_headless(bridge: &mut Bridge, page_log: Option<PageLog>) -> Result<()
         }
         waker.sleep(IDLE);
     }
+    crate::bridge::assets::origin::clear_pending();
     drop(webview);
     drop(servo);
     Ok(())
