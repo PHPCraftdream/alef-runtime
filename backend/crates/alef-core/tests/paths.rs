@@ -186,7 +186,11 @@ struct Tree {
 
 /// `allowed/{real/secret.txt}`, `outside/secret.txt`, `secret/`, `allowed-evil/`.
 fn tree() -> Tree {
-    let guard = sandbox();
+    tree_in(sandbox())
+}
+
+/// [`tree`] inside the given folder.
+fn tree_in(guard: tempfile::TempDir) -> Tree {
     let root = plain(fs::canonicalize(guard.path()).expect("canonical root"));
     for dir in ["allowed/real", "outside", "secret", "allowed-evil"] {
         fs::create_dir_all(root.join(dir)).expect("dir");
@@ -753,7 +757,8 @@ fn windows_short_name_for_dot_rush_or_denied_folder_is_denied_for_entry_ops() {
         (name != path.file_name()?.to_str()?).then(|| name.to_owned())
     };
 
-    let t = tree();
+    // The build folder may lie on a volume without 8.3 names; the system one keeps them.
+    let t = tree_in(tempfile::tempdir().expect("system temp"));
     let allowed = t.root.join("allowed");
     let dot_rush = allowed.join(".rush");
     let denied = allowed.join("private-denied-folder");

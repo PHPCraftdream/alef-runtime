@@ -64,7 +64,15 @@ pub(crate) fn canonical(path: &Path) -> Option<PathBuf> {
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => {
-                if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(_, _)) {
+                // `canonicalize` answers in the verbatim spelling of a drive or a share; the
+                // other verbatim and device prefixes name no volume and are refused.
+                if !matches!(
+                    prefix.kind(),
+                    Prefix::Disk(_)
+                        | Prefix::UNC(_, _)
+                        | Prefix::VerbatimDisk(_)
+                        | Prefix::VerbatimUNC(_, _)
+                ) {
                     return None;
                 }
                 resolved.push(component.as_os_str());
@@ -469,15 +477,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn verbatim_prefixes_without_a_volume_and_scopes_using_them_are_refused() {
-        for path in [
-            r"\\?\foo\bar.txt",
-            r"\\?\pipe\name",
-            r"\\?\C:\foo",
-            r"\\?\UNC\server\share\x",
-            r"\\.\pipe\name",
-        ] {
+        for path in [r"\\?\foo\bar.txt", r"\\?\pipe\name", r"\\.\pipe\name"] {
             assert_eq!(canonical(Path::new(path)), None, "{path}");
         }
+        // The spelling `canonicalize` answers in names the same drive.
+        assert_eq!(
+            canonical(Path::new(r"\\?\C:\")),
+            canonical(Path::new(r"C:\"))
+        );
         assert!(
             canonical(Path::new(r"C:\")).is_some(),
             "a real drive stays usable"
