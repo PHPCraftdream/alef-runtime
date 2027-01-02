@@ -1,105 +1,105 @@
 [
   {
     "name": "a pin of any key is taken for the signer",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "Some(existing) if existing.public_key == public_key => {",
     "to": "Some(existing) if true => {",
     "package": "alef"
   },
   {
     "name": "an unsigned package ignores the signed pin",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "if pinned.is_some() {",
     "to": "if false {",
     "package": "alef"
   },
   {
     "name": "an unsigned package is accepted without a question",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "let accept = inputs.allow_unsigned",
     "to": "let accept = true || inputs.allow_unsigned",
     "package": "alef"
   },
   {
     "name": "the trust key is not compared with the signer",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "if key != fingerprint {",
     "to": "if false {",
     "package": "alef"
   },
   {
     "name": "the trust key format is not checked",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "if !hex64(key) {",
     "to": "if false {",
     "package": "alef"
   },
   {
     "name": "an acceptance does not pin",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "pin(folder, app_id, public_key).map_err(TrustFailure::Store)?;",
     "to": "();",
     "package": "alef"
   },
   {
     "name": "a publication replaces an existing record",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "std::fs::hard_link(&temp, &final_path)",
     "to": "std::fs::rename(&temp, &final_path)",
     "package": "alef"
   },
   {
     "name": "the loser of a race is told it won",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "Some(existing) if existing == *written => Ok(existing),",
     "to": "Some(existing) => Ok(existing),",
     "package": "alef"
   },
   {
     "name": "a record fingerprint is not recomputed",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "if fingerprint_of(&pin.public_key) != Some(pin.fingerprint.clone()) {",
     "to": "if false {",
     "package": "alef"
   },
   {
     "name": "a record size is not limited",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "if metadata.len() > RECORD_LIMIT {",
     "to": "if false {",
     "package": "alef"
   },
   {
     "name": "a record version is not checked",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "if pin.version != RECORD_VERSION {",
     "to": "if false {",
     "package": "alef"
   },
   {
     "name": "a record of another id is accepted",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "if pin.app_id != app_id {",
     "to": "if false {",
     "package": "alef"
   },
   {
     "name": "a linked record is accepted",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "if metadata.file_type().is_symlink() {",
     "to": "if false {",
     "package": "alef"
   },
   {
     "name": "a temporary file stays after a lost race",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "            let _ = std::fs::remove_file(&temp);\n            return resolve_race(folder, &record);",
     "to": "            return resolve_race(folder, &record);",
     "package": "alef"
   },
   {
     "name": "the trust folder is not private",
-    "file": "backend/crates/alef/src/application/trust.rs",
+    "file": "backend/crates/alef/src/application/trust/mod.rs",
     "from": "std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;",
     "to": "();",
     "package": "alef"
