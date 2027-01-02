@@ -19,6 +19,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # CI-only Cargo parallelism: 2 jobs fit the memory of the runner when the Servo runtime links.
+  ALEF_CARGO_JOBS: "2"
   RUSTC_WRAPPER: sccache
   SCCACHE_GHA_ENABLED: "true"
 
@@ -87,4 +89,7 @@ jobs:
       - name: npm ci
         run: npm ci
       - name: Mutation shard
-        run: node scripts/quality/mutate.mjs "${{ inputs.list || 'archive' }}" --shard ${{ matrix.shard }}/4
+        env:
+          LIST: ${{ inputs.list || 'archive' }}
+          SHARD: ${{ matrix.shard }}
+        run: node scripts/quality/mutate.mjs "$LIST" --shard "$SHARD"/4

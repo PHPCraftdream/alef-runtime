@@ -440,8 +440,78 @@
       ]
     },
     {
+      "glob": "packages/api/src/desktop/window.ts",
+      "scenarios": [
+        "window"
+      ]
+    },
+    {
+      "glob": "packages/api/src/desktop/app.ts",
+      "scenarios": [
+        "app",
+        "console",
+        "deeplink",
+        "instance",
+        "quit",
+        "relaunch"
+      ]
+    },
+    {
+      "glob": "packages/api/src/system/clipboard.ts",
+      "scenarios": [
+        "desktop"
+      ]
+    },
+    {
       "glob": "packages/api/src/system/media.ts",
       "scenarios": [
+        "media"
+      ]
+    },
+    {
+      "glob": "packages/api/src/**",
+      "scenarios": [
+        "core"
+      ]
+    },
+    {
+      "glob": "packages/api/src/data/**",
+      "scenarios": [
+        "fs",
+        "sqlite",
+        "store",
+        "log",
+        "crypto",
+        "webcrypto",
+        "secrets"
+      ]
+    },
+    {
+      "glob": "packages/api/src/net/**",
+      "scenarios": [
+        "http",
+        "socket",
+        "websocket",
+        "serve",
+        "updater"
+      ]
+    },
+    {
+      "glob": "packages/api/src/desktop/**",
+      "scenarios": [
+        "desktop",
+        "menu",
+        "context-menu",
+        "tray",
+        "shortcut"
+      ]
+    },
+    {
+      "glob": "packages/api/src/system/**",
+      "scenarios": [
+        "system",
+        "cli",
+        "ai",
         "media"
       ]
     },

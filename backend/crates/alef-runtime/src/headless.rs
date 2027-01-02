@@ -138,6 +138,7 @@ pub fn run_headless(bridge: &mut Bridge, page_log: Option<PageLog>) -> Result<()
         ))
         .preferences(crate::bridge::assets::origin::preferences_for(
             bridge.devtools.as_ref().map(|(port, _, _)| *port),
+            &bridge.entry_url,
         ))
         .protocol_registry(bridge.take_registry()?)
         .event_loop_waker(Box::new(waker.clone()))
