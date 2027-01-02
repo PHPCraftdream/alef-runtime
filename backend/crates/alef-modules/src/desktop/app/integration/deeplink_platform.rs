@@ -302,18 +302,13 @@ mod tests {
             home.join(".local/share")
         );
         assert_eq!(
-            integration::data_home_from(
-                Some(OsString::new()),
-                Some(home.clone().into_os_string())
-            )
-            .unwrap(),
+            integration::data_home_from(Some(OsString::new()), Some(home.clone().into_os_string()))
+                .unwrap(),
             home.join(".local/share")
         );
         assert!(integration::data_home_from(Some(OsString::from("relative")), None).is_err());
         assert!(integration::data_home_from(None, Some(OsString::from("relative"))).is_err());
-        assert!(
-            integration::data_home_from(Some(OsString::new()), Some(OsString::new())).is_err()
-        );
+        assert!(integration::data_home_from(Some(OsString::new()), Some(OsString::new())).is_err());
         assert!(integration::data_home_from(None, None).is_err());
     }
 
@@ -321,12 +316,12 @@ mod tests {
     fn register_scheme_with_removes_the_backup_when_setting_the_default_fails() {
         let scratch = tempfile::tempdir().unwrap();
         let backup = scratch.path().join("previous");
-        let mut defaults = 0;
-        let mut attempt = |fail: bool| {
+        let defaults = std::cell::Cell::new(0);
+        let attempt = |fail: bool| {
             register_scheme_with(
                 || std::fs::write(&backup, "saved").map_err(unavailable),
                 || {
-                    defaults += 1;
+                    defaults.set(defaults.get() + 1);
                     if fail {
                         Err(unavailable("xdg-mime failed"))
                     } else {
@@ -340,9 +335,9 @@ mod tests {
         };
         assert!(attempt(true).is_err());
         assert!(!backup.exists());
-        assert_eq!(defaults, 1);
+        assert_eq!(defaults.get(), 1);
         assert!(attempt(false).is_ok());
-        assert_eq!(defaults, 2);
+        assert_eq!(defaults.get(), 2);
         assert!(backup.exists());
     }
 }

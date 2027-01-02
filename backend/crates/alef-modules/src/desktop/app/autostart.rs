@@ -123,14 +123,8 @@ mod tests {
 
         let backend = MemoryAutostart::default();
         let folder = std::env::current_dir().unwrap();
-        let apply = |operation| {
-            backend.apply(
-                "org.example.bounded",
-                Some(&folder),
-                None,
-                operation,
-            )
-        };
+        let apply =
+            |operation| backend.apply("org.example.bounded", Some(&folder), None, operation);
         assert!(apply(Enable).unwrap());
         for _ in 0..300 {
             assert!(apply(IsEnabled).unwrap());
@@ -144,6 +138,36 @@ mod tests {
         let mut expected = vec![IsEnabled; 252];
         expected.extend([Disable, IsEnabled, Enable, IsEnabled]);
         assert_eq!(backend.calls(), expected);
+    }
+
+    #[test]
+    fn memory_autostart_tracks_installed_and_path_sources_without_a_folder() {
+        use AutostartOperation::{Disable, Enable, IsEnabled};
+
+        let backend = MemoryAutostart::default();
+        let installed = Source::Installed("org.example.app".into());
+        assert!(!backend
+            .apply("org.example.app", None, Some(&installed), IsEnabled)
+            .unwrap());
+        assert!(backend
+            .apply("org.example.app", None, Some(&installed), Enable)
+            .unwrap());
+        assert!(backend
+            .apply("org.example.app", None, Some(&installed), IsEnabled)
+            .unwrap());
+        assert!(!backend
+            .apply("org.example.app", None, Some(&installed), Disable)
+            .unwrap());
+        assert!(!backend
+            .apply("org.example.app", None, Some(&installed), IsEnabled)
+            .unwrap());
+        let path = Source::Path(std::env::current_dir().unwrap());
+        assert!(backend
+            .apply("org.example.path", None, Some(&path), Enable)
+            .unwrap());
+        assert!(backend
+            .apply("org.example.path", None, Some(&path), IsEnabled)
+            .unwrap());
     }
 }
 
@@ -163,7 +187,7 @@ impl AutostartBackend for SystemAutostart {
             .serial
             .lock()
             .map_err(|_| unavailable("autostart lock poisoned"))?;
-        let launch = Launch::resolve_source(id, folder, source)?;
+        let launch = Launch::resolve_for(id, folder, source)?;
         let enable = match operation {
             AutostartOperation::Enable => Some(true),
             AutostartOperation::Disable => Some(false),
@@ -271,7 +295,9 @@ pub(super) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                         ));
                     }
                     // Empty paths exist only in the isolated in-memory stand-in.
-                    if !is_substitute && folder.is_none() && source.is_none() {
+                    // An installed package has no folder of its own; an archive run from a file is not one.
+                    let installed = matches!(source, Some(Source::Installed(_)));
+                    if !is_substitute && folder.is_none() && !installed {
                         return Err(AlefError::new(
                             ErrorCode::NotAvailable,
                             "native registration requires an installed application",
@@ -280,10 +306,10 @@ pub(super) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                     let enabled = tokio::task::spawn_blocking(move || {
                         backend.apply(&id, folder.as_deref(), source.as_ref(), operation)
                     })
-                        .await
-                        .map_err(|e| {
-                            AlefError::new(ErrorCode::Internal, format!("autostart task: {e}"))
-                        })??;
+                    .await
+                    .map_err(|e| {
+                        AlefError::new(ErrorCode::Internal, format!("autostart task: {e}"))
+                    })??;
                     if operation == AutostartOperation::IsEnabled {
                         json(&enabled)
                     } else {

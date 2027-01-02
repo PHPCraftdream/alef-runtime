@@ -491,8 +491,7 @@ fn register_with(
                     let extended = args.extended.unwrap_or(false);
                     let session_id = ctx.session.id();
                     let slot = {
-                        let mut counts =
-                            open_counts.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut counts = open_counts.lock().unwrap_or_else(|e| e.into_inner());
                         let count = counts.entry(session_id).or_insert(0);
                         if *count >= MAX_OPEN_MENUS_PER_SESSION {
                             return Err(AlefError::new(
@@ -643,10 +642,7 @@ mod open_menu_limit_tests {
         registry::{command::Reply, context::CallContext, dispatch::Registry},
         session::{executor::BlockingExecutor, SessionManager, TokenSource},
     };
-    use std::{
-        num::NonZeroUsize,
-        time::Duration,
-    };
+    use std::{num::NonZeroUsize, time::Duration};
 
     fn opener() -> MenuOpener {
         Arc::new(|_, shell, _| {
@@ -662,7 +658,11 @@ mod open_menu_limit_tests {
             _ => panic!("expected JSON response"),
         }
     }
-    async fn open(registry: &Registry, ctx: &CallContext, file: &PathBuf) -> Result<u64, AlefError> {
+    async fn open(
+        registry: &Registry,
+        ctx: &CallContext,
+        file: &PathBuf,
+    ) -> Result<u64, AlefError> {
         registry
             .dispatch("shell.contextMenu", ctx.clone(), json!({"paths": [file]}))
             .await

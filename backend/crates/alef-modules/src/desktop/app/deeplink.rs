@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Deep-link validation, delivery and permission-gated native registration.
 use super::integration::deeplink_platform as platform;
+use super::Source;
 
 use alef_core::{
     registry::dispatch::Registry,
-    security::{authority::Authority, consent::Decision, permissions::Permission},
+    security::{consent::Decision, permissions::Permission},
 };
 use std::{
     fmt::Debug,
@@ -16,13 +17,14 @@ pub trait DeepLinkBackend: Send + Sync + Debug {
     fn apply(
         &self,
         id: &str,
-        folder: &Path,
+        folder: Option<&Path>,
+        source: Option<&Source>,
         schemes: &[String],
         register: bool,
     ) -> Result<(), AlefError>;
 }
 
-/// Recorded registration call: application id, folder, schemes and register flag.
+/// Recorded registration call: application id, folder or source location, schemes and register flag.
 pub type DeepLinkCall = (String, PathBuf, Vec<String>, bool);
 
 #[derive(Debug, Default)]
@@ -39,28 +41,55 @@ impl MemoryDeepLinks {
             .cloned()
             .collect()
     }
-}
-impl DeepLinkBackend for MemoryDeepLinks {
-    fn apply(
+    /// Folder-only helper kept for callers that have no source; the trait method also takes one.
+    pub fn apply(
         &self,
         id: &str,
         folder: &Path,
         schemes: &[String],
         register: bool,
     ) -> Result<(), AlefError> {
+        DeepLinkBackend::apply(self, id, Some(folder), None, schemes, register)
+    }
+}
+impl DeepLinkBackend for MemoryDeepLinks {
+    fn apply(
+        &self,
+        id: &str,
+        folder: Option<&Path>,
+        source: Option<&Source>,
+        schemes: &[String],
+        register: bool,
+    ) -> Result<(), AlefError> {
         super::integration::safe_id(id)?;
-        if !folder.as_os_str().is_empty() {
-            super::integration::path_text(folder)?;
-        }
-        if !folder.as_os_str().is_empty() && !folder.is_absolute() {
-            return Err(invalid());
-        }
+        let location = match folder {
+            Some(folder) if !folder.as_os_str().is_empty() => {
+                super::integration::path_text(folder)?;
+                if !folder.is_absolute() {
+                    return Err(invalid());
+                }
+                folder.to_path_buf()
+            }
+            _ => match source {
+                Some(Source::Installed(target)) => {
+                    super::integration::text(target)?;
+                    PathBuf::from(format!("installed:{target}"))
+                }
+                Some(Source::Path(path)) => {
+                    if !path.as_os_str().is_empty() {
+                        super::integration::path_text(path)?;
+                    }
+                    path.clone()
+                }
+                None => folder.map(Path::to_path_buf).unwrap_or_default(),
+            },
+        };
         validate_schemes(schemes)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.len() == 256 {
             state.pop_front();
         }
-        state.push_back((id.into(), folder.into(), schemes.to_vec(), register));
+        state.push_back((id.into(), location, schemes.to_vec(), register));
         Ok(())
     }
 }
@@ -73,7 +102,8 @@ impl DeepLinkBackend for SystemDeepLinks {
     fn apply(
         &self,
         id: &str,
-        folder: &Path,
+        folder: Option<&Path>,
+        source: Option<&Source>,
         schemes: &[String],
         register: bool,
     ) -> Result<(), AlefError> {
@@ -82,7 +112,7 @@ impl DeepLinkBackend for SystemDeepLinks {
             .serial
             .lock()
             .map_err(|_| super::integration::unavailable("deep-link lock poisoned"))?;
-        let launch = super::integration::Launch::resolve(id, folder)?;
+        let launch = super::integration::Launch::resolve_for(id, folder, source)?;
         platform::apply(&launch, schemes, register)
     }
 }
@@ -97,16 +127,17 @@ pub(super) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
         let substitute = substitute.clone();
         let id = context.app.id.clone();
         let folder = context.paths.app.clone();
-        let installed = context.authority == Authority::Directory;
+        let source = context.source.clone();
         let schemes = context.deep_link_schemes.clone();
         registry
             .command::<serde_json::Value>(command)?
             .handler(move |ctx, args| {
-                let (real, substitute, id, folder, schemes) = (
+                let (real, substitute, id, folder, source, schemes) = (
                     real.clone(),
                     substitute.clone(),
                     id.clone(),
                     folder.clone(),
+                    source.clone(),
                     schemes.clone(),
                 );
                 async move {
@@ -134,7 +165,9 @@ pub(super) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                     if !args.is_null() && !args.as_object().is_some_and(|map| map.is_empty()) {
                         return Err(invalid());
                     }
-                    if !allowed.is_empty() && (!installed || folder.is_none()) {
+                    // An installed package has no folder of its own; an archive run from a file is not one.
+                    let installed = matches!(source, Some(Source::Installed(_)));
+                    if !allowed.is_empty() && folder.is_none() && !installed {
                         return Err(AlefError::new(
                             ErrorCode::NotAvailable,
                             "native registration requires an installed application",
@@ -142,22 +175,22 @@ pub(super) fn register(registry: &mut Registry, context: &ModuleContext) -> Resu
                     }
                     tokio::task::spawn_blocking(move || {
                         if !diverted.is_empty() {
-                            // Empty paths exist only in the isolated in-memory stand-in.
                             substitute.apply(
                                 &id,
-                                folder.as_deref().unwrap_or_else(|| Path::new("")),
+                                folder.as_deref(),
+                                source.as_ref(),
                                 &diverted,
                                 register,
                             )?;
                         }
                         if !allowed.is_empty() {
-                            let folder = folder.as_deref().ok_or_else(|| {
-                                AlefError::new(
-                                    ErrorCode::NotAvailable,
-                                    "native registration requires an installed application",
-                                )
-                            })?;
-                            real.apply(&id, folder, &allowed, register)?;
+                            real.apply(
+                                &id,
+                                folder.as_deref(),
+                                source.as_ref(),
+                                &allowed,
+                                register,
+                            )?;
                         }
                         Ok::<_, AlefError>(())
                     })

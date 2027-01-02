@@ -24,9 +24,8 @@ pub(super) fn data_home_from(
     xdg_data_home: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
 ) -> Result<PathBuf, AlefError> {
-    let from = |value: Option<std::ffi::OsString>| {
-        value.filter(|v| !v.is_empty()).map(PathBuf::from)
-    };
+    let from =
+        |value: Option<std::ffi::OsString>| value.filter(|v| !v.is_empty()).map(PathBuf::from);
     let data = from(xdg_data_home)
         .or_else(|| from(home).map(|home| home.join(".local/share")))
         .ok_or_else(|| unavailable("HOME is not set"))?;
@@ -69,16 +68,30 @@ pub(super) fn path_text(path: &Path) -> Result<&str, AlefError> {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchTarget {
+    Folder(PathBuf),
+    Source(Source),
+}
+
 #[derive(Debug)]
 pub(super) struct Launch {
     pub name: String,
     pub exe: PathBuf,
-    /// The application folder in directory mode; empty for source launches.
-    pub folder: PathBuf,
-    /// The `alef run` target of an installed or path launch; `None` in directory mode.
-    target: Option<String>,
+    /// A directory launch or an installed/path source launch.
+    pub target: LaunchTarget,
 }
 impl Launch {
+    fn current_exe() -> Result<PathBuf, AlefError> {
+        let exe = std::env::current_exe()
+            .map_err(unavailable)?
+            .canonicalize()
+            .map_err(unavailable)?;
+        #[cfg(windows)]
+        let exe = shell_path(&exe)?;
+        path_text(&exe)?;
+        Ok(exe)
+    }
     pub fn resolve(id: &str, folder: &Path) -> Result<Self, AlefError> {
         let name = safe_id(id)?;
         path_text(folder)?;
@@ -89,22 +102,16 @@ impl Launch {
         if !folder.is_dir() {
             return Err(unavailable("application folder is not a directory"));
         }
-        let exe = std::env::current_exe()
-            .map_err(unavailable)?
-            .canonicalize()
-            .map_err(unavailable)?;
         #[cfg(windows)]
-        let (exe, folder) = (shell_path(&exe)?, shell_path(&folder)?);
-        path_text(&exe)?;
+        let folder = shell_path(&folder)?;
         path_text(&folder)?;
         Ok(Self {
             name,
-            exe,
-            folder,
-            target: None,
+            exe: Self::current_exe()?,
+            target: LaunchTarget::Folder(folder),
         })
     }
-    pub fn resolve_source(
+    pub fn resolve_for(
         id: &str,
         folder: Option<&Path>,
         source: Option<&Source>,
@@ -112,34 +119,31 @@ impl Launch {
         if let Some(folder) = folder {
             return Self::resolve(id, folder);
         }
-        let Some(source) = source else {
-            return Err(unavailable(
-                "native registration requires an installed application",
-            ));
-        };
         let name = safe_id(id)?;
-        let exe = std::env::current_exe()
-            .map_err(unavailable)?
-            .canonicalize()
-            .map_err(unavailable)?;
-        #[cfg(windows)]
-        let exe = shell_path(&exe)?;
-        path_text(&exe)?;
-        let target = match source {
-            Source::Installed(id) => text(id)?.to_owned(),
-            Source::Path(path) => {
+        match source {
+            Some(Source::Installed(pkg_id)) => {
+                text(pkg_id)?;
+                Ok(Self {
+                    name,
+                    exe: Self::current_exe()?,
+                    target: LaunchTarget::Source(Source::Installed(pkg_id.clone())),
+                })
+            }
+            Some(Source::Path(path)) => {
                 let path = path.canonicalize().map_err(unavailable)?;
                 #[cfg(windows)]
                 let path = shell_path(&path)?;
-                path_text(&path)?.to_owned()
+                path_text(&path)?;
+                Ok(Self {
+                    name,
+                    exe: Self::current_exe()?,
+                    target: LaunchTarget::Source(Source::Path(path)),
+                })
             }
-        };
-        Ok(Self {
-            name,
-            exe,
-            folder: PathBuf::new(),
-            target: Some(target),
-        })
+            None => Err(unavailable(
+                "native registration requires an installed application",
+            )),
+        }
     }
     #[cfg(windows)]
     pub fn windows_command(&self) -> Result<String, AlefError> {
@@ -152,18 +156,22 @@ impl Launch {
     }
     pub fn arguments(&self) -> Result<Vec<&str>, AlefError> {
         let exe = path_text(&self.exe)?;
-        if let Some(target) = self.target.as_deref() {
-            Ok(vec![exe, "--from-shell", "run", target])
-        } else {
-            Ok(vec![exe, "--app", path_text(&self.folder)?])
+        match &self.target {
+            LaunchTarget::Folder(folder) => Ok(vec![exe, "--app", path_text(folder)?]),
+            LaunchTarget::Source(Source::Installed(id)) => {
+                Ok(vec![exe, "--from-shell", "run", text(id)?])
+            }
+            LaunchTarget::Source(Source::Path(path)) => {
+                Ok(vec![exe, "--from-shell", "run", path_text(path)?])
+            }
         }
     }
     /// The folder or `alef run` target an ownership marker is tied to.
     pub fn location(&self) -> Result<&str, AlefError> {
-        if let Some(target) = self.target.as_deref() {
-            Ok(target)
-        } else {
-            path_text(&self.folder)
+        match &self.target {
+            LaunchTarget::Folder(folder) => path_text(folder),
+            LaunchTarget::Source(Source::Installed(id)) => text(id),
+            LaunchTarget::Source(Source::Path(path)) => path_text(path),
         }
     }
 }
@@ -226,13 +234,10 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let launch = Launch::resolve("test", scratch.path()).unwrap();
         assert_eq!(launch.arguments().unwrap()[1], "--app");
-        #[cfg(not(windows))]
-        assert_eq!(launch.folder, scratch.path().canonicalize().unwrap());
+        let expected = scratch.path().canonicalize().unwrap();
         #[cfg(windows)]
-        assert_eq!(
-            launch.folder,
-            shell_path(&scratch.path().canonicalize().unwrap()).unwrap()
-        );
+        let expected = shell_path(&expected).unwrap();
+        assert_eq!(launch.target, LaunchTarget::Folder(expected));
         assert!(Launch::resolve("test", Path::new("relative")).is_err());
         assert!(Launch::resolve("test", Path::new(".")).is_err());
         assert!(text("bad\0value").is_err());
@@ -240,7 +245,7 @@ mod tests {
     #[test]
     fn source_launch_runs_installed_packages_and_package_paths() {
         let installed = Source::Installed("org.example.app".into());
-        let launch = Launch::resolve_source("org.example.app", None, Some(&installed)).unwrap();
+        let launch = Launch::resolve_for("org.example.app", None, Some(&installed)).unwrap();
         let args = launch.arguments().unwrap();
         assert_eq!(args.len(), 4);
         assert_eq!(args[1], "--from-shell");
@@ -249,7 +254,7 @@ mod tests {
         assert_eq!(launch.location().unwrap(), "org.example.app");
         let scratch = tempfile::tempdir().unwrap();
         let path = Source::Path(scratch.path().to_path_buf());
-        let launch = Launch::resolve_source("org.example.path", None, Some(&path)).unwrap();
+        let launch = Launch::resolve_for("org.example.path", None, Some(&path)).unwrap();
         let args = launch.arguments().unwrap();
         assert_eq!(args[1], "--from-shell");
         assert_eq!(args[2], "run");
@@ -258,14 +263,28 @@ mod tests {
         let expected = shell_path(&expected).unwrap();
         assert_eq!(args[3], path_text(&expected).unwrap());
         let launch =
-            Launch::resolve_source("org.example.dir", Some(scratch.path()), Some(&installed))
-                .unwrap();
+            Launch::resolve_for("org.example.dir", Some(scratch.path()), Some(&installed)).unwrap();
         assert_eq!(launch.arguments().unwrap()[1], "--app");
-        let error = Launch::resolve_source("org.example.none", None, None).unwrap_err();
+        let error = Launch::resolve_for("org.example.none", None, None).unwrap_err();
         assert_eq!(error.code, ErrorCode::NotAvailable);
         assert!(error
             .message
             .contains("native registration requires an installed application"));
+    }
+    #[test]
+    fn resolve_for_installed_source_without_a_folder_uses_from_shell_run() {
+        let source = Source::Installed("org.example.app".into());
+        let launch = Launch::resolve_for("org.example.app", None, Some(&source)).unwrap();
+        let args = launch.arguments().unwrap();
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[1], "--from-shell");
+        assert_eq!(args[2], "run");
+        assert_eq!(args[3], "org.example.app");
+        assert_eq!(launch.location().unwrap(), "org.example.app");
+        assert_eq!(
+            launch.target,
+            LaunchTarget::Source(Source::Installed("org.example.app".into()))
+        );
     }
     #[cfg(windows)]
     #[test]
@@ -312,8 +331,7 @@ mod tests {
         let launch = Launch {
             name: "test".into(),
             exe: PathBuf::from(r"C:\Program Files\Alef\alef.exe"),
-            folder: PathBuf::from(r"C:\app folder\"),
-            target: None,
+            target: LaunchTarget::Folder(PathBuf::from(r"C:\app folder\")),
         };
         let expected: Vec<String> = launch
             .arguments()

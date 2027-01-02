@@ -387,7 +387,7 @@ async fn deliver(endpoint: &Endpoint, hello: &Hello) -> io::Result<()> {
 mod platform {
     use std::{
         fs,
-        io::AsRawFd,
+        os::fd::AsRawFd,
         os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         path::PathBuf,
     };
@@ -533,9 +533,15 @@ mod platform {
         Ok(Box::new(UnixStream::connect(socket(endpoint)).await?))
     }
 
-    /// The socket file of an endpoint whose owner is gone.
+    /// The socket file of an endpoint whose owner is gone: removed under the lock and only while
+    /// nobody answers on it, so that a listener that took its place keeps its own.
     pub(super) fn forget(endpoint: &Endpoint) {
-        let _ = fs::remove_file(socket(endpoint));
+        let Ok(_lock) = lock_endpoint(endpoint) else {
+            return;
+        };
+        if std::os::unix::net::UnixStream::connect(socket(endpoint)).is_err() {
+            let _ = fs::remove_file(socket(endpoint));
+        }
     }
 }
 

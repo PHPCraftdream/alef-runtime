@@ -678,8 +678,11 @@ mod tests {
         let root_path = root.path();
         let custom = root_path.join("Custom");
         fs::create_dir_all(&custom).expect("custom theme");
-        fs::write(custom.join("index.theme"), "[Icon Theme]\nInherits=Parent\n")
-            .expect("index");
+        fs::write(
+            custom.join("index.theme"),
+            "[Icon Theme]\nInherits=Parent\n",
+        )
+        .expect("index");
         let fixtures = [
             custom.join("32x32").join("mimetypes").join("exact.png"),
             custom.join("64x64").join("mimetypes").join("larger.png"),
@@ -706,9 +709,7 @@ mod tests {
             roots: vec![root_path.to_path_buf()],
             preferred: Some("Custom".into()),
         });
-        let resolve = |name: &str, requested: u32| {
-            index.resolve(&[name.to_owned()], requested)
-        };
+        let resolve = |name: &str, requested: u32| index.resolve(&[name.to_owned()], requested);
         assert_eq!(
             resolve("exact", 32),
             Some(custom.join("32x32").join("mimetypes").join("exact.png"))
@@ -727,12 +728,7 @@ mod tests {
         );
         assert_eq!(
             resolve("vector", 32),
-            Some(
-                custom
-                    .join("scalable")
-                    .join("mimetypes")
-                    .join("vector.svg")
-            )
+            Some(custom.join("scalable").join("mimetypes").join("vector.svg"))
         );
         assert_eq!(
             resolve("inherited", 24),
@@ -765,6 +761,47 @@ mod tests {
         });
         fs::remove_file(&icon).expect("remove icon");
         assert_eq!(index.resolve(&["cached".to_owned()], 32), Some(icon));
+    }
+
+    #[test]
+    fn theme_index_resolves_in_memory_after_files_change_and_reuses_cache() {
+        let root = tempfile::tempdir().expect("theme root");
+        let root_path = root.path();
+        let custom = root_path.join("Custom");
+        let exact = custom.join("32x32").join("mimetypes").join("app-x.png");
+        let inherited = root_path
+            .join("Parent")
+            .join("48x48")
+            .join("mimetypes")
+            .join("app-y.png");
+        let scalable = custom.join("scalable").join("apps").join("app-z.svg");
+        let loose = root_path.join("loose.png");
+        for fixture in [&exact, &inherited, &scalable, &loose] {
+            fs::create_dir_all(fixture.parent().expect("fixture parent"))
+                .expect("fixture directory");
+            fs::write(fixture, b"fixture").expect("fixture");
+        }
+        fs::write(
+            custom.join("index.theme"),
+            "[Icon Theme]\nInherits=Parent\n",
+        )
+        .expect("index");
+        let index = ThemeIndex::build(&ThemeConfig {
+            roots: vec![root_path.to_path_buf()],
+            preferred: Some("Custom".into()),
+        });
+        assert_eq!(
+            index.resolve(&["app-x".to_owned()], 32),
+            Some(exact.clone())
+        );
+        assert_eq!(index.resolve(&["app-y".to_owned()], 32), Some(inherited));
+        assert_eq!(index.resolve(&["app-z".to_owned()], 32), Some(scalable));
+        assert_eq!(index.resolve(&["loose".to_owned()], 32), Some(loose));
+        assert_eq!(index.resolve(&["missing".to_owned()], 32), None);
+        fs::remove_file(&exact).expect("remove exact icon");
+        assert_eq!(index.resolve(&["app-x".to_owned()], 32), Some(exact));
+        let backend = LinuxBackend::new();
+        assert!(std::ptr::eq(backend.theme_index(), backend.theme_index()));
     }
 
     #[test]

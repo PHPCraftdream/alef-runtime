@@ -163,7 +163,15 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("program.bat");
         std::fs::write(&path, b"test").unwrap();
-        for verb in ["properties", "copy", "cut", "delete", "link", "Properties", "COPY"] {
+        for verb in [
+            "properties",
+            "copy",
+            "cut",
+            "delete",
+            "link",
+            "Properties",
+            "COPY",
+        ] {
             assert!(
                 verb_refused(verb, &[path.clone()], false).is_ok(),
                 "{verb:?} should be allowed"

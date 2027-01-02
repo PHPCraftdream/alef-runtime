@@ -537,7 +537,7 @@ fn pump(
         while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
             // SAFETY: the message is written by PeekMessageW and dispatched on the same STA.
             unsafe {
-                TranslateMessage(&message);
+                let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
         }

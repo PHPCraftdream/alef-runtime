@@ -247,11 +247,7 @@ fn icon_for(target: &IconTarget, requested: u32) -> Result<IconImage, AlefError>
             } else {
                 0
             };
-            let wide: Vec<u16> = path_ref
-                .as_os_str()
-                .encode_wide()
-                .chain(Some(0))
-                .collect();
+            let wide: Vec<u16> = path_ref.as_os_str().encode_wide().chain(Some(0)).collect();
             if requested > LARGE {
                 if use_attrs {
                     return image_list_file_icon(&wide, attrs, requested);
@@ -451,7 +447,12 @@ fn file_icon(
 ) -> Result<IconHandle, AlefError> {
     // SAFETY: zero is a valid initial representation for this plain C output structure.
     let mut info: SHFILEINFOW = unsafe { mem::zeroed() };
-    let flags = file_icon_flags(size) | if use_attrs { SHGFI_USEFILEATTRIBUTES } else { 0 };
+    let flags = file_icon_flags(size)
+        | if use_attrs {
+            SHGFI_USEFILEATTRIBUTES
+        } else {
+            0
+        };
     // SAFETY: path is NUL-terminated UTF-16 and info correctly sized; use_attrs paths use USEFILEATTRIBUTES.
     let result = unsafe {
         SHGetFileInfoW(

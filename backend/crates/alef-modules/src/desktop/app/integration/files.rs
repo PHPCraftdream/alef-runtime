@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn installed_package_entry_and_plist_run_the_source() {
         let installed = crate::desktop::app::Source::Installed("org.example.app".into());
-        let launch = Launch::resolve_source("org.example.app", None, Some(&installed)).unwrap();
+        let launch = Launch::resolve_for("org.example.app", None, Some(&installed)).unwrap();
         let entry = desktop(&launch).unwrap();
         assert!(entry.contains("\"--from-shell\" \"run\" \"org.example.app\""));
         let entry = plist(&launch).unwrap();

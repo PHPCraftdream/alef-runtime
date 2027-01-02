@@ -746,3 +746,104 @@ async fn denied_and_substituted_file_types_never_reach_the_system() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::PermissionDenied);
 }
+
+async fn registration_fixture(source: Option<alef_modules::Source>) -> Fixture {
+    use alef_core::{
+        registry::dispatch::Registry,
+        security::consent::{Consent, Decision, Right},
+    };
+    let text = MANIFEST
+        .replace('\r', "")
+        .replace("env: [", "autostart: true\n        env: [");
+    let text = format!("{text}\ndeepLinks: [\n    :: sample\n    :: other\n]\n");
+    let mut consent = Consent::undecided();
+    consent.set(Right::plain("app.autostart"), Decision::Allow);
+    consent.set(Right::scoped("app.deepLinks", "sample"), Decision::Allow);
+    consent.set(Right::scoped("app.deepLinks", "other"), Decision::Allow);
+    let mut fixture = Fixture::new(Some(&text), &[]).await.with_consent(consent);
+    fixture.context.paths.app = None;
+    fixture.context.source = source;
+    fixture.registry = Registry::default();
+    alef_modules::register_all(
+        &mut fixture.registry,
+        fixture.host.clone(),
+        &fixture.context,
+    )
+    .unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn installed_source_enables_autostart_and_deep_links_without_an_app_folder() {
+    use alef_modules::AutostartOperation::{Disable, Enable, IsEnabled};
+    let fixture = registration_fixture(Some(alef_modules::Source::Installed(
+        "org.example.app".into(),
+    )))
+    .await;
+    assert_eq!(
+        fixture
+            .call("app.autostart.enable", Value::Null)
+            .await
+            .unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        fixture
+            .call("app.autostart.isEnabled", Value::Null)
+            .await
+            .unwrap(),
+        json!(true)
+    );
+    fixture
+        .call("app.autostart.disable", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .call("app.autostart.isEnabled", Value::Null)
+            .await
+            .unwrap(),
+        json!(false)
+    );
+    assert_eq!(
+        fixture.autostart.calls(),
+        [Enable, IsEnabled, Disable, IsEnabled]
+    );
+    fixture
+        .call("app.registerDeepLinks", Value::Null)
+        .await
+        .unwrap();
+    fixture
+        .call("app.unregisterDeepLinks", Value::Null)
+        .await
+        .unwrap();
+    let calls = fixture.deep_links.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].2, vec!["sample".to_owned(), "other".to_owned()]);
+    assert!(calls[0].3);
+    assert!(!calls[1].3);
+}
+
+#[tokio::test]
+async fn missing_app_folder_and_source_refuse_native_registration() {
+    let fixture = registration_fixture(None).await;
+    for command in [
+        "app.autostart.enable",
+        "app.autostart.isEnabled",
+        "app.autostart.disable",
+        "app.registerDeepLinks",
+        "app.unregisterDeepLinks",
+    ] {
+        let error = fixture.call(command, Value::Null).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotAvailable, "{command}");
+        assert!(
+            error
+                .message
+                .contains("native registration requires an installed application"),
+            "{command}: {}",
+            error.message
+        );
+    }
+    assert!(fixture.autostart.calls().is_empty());
+    assert!(fixture.deep_links.calls().is_empty());
+}

@@ -413,11 +413,7 @@ mod tests {
             deep_link_command(&launch).unwrap(),
             format!("{} \"--\" \"%1\"", launch.windows_command().unwrap())
         );
-        let marker = format!(
-            "{}|{}",
-            launch.name,
-            super::super::path_text(&launch.folder).unwrap()
-        );
+        let marker = format!("{}|{}", launch.name, launch.location().unwrap());
         assert!(owned_marker(Some(encoded(&marker)), &marker));
         assert!(!owned_marker(None, &marker));
         assert!(!owned_marker(Some(encoded("foreign")), &marker));
@@ -500,11 +496,7 @@ mod tests {
     fn a_scheme_is_registered_and_removed_with_its_whole_skeleton() {
         let scratch = tempfile::tempdir().unwrap();
         let (launch, scheme, _cleanup, path, command_path) = registered(&scratch);
-        let marker = format!(
-            "{}|{}",
-            launch.name,
-            super::super::path_text(&launch.folder).unwrap()
-        );
+        let marker = format!("{}|{}", launch.name, launch.location().unwrap());
         let command = deep_link_command(&launch).unwrap();
         for _ in 0..2 {
             deep_links(&launch, std::slice::from_ref(&scheme), true).unwrap();

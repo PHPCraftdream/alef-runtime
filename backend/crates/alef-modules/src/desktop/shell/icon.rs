@@ -2,13 +2,13 @@
 //! `shell.fileIcon`: icon lookup with filesystem, encoding and OS work off async runtime threads.
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+#[cfg(any(windows, test))]
+use std::path::Path;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
-#[cfg(any(windows, test))]
-use std::path::Path;
 
 use alef_core::{
     registry::{command::Reply, context::CallContext, dispatch::Registry},
@@ -192,13 +192,7 @@ pub fn mime_to_extension(mime: &str) -> Option<&'static str> {
 
 #[cfg(any(windows, test))]
 pub(crate) fn path_needs_type_only_icon(path: &Path) -> bool {
-    const SHORTCUT_EXTENSIONS: &[&str] = &[
-        "lnk",
-        "url",
-        "scf",
-        "library-ms",
-        "searchconnector-ms",
-    ];
+    const SHORTCUT_EXTENSIONS: &[&str] = &["lnk", "url", "scf", "library-ms", "searchconnector-ms"];
     if let Some(ext) = path.extension() {
         let ext = ext.to_string_lossy().to_ascii_lowercase();
         if SHORTCUT_EXTENSIONS.contains(&ext.as_str()) {
