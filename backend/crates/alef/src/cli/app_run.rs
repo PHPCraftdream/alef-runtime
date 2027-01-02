@@ -418,10 +418,17 @@ pub(crate) async fn prepare_app(run: Run) -> Result<Result<PreparedApp, u8>, Fai
     let window_state = vars.app_data.join("window-state.ktav");
     // Servo profile root, before `vars` moves into the module context.
     let servo_profile = vars.app_data.join("servo");
-    // The shared lock beside the data folder tells `apps import` that an instance runs.
-    if let Ok(lock) = alef_launch::apps::data::hold_running(&vars.app_data) {
-        let _ = RUN_LOCK.set(lock);
-    }
+    // The shared lock beside the data folder tells `apps import` and `apps export` that an
+    // instance runs. Retry briefly if an import/export holds the exclusive lock; refuse to start
+    // unlocked so a concurrent or subsequent import cannot miss this instance.
+    let lock = alef_launch::apps::data::hold_running_wait(&vars.app_data)
+        .await
+        .map_err(|error| {
+            Failure::Runtime(format!(
+                "cannot lock the data folder (an import or export may be in progress): {error}"
+            ))
+        })?;
+    let _ = RUN_LOCK.set(lock);
     // Directory apps derive the origin label from the manifest id; packages from the
     // launcher-verified authority token. The label feeds both the entry URL and the
     // CSP-scoped origin, so a bad id must exit like any other manifest failure.

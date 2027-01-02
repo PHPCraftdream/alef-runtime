@@ -5,9 +5,10 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import { prepareSite, scratch, startApp, verdictOf } from '../lib.mjs';
+import { createKey, pack } from '../../../packages/tools/src/index.mjs';
 
 const CONSENT_CHECKS = [
   'consent-an-environment-variable-is-real-a-stand-in-or-denied',
@@ -528,7 +529,8 @@ export function appsDataScenarios({ exe, verbose }) {
       const data = join(appHome, 'data', DATA_ID); // mirror of application_base_dirs: <ALEF_APP_HOME>/data/<id>
       const first = join(home, 'first.zip');
       const ui = join(home, 'ui.zip');
-      const environment = { ALEF_HOME: home, ALEF_APP_HOME: appHome };
+      // Installing registers an application with the system: a folder of this run takes the shortcut.
+      const environment = { ALEF_HOME: home, ALEF_APP_HOME: appHome, ALEF_APPLICATIONS_DIR: join(directory, 'applications') };
       const cli = args => {
         const result = spawnSync(exe, args, { encoding: 'utf8', timeout: 60000, env: { ...process.env, ALEF_E2E: '0', ...environment } });
         return { code: result.status, out: result.stdout ?? '', err: result.stderr ?? '' };
@@ -563,6 +565,7 @@ ${mode === 'hold' ? "await report('appsdata-holding');\n" : `await api.store.set
         return running;
       };
       let holding;
+      let pkgHolding;
       try {
         const seeded = cli(['permissions', 'set', site, 'clipboard.read', 'allow']);
         if (seeded.code !== 0) problems.push(`seed clipboard.read: ${seeded.err}`);
@@ -655,8 +658,112 @@ ${mode === 'hold' ? "await report('appsdata-holding');\n" : `await api.store.set
           // import that the window confirmed left them in place.
           expect('the windowed import left the exported data in place', dataHash(data) === beforeUi, dataHash(data));
         } catch (error) { problems.push(`manager window: ${error.message}`); }
+
+        // Packaged (.alef) application: data lives under `<appHome>/data/alef-packages/<token>`,
+        // not `<appHome>/data/<id>`. Export, import, round-trip visibility and running lock must
+        // all use that authority-scoped folder.
+        const pkgId = 'org.alef.e2e.packaged.data';
+        const keyHome = join(directory, 'keys');
+        const pkgFile = join(home, 'pkg-data.alef');
+        const pkgZip = join(home, 'pkg-first.zip');
+        const pkgZip2 = join(home, 'pkg-running.zip');
+        const pkgSite = prepareSite('apps-pkg-data', DATA_APP);
+        const pkgManifest = readFileSync(join(pkgSite, 'alef.ktav'), 'utf8')
+          .replace(DATA_ID, pkgId)
+          .replace('read: false', 'read: true');
+        writeFileSync(join(pkgSite, 'alef.ktav'), pkgManifest);
+        const pkgPage = `import { api, report } from './harness.js';
+await report('pkgdata-appdata=' + await api.path.appData());
+const mode = (await api.app.args()).parsed.step;
+if (mode === 'write') {
+  await api.store.set('pkg-data', 'v1');
+  await report('pkgdata-written');
+  await api.app.quit(0);
+} else if (mode === 'verify') {
+  const value = await api.store.get('pkg-data');
+  await report('pkgdata-got=' + JSON.stringify(value));
+  await api.app.quit(value === 'v1' ? 0 : 1);
+} else {
+  await report('pkgdata-holding');
+}
+`;
+        writeFileSync(join(pkgSite, 'dist', 'page.js'), pkgPage);
+        const key = await createKey('apps-data', { home: keyHome });
+        const packed = await pack(pkgSite, { home: keyHome, key: 'apps-data', out: pkgFile });
+        const installed = cli(['install', pkgFile, '--trust-key', packed.fingerprint]);
+        expect('signed package installs', installed.code === 0,
+          `${installed.code}: ${installed.out}${installed.err}`);
+
+        const pkgEnv = { ...process.env, ALEF_E2E: '1', ALEF_E2E_CONSENT: '*=allow', ...environment };
+        // The installed archive is what runs: the step of a run travels in its arguments.
+        const pkgStep = step => ['run', pkgId, '--', `--step=${step}`];
+        const firstPkgRun = startApp({ exe, args: pkgStep('write'), verbose, env: pkgEnv });
+        let pkgData;
+        try {
+          await firstPkgRun.waitFor(line => line.includes('pkgdata-written'), 120000, 'packaged write',
+            { survivesExit: true });
+          const firstExit = await firstPkgRun.waitForExit(30000);
+          if (firstExit?.code !== 0) {
+            problems.push(`packaged write ended with ${firstExit?.code ?? 'no exit'}`);
+          }
+          const appdataLine = firstPkgRun.lines.find(line => line.includes('ALEF_E2E pkgdata-appdata='));
+          pkgData = appdataLine
+            ?.slice(appdataLine.indexOf('pkgdata-appdata=') + 'pkgdata-appdata='.length).trim();
+        } catch (error) { problems.push(`packaged write run: ${error.message}`); }
+        expect('packaged app data lives under alef-packages/<token>',
+          typeof pkgData === 'string'
+            && pkgData.startsWith(join(appHome, 'data', 'alef-packages'))
+            && basename(pkgData) !== pkgId,
+          String(pkgData));
+        expect('legacy <id> folder was not created', !existsSync(join(appHome, 'data', pkgId)), pkgId);
+
+        if (pkgData) {
+          writeFileSync(join(pkgData, 'note.txt'), 'packaged note');
+          const pkgExported = cli(['apps', 'export', pkgId, pkgZip]);
+          expect('packaged export succeeds',
+            pkgExported.code === 0 && /Exported \d+ files/.test(pkgExported.out),
+            `${pkgExported.code}: ${pkgExported.out}${pkgExported.err}`);
+          expect('packaged export archive exists', existsSync(pkgZip) && statSync(pkgZip).size > 0, pkgZip);
+
+          writeFileSync(join(pkgData, 'extra.txt'), 'after export');
+          writeFileSync(join(pkgData, 'note.txt'), 'changed');
+          const pkgImported = cli(['apps', 'import', pkgId, pkgZip, '--confirm-red']);
+          expect('packaged import succeeds',
+            pkgImported.code === 0 && pkgImported.out.includes('Imported'),
+            `${pkgImported.code}: ${pkgImported.out}${pkgImported.err}`);
+          expect('packaged import kept backup and restored files',
+            existsSync(`${pkgData}.before-import`)
+              && !existsSync(join(pkgData, 'extra.txt'))
+              && readFileSync(join(pkgData, 'note.txt'), 'utf8') === 'packaged note',
+            pkgData);
+          expect('packaged import did not touch legacy <id> folder',
+            !existsSync(join(appHome, 'data', pkgId)), pkgId);
+
+          const verifyPkgRun = startApp({ exe, args: pkgStep('verify'), verbose, env: pkgEnv });
+          try {
+            const verifyExit = await verifyPkgRun.waitForExit(120000);
+            const got = verifyPkgRun.lines.find(line => line.includes('ALEF_E2E pkgdata-got='));
+            expect('packaged app sees imported data on next run',
+              verifyExit?.code === 0 && got?.includes('pkgdata-got="v1"'),
+              `exit ${verifyExit?.code}: ${got ?? 'no report'}`);
+          } catch (error) { problems.push(`packaged verify run: ${error.message}`); }
+
+          pkgHolding = startApp({ exe, args: pkgStep('hold'), verbose, env: pkgEnv });
+          await pkgHolding.waitFor(line => line.includes('pkgdata-holding'), 120000, 'packaged hold');
+          const pkgExportBusy = cli(['apps', 'export', pkgId, pkgZip2]);
+          expect('packaged export refuses while running',
+            pkgExportBusy.code !== 0 && /running/.test(`${pkgExportBusy.out}${pkgExportBusy.err}`),
+            `${pkgExportBusy.code}: ${pkgExportBusy.out}${pkgExportBusy.err}`);
+          const pkgImportBusy = cli(['apps', 'import', pkgId, pkgZip, '--confirm-red']);
+          expect('packaged import refuses while running',
+            pkgImportBusy.code !== 0 && /running/.test(`${pkgImportBusy.out}${pkgImportBusy.err}`),
+            `${pkgImportBusy.code}: ${pkgImportBusy.out}${pkgImportBusy.err}`);
+          pkgHolding.stop();
+          await pkgHolding.waitForExit(30000);
+          pkgHolding = undefined;
+        }
       } catch (error) { problems.push(error.message); }
-      finally { holding?.stop(); rmSync(directory, { recursive: true, force: true }); }
+      finally { holding?.stop(); pkgHolding?.stop(); rmSync(directory, { recursive: true, force: true }); }
       return { problems, lines: [] };
     },
   };
