@@ -447,3 +447,86 @@ test('the_workflow_takes_its_matrix_from_the_plan_and_has_no_include_of_its_own'
   assert.ok(yaml.includes('matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}'));
   assert.doesNotMatch(yaml, /^\s+include:\s*$/m);
 });
+
+test('a_js_only_change_skips_rust_tests_and_runs_core_and_the_module_scenarios', () => {
+  const p = plan(['packages/api/src/core/stream.ts']);
+  assert.equal(p.full, false);
+  assert.deepEqual(p.crates, []);
+  assert.equal(p.crates_all, false);
+  assert.equal(p.e2e, 'core');
+  assert.deepEqual(p.os, data.runners_all);
+  const data_ = plan(['packages/api/src/data/sqlite.ts']);
+  assert.deepEqual(data_.crates, []);
+  assert.equal(data_.e2e, 'core,crypto,fs,log,secrets,sqlite,store,webcrypto');
+});
+
+test('api_module_directories_select_the_e2e_scenarios_of_their_module', () => {
+  const e2e = file => e2eFor([file], data.e2e_rules, data.e2e_smoke, false, false).split(',');
+  for (const scenario of ['core', 'desktop', 'context-menu']) assert.ok(e2e('packages/api/src/desktop/shell.ts').includes(scenario), scenario);
+  for (const scenario of ['core', 'http', 'socket', 'websocket', 'serve', 'updater']) assert.ok(e2e('packages/api/src/net/http.ts').includes(scenario), scenario);
+  for (const scenario of ['core', 'system', 'cli', 'ai', 'media']) assert.ok(e2e('packages/api/src/system/cli.ts').includes(scenario), scenario);
+  // A module file whose scenarios do not live under the name of its directory.
+  for (const scenario of ['core', 'window']) assert.ok(e2e('packages/api/src/desktop/window.ts').includes(scenario), scenario);
+  for (const scenario of ['app', 'quit', 'relaunch', 'instance', 'deeplink']) assert.ok(e2e('packages/api/src/desktop/app.ts').includes(scenario), scenario);
+  assert.ok(e2e('packages/api/src/system/clipboard.ts').includes('desktop'));
+});
+
+test('a_change_outside_rust_and_tests_runs_no_crate_tests_while_a_rust_path_no_crate_owns_still_runs_all', () => {
+  const scripts = plan(['scripts/quality/mutate.mjs']);
+  assert.equal(scripts.full, false);
+  assert.deepEqual(scripts.crates, []);
+  assert.equal(scripts.crates_all, false);
+  assert.equal(scripts.e2e, 'none');
+  for (const file of ['backend/patches/winit/src/lib.rs', 'backend/src/main.rs']) {
+    const p = plan([file]);
+    assert.equal(p.crates, 'all', file);
+    assert.equal(p.crates_all, true, file);
+  }
+  const rustCrate = plan(['backend/crates/alef-package/src/lib.rs']);
+  assert.deepEqual(rustCrate.crates, ['alef', 'alef-package', 'alef-runtime']);
+  assert.equal(rustCrate.crates_all, false);
+});
+
+function runBlocks(yaml) {
+  const blocks = [];
+  let current = null;
+  for (const line of yaml.split('\n')) {
+    const stripped = line.trimStart();
+    const indent = line.length - stripped.length;
+    if (current && (stripped === '' || indent > current.indent)) {
+      if (stripped !== '') current.lines.push(stripped);
+      continue;
+    }
+    if (current) {
+      blocks.push(current.lines.join('\n'));
+      current = null;
+    }
+    const block = stripped.match(/^(?:-\s+)?run:\s*([|>][-+]?\s*)?(.*)$/);
+    if (!block) continue;
+    if (block[1]) current = { indent, lines: [] };
+    else blocks.push(block[2]);
+  }
+  if (current) blocks.push(current.lines.join('\n'));
+  return blocks;
+}
+
+test('workflows_pass_every_expression_to_run_steps_through_env_not_shell_text', () => {
+  for (const file of ['.github/workflows/ci.yml', '.github/workflows/mutation.yml']) {
+    const yaml = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
+    const blocks = runBlocks(yaml);
+    assert.ok(blocks.length > 0, file);
+    for (const block of blocks) {
+      assert.doesNotMatch(block, /\$\{\{/, `${file}: ${block.slice(0, 120)}`);
+    }
+  }
+});
+
+test('ci_and_mutation_workflows_raise_cargo_jobs_but_not_above_a_moderate_bound', () => {
+  for (const file of ['.github/workflows/ci.yml', '.github/workflows/mutation.yml']) {
+    const yaml = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
+    const match = yaml.match(/^\s+ALEF_CARGO_JOBS:\s*["']?(\d+)["']?\s*$/m);
+    assert.ok(match, `${file} sets ALEF_CARGO_JOBS`);
+    const jobs = Number(match[1]);
+    assert.ok(jobs >= 2 && jobs <= 4, `${file}: ALEF_CARGO_JOBS=${jobs}`);
+  }
+});
