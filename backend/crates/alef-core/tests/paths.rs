@@ -186,7 +186,11 @@ struct Tree {
 
 /// `allowed/{real/secret.txt}`, `outside/secret.txt`, `secret/`, `allowed-evil/`.
 fn tree() -> Tree {
-    let guard = sandbox();
+    tree_in(sandbox())
+}
+
+/// [`tree`] inside the given folder.
+fn tree_in(guard: tempfile::TempDir) -> Tree {
     let root = plain(fs::canonicalize(guard.path()).expect("canonical root"));
     for dir in ["allowed/real", "outside", "secret", "allowed-evil"] {
         fs::create_dir_all(root.join(dir)).expect("dir");
@@ -470,6 +474,12 @@ fn windows_aliases_streams_and_devices_are_denied() {
         "file.txt:stream",
         "nul",
         "NUL.txt",
+        "COM\u{00b9}",
+        "COM\u{00b2}",
+        "LPT\u{00b3}",
+        "CONIN$",
+        "CONOUT$",
+        "NUL .txt",
         "com1",
         "...",
         "a?b",
@@ -605,4 +615,215 @@ fn grants_reject_unusable_paths_and_do_not_follow_links_out() {
             &grants
         )
         .is_err());
+}
+
+#[test]
+fn manifest_rejects_verbatim_and_device_prefixes() {
+    let t = tree();
+    for bad in [
+        r"\\?\C:\**",
+        r"\\?\foo\bar\**",
+        r"\\?\UNC\server\share\**",
+        r"\\.\pipe\**",
+    ] {
+        let mut policy = closed();
+        policy.fs.read = vec![bad.to_owned()];
+        assert_eq!(
+            PermissionSet::from_manifest(&policy, &vars(&t.root))
+                .unwrap_err()
+                .code,
+            ErrorCode::ManifestInvalid,
+            "read {bad:?}"
+        );
+        let mut policy = closed();
+        policy.fs.write = vec![bad.to_owned()];
+        assert_eq!(
+            PermissionSet::from_manifest(&policy, &vars(&t.root))
+                .unwrap_err()
+                .code,
+            ErrorCode::ManifestInvalid,
+            "write {bad:?}"
+        );
+    }
+    // Control: a plain drive scope still parses.
+    let mut policy = closed();
+    policy.fs.read = vec![if cfg!(windows) {
+        r"C:\alef-nowhere\**".to_owned()
+    } else {
+        "/alef-nowhere/**".to_owned()
+    }];
+    assert!(PermissionSet::from_manifest(&policy, &vars(&t.root)).is_ok());
+}
+
+#[cfg(windows)]
+#[test]
+fn verbatim_target_paths_are_denied_even_with_all_disks() {
+    let t = tree();
+    let mut policy = closed();
+    policy.fs.read = vec!["$DISKS/**".to_owned()];
+    policy.fs.write = vec!["$DISKS/**".to_owned()];
+    let set = PermissionSet::from_manifest(&policy, &vars(&t.root)).expect("disks");
+    for target in [
+        r"\\?\foo\bar.txt",
+        r"\\?\pipe\alef-test",
+        r"\\.\pipe\alef-test",
+    ] {
+        for permission in [Permission::FsRead, Permission::FsWrite] {
+            assert_eq!(
+                set.check(permission, Some(target), &Grants::new())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::PermissionDenied,
+                "{permission:?} {target:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scope_that_resolves_to_root_or_home_without_saying_so_is_rejected() {
+    let t = tree();
+    let alias = t.root.join("documents/home-link");
+    fs::create_dir_all(t.root.join("documents")).expect("documents dir");
+    fs::create_dir_all(t.root.join("home")).expect("home dir");
+    if exercised(link_dir(&t.root.join("home"), &alias), "home link") {
+        let mut policy = closed();
+        policy.fs.read = vec![format!("{}/**", alias.display())];
+        assert_eq!(
+            PermissionSet::from_manifest(&policy, &vars(&t.root))
+                .unwrap_err()
+                .code,
+            ErrorCode::ManifestInvalid,
+            "symlink to $HOME must be rejected"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if Path::new("/proc/self/root").exists() {
+        let mut policy = closed();
+        policy.fs.read = vec!["/proc/self/root/**".to_owned()];
+        assert_eq!(
+            PermissionSet::from_manifest(&policy, &vars(&t.root))
+                .unwrap_err()
+                .code,
+            ErrorCode::ManifestInvalid,
+            "/proc/self/root/** must be rejected"
+        );
+    }
+    // Control: explicit $HOME/** stays valid and is flagged risky; a subfolder stays valid.
+    let mut explicit_home = closed();
+    explicit_home.fs.read = vec!["$HOME/**".to_owned()];
+    assert!(PermissionSet::from_manifest(&explicit_home, &vars(&t.root)).is_ok());
+    let mut subfolder = closed();
+    subfolder.fs.read = vec!["$HOME/notes/**".to_owned()];
+    assert!(PermissionSet::from_manifest(&subfolder, &vars(&t.root)).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_protected_folder_that_cannot_be_resolved_yet_is_protected_as_written() {
+    let t = tree();
+    let allowed = t.root.join("allowed");
+    let folder = allowed.join("later-protected");
+    // A dangling link cannot be resolved when the folder is registered.
+    std::os::unix::fs::symlink(t.root.join("nowhere"), &folder).expect("link");
+    let set =
+        scopes(&t.root, &["{root}/allowed/**"], &["{root}/allowed/**"]).with_protected(&folder);
+    fs::remove_file(&folder).expect("unlink");
+    fs::create_dir(&folder).expect("folder");
+    assert!(!read(&set, &folder.join("secret.txt")));
+    assert!(read(&set, &allowed.join("real/secret.txt")));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_short_name_for_dot_rush_or_denied_folder_is_denied_for_entry_ops() {
+    use alef_core::security::permissions::Reach;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetShortPathNameW(long: *const u16, short: *mut u16, length: u32) -> u32;
+    }
+    let short_name = |path: &Path| -> Option<String> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = [0u16; 32768];
+        // SAFETY: NUL-terminated input and writable output buffer with supplied length.
+        let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
+            as usize;
+        if len == 0 || len >= buf.len() {
+            return None;
+        }
+        let full = String::from_utf16(&buf[..len]).ok()?;
+        let name = full.rsplit('\\').next()?;
+        (name != path.file_name()?.to_str()?).then(|| name.to_owned())
+    };
+
+    // The build folder may lie on a volume without 8.3 names; the system one keeps them.
+    let t = tree_in(tempfile::tempdir().expect("system temp"));
+    let allowed = t.root.join("allowed");
+    let dot_rush = allowed.join(".rush");
+    let denied = allowed.join("private-denied-folder");
+    fs::create_dir_all(&dot_rush).expect(".rush dir");
+    fs::write(dot_rush.join("rush.db"), b"secret").expect("rush.db");
+    fs::create_dir_all(&denied).expect("denied dir");
+    fs::write(allowed.join("plain-folder"), b"ok").expect("plain");
+
+    let short_rush = short_name(&dot_rush);
+    let short_denied = short_name(&denied);
+    if short_rush.is_none() || short_denied.is_none() {
+        // Volume has 8.3 names disabled: cannot exercise OS short aliases here.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "8.3 short names must be available on the CI volume"
+        );
+        return;
+    }
+    let short_rush = short_rush.expect("short .rush");
+    let short_denied = short_denied.expect("short denied");
+
+    let allowed_pattern = format!("{}/allowed/**", t.root.display());
+    let denied_pattern = format!("{}/allowed/private-denied-folder/**", t.root.display());
+    let mut policy = closed();
+    policy.fs.read = vec![allowed_pattern.clone(), denied_pattern.clone()];
+    policy.fs.write = vec![allowed_pattern, denied_pattern.clone()];
+    let mut consent = alef_core::security::consent::Consent::allow_all();
+    consent.set(
+        alef_core::security::consent::Right::scoped("fs.read", &denied_pattern),
+        alef_core::security::consent::Decision::Deny,
+    );
+    consent.set(
+        alef_core::security::consent::Right::scoped("fs.write", &denied_pattern),
+        alef_core::security::consent::Decision::Deny,
+    );
+    let set = PermissionSet::from_manifest(&policy, &vars(&t.root))
+        .expect("set")
+        .with_consent(consent);
+    let grants = Grants::new();
+
+    for permission in [Permission::FsRead, Permission::FsWrite] {
+        let rush_target = allowed.join(&short_rush);
+        assert_eq!(
+            set.authorize_at(permission, rush_target.to_str(), &grants, Reach::Entry)
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied,
+            "short name {short_rush} for .rush must be denied"
+        );
+        let denied_target = allowed.join(&short_denied);
+        assert_eq!(
+            set.authorize_at(permission, denied_target.to_str(), &grants, Reach::Entry)
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied,
+            "short name {short_denied} for denied folder must be denied"
+        );
+    }
+    // Control: an ordinary entry in the same folder stays allowed.
+    assert!(set
+        .authorize_at(
+            Permission::FsWrite,
+            allowed.join("plain-folder").to_str(),
+            &grants,
+            Reach::Entry,
+        )
+        .is_ok());
 }

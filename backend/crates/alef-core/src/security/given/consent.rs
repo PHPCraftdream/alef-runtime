@@ -2,7 +2,7 @@
 //! What the user decided about the rights an application asks for. The manifest says what may be
 //! asked; the decision says what is given: the real thing, a stand-in that the application cannot
 //! tell from the real thing, or nothing.
-use super::risk::{any_address, reaches_everything};
+use super::risk::{any_address, any_socket_host, reaches_everything};
 use std::{
     collections::BTreeMap,
     fmt, fs, io,
@@ -130,6 +130,7 @@ impl Right {
                 Some("changes anything in the home folder or on the whole disk")
             }
             "net.http" if any_address(scope) => Some("talks to any address on the internet"),
+            "net.socket" if any_socket_host(scope) => Some("talks to any address on the internet"),
             _ => None,
         }
     }
@@ -653,6 +654,10 @@ mod tests {
             ("fs.read", r"D:\**"),
             ("net.http", "https://*/*"),
             ("net.http", "http://*"),
+            ("fs.read", r"\\?\C:\**"),
+            ("fs.write", r"\\?\C:\**"),
+            ("net.socket", "tcp:*:*"),
+            ("net.socket", "udp:*:53"),
             // The same reach said in other words.
             ("fs.read", "$HOME/./**"),
             ("fs.read", "$HOME//**"),
@@ -691,6 +696,8 @@ mod tests {
             ("fs.write", "$APPDATA/**"),
             ("net.http", "https://example.com/*"),
             ("net.http", "https://*.example.com/*"),
+            ("net.socket", "tcp:127.0.0.1:8080"),
+            ("net.socket", "listen:localhost:*"),
             ("shell.openExternal", "https://*/*"),
             ("cli.command", "status"),
             ("app.env", "*"),
