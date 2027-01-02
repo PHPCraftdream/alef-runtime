@@ -14,7 +14,7 @@ pub(crate) mod spawn;
 pub(crate) mod tree;
 
 use declared::{commands, sidecar};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use alef_core::{
@@ -158,15 +158,16 @@ pub(crate) async fn cwd_of(ctx: &CallContext, cwd: &Option<String>) -> Result<Pa
             let target = cwd.clone();
             let authorized = executor()
                 .submit(move || {
-                    if !Path::new(&target).is_dir() {
-                        return Err(invalid("cwd is not an existing directory"));
-                    }
-                    permissions.authorize_at(
+                    let authorized = permissions.authorize_at(
                         Permission::FsRead,
                         Some(&target),
                         &grants,
                         Reach::Through,
-                    )
+                    )?;
+                    if !authorized.path.is_dir() {
+                        return Err(invalid("cwd is not an existing directory"));
+                    }
+                    Ok(authorized)
                 })?
                 .result()
                 .await??;
@@ -362,6 +363,7 @@ pub(crate) fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn a_screaming_snake_signal_parses_from_its_uppercase_name() {
@@ -378,5 +380,73 @@ mod tests {
             KillSignal::Sigint
         );
         assert!(serde_json::from_str::<KillSignal>("\"sigkill\"").is_err());
+    }
+
+    async fn context_reading_only(allowed: &Path) -> CallContext {
+        use alef_core::{
+            protocol::call::Limits,
+            security::{
+                manifest::Permissions,
+                permissions::{PathVars, PermissionSet},
+            },
+            session::SessionManager,
+        };
+        use std::sync::Arc;
+
+        let session = SessionManager::new(Arc::new(|| "test-token".to_owned()), Limits::default())
+            .begin_document(1)
+            .await;
+        session.grants().grant_read(allowed).unwrap();
+        let root = std::env::temp_dir();
+        let vars = PathVars {
+            app_data: root.clone(),
+            app_config: root.clone(),
+            app_cache: root.clone(),
+            home: root.clone(),
+            documents: root.clone(),
+            downloads: root.clone(),
+            desktop: root.clone(),
+            temp: root.clone(),
+            app: Some(root),
+        };
+        let policy: Permissions = serde_json::from_value(serde_json::json!({
+            "fs": {"read": [], "write": []},
+            "cli": {"exec": []},
+            "net": {"http": [], "socket": []},
+            "shell": {"openExternal": []},
+            "clipboard": {"read": false},
+            "shortcut": {"global": false},
+            "secrets": false,
+            "app": {"env": []}
+        }))
+        .unwrap();
+        let permissions = Arc::new(PermissionSet::from_manifest(&policy, &vars).unwrap());
+        CallContext::new(session, permissions)
+    }
+
+    #[tokio::test]
+    async fn cwd_outside_fs_read_returns_permission_denied_even_when_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let allowed = temp.path().join("allowed");
+        std::fs::create_dir(&allowed).unwrap();
+        let ctx = context_reading_only(&allowed).await;
+
+        let outside = temp.path().join("outside-missing");
+        let error = cwd_of(&ctx, &Some(outside.to_string_lossy().into_owned()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+
+        let inside = allowed.join("missing");
+        let error = cwd_of(&ctx, &Some(inside.to_string_lossy().into_owned()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+
+        let cwd = cwd_of(&ctx, &Some(allowed.to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        assert!(cwd.is_dir());
+        assert_eq!(cwd.file_name(), allowed.file_name());
     }
 }

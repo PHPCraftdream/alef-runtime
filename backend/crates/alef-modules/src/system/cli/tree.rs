@@ -129,6 +129,15 @@ impl Killer {
         })))
     }
 
+    /// A handle with nothing under it, for tests that do not spawn.
+    #[cfg(test)]
+    pub(crate) fn inert() -> Self {
+        Self(Arc::new(Inner {
+            handle: Mutex::new(None),
+            disarmed: AtomicBool::new(true),
+        }))
+    }
+
     fn armed(&self) -> bool {
         !self.0.disarmed.load(Ordering::SeqCst)
     }
@@ -174,7 +183,9 @@ impl Killer {
     }
 
     /// Says the direct child is done: from now on nothing is signalled, for a recycled group of
-    /// the same number is no longer ours.
+    /// the same number is no longer ours. On Unix `Child::wait`/`try_wait` reaps the direct child
+    /// before this runs, so signalling the group is safe while descendants still hold the PGID,
+    /// but it cannot prevent a race if every descendant has already exited.
     pub(crate) fn disarm(&self) {
         // Descendants may outlive the direct child; terminate them before releasing ownership.
         #[cfg(unix)]

@@ -25,7 +25,7 @@ use cpal::{
 
 use crate::media::{
     device::backend::{DeviceStream, MicrophoneBackend, MicrophoneInfo},
-    device::queue::{unix_ms, PcmChunk},
+    device::queue::{unix_ms, MediaQueue, PcmChunk},
     device::state::{CpalFailureKind, DeviceFailure, DeviceKind, Failure, OwnerLease},
     invalid,
     system::samples::{chunk_samples, downmix_into, PcmRing},
@@ -112,7 +112,10 @@ impl MicrophoneBackend for SystemMicrophone {
                                 as usize;
                         n_chunks += 1;
                         let samples = &mut buf[..count];
-                        ring.try_read(samples);
+                        // Bounded wait absorbs clock skew; a closed or quiet ring still reads.
+                        let _ = ring.wait_ready(count, Duration::from_millis(40));
+                        let read_ok = ring.try_read(samples);
+                        fold_ring_drops(&ring, queue, read_ok);
                         let mut payload = Vec::with_capacity(samples.len() * 4);
                         for value in samples.iter() {
                             payload.extend_from_slice(&value.to_le_bytes());
@@ -378,6 +381,19 @@ fn silent_chunk(
     }
 }
 
+/// Folds a contended read and any pending ring overruns/underruns into the queue drop count.
+fn fold_ring_drops(ring: &PcmRing, queue: &MediaQueue<PcmChunk>, read_ok: bool) {
+    if !read_ok {
+        queue.add_drops(1);
+    }
+    let ring_drops = ring
+        .take_overruns()
+        .saturating_add(ring.take_underruns());
+    if ring_drops > 0 {
+        queue.add_drops(ring_drops);
+    }
+}
+
 fn f32_identity(value: f32) -> f32 {
     value
 }
@@ -447,6 +463,22 @@ mod tests {
             assert_eq!(error.code, ErrorCode::NotAvailable);
             assert_eq!(error.message, "the microphone is not available");
         }
+    }
+
+    #[test]
+    fn ring_overruns_and_contention_are_folded_into_queue_drops() {
+        let ring = PcmRing::new(2);
+        ring.write(&[1.0, 2.0, 3.0]);
+        let mut out = [0.0f32; 4];
+        ring.read(&mut out);
+        let queue = MediaQueue::<PcmChunk>::new(4);
+        fold_ring_drops(&ring, &queue, false);
+        assert_eq!(queue.drops(), 3);
+        // Counts reset after taking: a clean read folds nothing.
+        fold_ring_drops(&ring, &queue, true);
+        assert_eq!(queue.drops(), 3);
+        fold_ring_drops(&ring, &queue, false);
+        assert_eq!(queue.drops(), 4);
     }
 
     #[test]

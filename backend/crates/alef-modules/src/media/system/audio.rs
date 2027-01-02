@@ -52,7 +52,7 @@ impl AudioBackend for SystemAudio {
         let owner = AudioOwner::spawn(notify, stop)?;
         // This runs on the module blocking executor, which is allowed to block; the bounded wait
         // keeps a wedged device from hanging the open forever.
-        let (_rate, _channels, ring) = match receipt.recv_timeout(OPEN_TIMEOUT) {
+        let (rate, _channels, ring) = match receipt.recv_timeout(OPEN_TIMEOUT) {
             Ok(Ok(opened)) => opened,
             Ok(Err(error)) => {
                 owner.stop();
@@ -68,6 +68,7 @@ impl AudioBackend for SystemAudio {
         };
         let sink = AudioSink::new();
         sink.attach_output(ring);
+        sink.set_rate(rate);
         sink.attach_failure(Arc::clone(&owner.shared.failure), DeviceKind::Audio);
         let shared = Arc::clone(&owner.shared);
         sink.attach_halt(Box::new(move || {
@@ -75,7 +76,7 @@ impl AudioBackend for SystemAudio {
             let _ = halt.send(());
             drop(owner);
         }));
-        // The negotiated geometry stays with the owner thread; the ring is what matters here.
+        // The negotiated channel count stays with the owner thread; ring and rate stay here.
         Ok(sink)
     }
 }

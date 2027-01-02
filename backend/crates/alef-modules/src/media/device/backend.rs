@@ -207,6 +207,7 @@ struct SinkState {
     samples: u64,
     checksum: u64,
     closed: bool,
+    rate: Option<u32>,
     output: Mutex<Option<Arc<super::super::system::samples::PcmRing>>>,
     halt: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     failure: Mutex<Option<(Arc<Failure>, DeviceKind)>>,
@@ -218,6 +219,7 @@ impl Default for SinkState {
             samples: 0,
             checksum: FNV_OFFSET,
             closed: false,
+            rate: None,
             output: Mutex::new(None),
             halt: Mutex::new(None),
             failure: Mutex::new(None),
@@ -269,6 +271,37 @@ impl AudioSink {
             .unwrap_or_else(|e| e.into_inner()) = Some(ring);
     }
 
+    /// Records the rate the device actually negotiated.
+    pub fn set_rate(&self, rate: u32) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rate = Some(rate);
+    }
+
+    /// The negotiated device rate, if a backend set one.
+    pub fn rate(&self) -> Option<u32> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rate
+    }
+
+    /// Waits up to `timeout` for the attached output ring to empty.
+    pub fn drain_output(&self, timeout: Duration) {
+        let ring = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ring) = ring {
+            ring.wait_drained(timeout);
+        }
+    }
+
     /// The attached output ring, if any; the system backend polls it instead of being driven.
     pub fn output(&self) -> Option<std::sync::Arc<super::super::system::samples::PcmRing>> {
         self.state
@@ -307,47 +340,55 @@ impl AudioSink {
                 gate();
             }
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((failure, kind)) = state
-            .failure
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            if let Some(error) = failure.error(*kind) {
-                return Err(error);
+        let (total, ring) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((failure, kind)) = state
+                .failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                if let Some(error) = failure.error(*kind) {
+                    return Err(error);
+                }
             }
-        }
-        if !bytes.len().is_multiple_of(4) {
-            return Err(AlefError::new(
-                ErrorCode::InvalidArgument,
-                "the samples are not whole f32 values",
-            ));
-        }
-        if state.closed {
-            return Err(AlefError::new(
-                ErrorCode::Closed,
-                "the audio sink is closed already",
-            ));
-        }
-        for byte in bytes {
-            state.checksum ^= u64::from(*byte);
-            state.checksum = state.checksum.wrapping_mul(FNV_PRIME);
-        }
-        state.samples += (bytes.len() / 4) as u64;
-        if let Some(ring) = state
-            .output
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
+            if !bytes.len().is_multiple_of(4) {
+                return Err(AlefError::new(
+                    ErrorCode::InvalidArgument,
+                    "the samples are not whole f32 values",
+                ));
+            }
+            if state.closed {
+                return Err(AlefError::new(
+                    ErrorCode::Closed,
+                    "the audio sink is closed already",
+                ));
+            }
+            for byte in bytes {
+                state.checksum ^= u64::from(*byte);
+                state.checksum = state.checksum.wrapping_mul(FNV_PRIME);
+            }
+            state.samples += (bytes.len() / 4) as u64;
+            let ring = state
+                .output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            (state.samples, ring)
+        };
+        if let Some(ring) = ring {
             let samples: Vec<f32> = bytes
                 .chunks_exact(4)
                 .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("whole f32")))
                 .collect();
-            ring.write(&samples);
+            if !ring.write_blocking(&samples) {
+                return Err(AlefError::new(
+                    ErrorCode::Closed,
+                    "the audio sink is closed already",
+                ));
+            }
         }
-        Ok(state.samples)
+        Ok(total)
     }
 
     /// Closes the sink and answers (samples, checksum). The attached halt hook, if any, runs once
@@ -358,16 +399,23 @@ impl AudioSink {
 
     /// Closes, runs the nonblocking halt hook, then returns a stored device failure if present.
     pub fn try_close(&self) -> Result<(u64, u64), AlefError> {
-        let halt = {
+        let (result, ring, halt) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
+            let ring = state
+                .output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let halt = state.halt.lock().unwrap_or_else(|e| e.into_inner()).take();
-            (state.samples, state.checksum, halt)
+            ((state.samples, state.checksum), ring, halt)
         };
-        if let Some(halt) = halt.2 {
+        if let Some(ring) = ring {
+            ring.close();
+        }
+        if let Some(halt) = halt {
             halt();
         }
-        let result = (halt.0, halt.1);
         if let Some((failure, kind)) = self
             .state
             .lock()
@@ -622,6 +670,64 @@ mod tests {
             checksum_bare = checksum_bare.wrapping_mul(FNV_PRIME);
         }
         assert_eq!(bare.stats(), (3, checksum_bare));
+    }
+
+    #[test]
+    fn audio_sink_writes_block_on_full_ring_and_close_unblocks() {
+        let ring = Arc::new(super::super::super::system::samples::PcmRing::new(2));
+        let sink = AudioSink::new();
+        sink.attach_output(ring.clone());
+        let bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        let writer = {
+            let sink = sink.clone();
+            let bytes = bytes.clone();
+            std::thread::spawn(move || sink.write(&bytes))
+        };
+        assert!(ring.wait_ready(2, Duration::from_secs(2)));
+        let mut first = [0.0f32; 2];
+        ring.read(&mut first);
+        assert_eq!(first, [1.0, 2.0]);
+        assert!(ring.wait_ready(2, Duration::from_secs(2)));
+        let mut second = [0.0f32; 2];
+        ring.read(&mut second);
+        assert_eq!(second, [3.0, 4.0]);
+        assert_eq!(
+            writer
+                .join()
+                .expect("the writer must not panic")
+                .expect("the write must succeed"),
+            4
+        );
+        assert_eq!(ring.overruns(), 0);
+        sink.drain_output(Duration::from_millis(50));
+        // Filling the ring again blocks the next write; closing the sink wakes it.
+        let filler: Vec<u8> = [5.0f32, 6.0]
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        assert_eq!(sink.write(&filler).unwrap(), 6);
+        let blocked = {
+            let sink = sink.clone();
+            std::thread::spawn(move || sink.write(&[0u8; 4]))
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(sink.try_close().is_ok());
+        let error = blocked
+            .join()
+            .expect("the blocked writer must not panic")
+            .expect_err("the blocked write must fail on close");
+        assert_eq!(error.code, ErrorCode::Closed);
+    }
+
+    #[test]
+    fn audio_sink_reports_configured_rate() {
+        let sink = AudioSink::new();
+        assert_eq!(sink.rate(), None);
+        sink.set_rate(48_000);
+        assert_eq!(sink.rate(), Some(48_000));
     }
 
     #[tokio::test]

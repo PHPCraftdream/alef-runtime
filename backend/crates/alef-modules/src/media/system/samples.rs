@@ -2,15 +2,18 @@
 //! Pure audio sample conversions and the bounded PCM ring the system backends share. No
 //! hardware, no allocation beyond the returned buffers.
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// A bounded `f32` ring a page sink fills and the system backend drains. Writes drop the oldest
 /// samples when full and count them; reads zero-fill a deficit and count one underrun per such
 /// read.
 pub struct PcmRing {
     samples: Mutex<VecDeque<f32>>,
+    available: Condvar,
     capacity: usize,
+    closed: AtomicBool,
     overrun_samples: AtomicU64,
     underruns: AtomicU64,
 }
@@ -21,20 +24,102 @@ impl PcmRing {
         assert!(capacity_samples > 0, "the ring capacity must be positive");
         Self {
             samples: Mutex::new(VecDeque::with_capacity(capacity_samples)),
+            available: Condvar::new(),
             capacity: capacity_samples,
+            closed: AtomicBool::new(false),
             overrun_samples: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
         }
+    }
+    /// Marks the ring closed and wakes every waiter.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.available.notify_all();
+    }
+    /// Whether the ring was closed; a closed ring refuses blocking writes.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
     /// Pushes samples, dropping and counting the oldest samples that no longer fit.
     pub fn write(&self, samples: &[f32]) {
         let mut ring = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         self.drain_locked(&mut ring, samples);
+        self.available.notify_all();
     }
     /// Copies buffered samples and zero-fills a deficit; a short read counts one underrun.
     pub fn read(&self, out: &mut [f32]) {
         let mut ring = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         self.fill_locked(&mut ring, out);
+        if ring.len() < self.capacity || ring.is_empty() {
+            self.available.notify_all();
+        }
+    }
+    /// Writes all samples, waiting while the ring is full; false once closed.
+    pub fn write_blocking(&self, samples: &[f32]) -> bool {
+        let mut written = 0usize;
+        let mut ring = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        while written < samples.len() {
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            let space = self.capacity - ring.len();
+            if space == 0 {
+                ring = self.available.wait(ring).unwrap_or_else(|e| e.into_inner());
+                if self.closed.load(Ordering::Acquire) {
+                    return false;
+                }
+                continue;
+            }
+            let end = (written + space).min(samples.len());
+            self.drain_locked(&mut ring, &samples[written..end]);
+            written = end;
+            self.available.notify_all();
+        }
+        true
+    }
+    /// Waits until the ring empties; false on close or timeout.
+    pub fn wait_drained(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut ring = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if ring.is_empty() {
+                return true;
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, _) = self
+                .available
+                .wait_timeout(ring, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            ring = next;
+        }
+    }
+    /// Waits until at least `count` samples are buffered; false on close or timeout.
+    pub fn wait_ready(&self, count: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut ring = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if ring.len() >= count {
+                return true;
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, _) = self
+                .available
+                .wait_timeout(ring, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            ring = next;
+        }
     }
     /// Non-blocking callback write; contention drops the chunk.
     pub fn try_write(&self, samples: &[f32]) -> bool {
@@ -42,6 +127,7 @@ impl PcmRing {
             return false;
         };
         self.drain_locked(&mut ring, samples);
+        self.available.notify_all();
         true
     }
     /// Non-blocking callback read; contention zero-fills and counts an underrun.
@@ -52,6 +138,9 @@ impl PcmRing {
             return false;
         };
         self.fill_locked(&mut ring, out);
+        if ring.len() < self.capacity || ring.is_empty() {
+            self.available.notify_all();
+        }
         true
     }
     fn drain_locked(&self, ring: &mut VecDeque<f32>, samples: &[f32]) {
@@ -102,6 +191,14 @@ impl PcmRing {
     /// Reads that had to zero-fill so far.
     pub fn underruns(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
+    }
+    /// Resets and returns the overrun count.
+    pub fn take_overruns(&self) -> u64 {
+        self.overrun_samples.swap(0, Ordering::AcqRel)
+    }
+    /// Resets and returns the underrun count.
+    pub fn take_underruns(&self) -> u64 {
+        self.underruns.swap(0, Ordering::AcqRel)
     }
     /// Test-only lock access for deterministic contention tests.
     #[cfg(test)]
@@ -292,6 +389,95 @@ mod tests {
         assert_eq!(ring.len(), 1);
         assert_eq!(ring.underruns(), 1);
     }
+    #[test]
+    fn write_blocking_waits_for_space_without_overrun() {
+        let ring = Arc::new(PcmRing::new(4));
+        let writer = {
+            let ring = Arc::clone(&ring);
+            std::thread::spawn(move || {
+                ring.write_blocking(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+            })
+        };
+        assert!(ring.wait_ready(4, Duration::from_secs(2)));
+        let mut first = [0.0; 4];
+        ring.read(&mut first);
+        assert_eq!(first, [1.0, 2.0, 3.0, 4.0]);
+        assert!(ring.wait_ready(4, Duration::from_secs(2)));
+        let mut second = [0.0; 4];
+        ring.read(&mut second);
+        assert_eq!(second, [5.0, 6.0, 7.0, 8.0]);
+        assert!(writer.join().expect("the writer must not panic"));
+        assert_eq!(ring.overruns(), 0);
+    }
+
+    #[test]
+    fn write_blocking_unblocks_on_close() {
+        let ring = Arc::new(PcmRing::new(2));
+        assert!(ring.write_blocking(&[1.0, 2.0]));
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let ring = Arc::clone(&ring);
+            std::thread::spawn(move || {
+                let _ = tx.send(ring.write_blocking(&[3.0]));
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        ring.close();
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the blocked writer must wake on close");
+        worker.join().expect("the writer must not panic");
+        assert!(!result);
+    }
+
+    #[test]
+    fn wait_drained_returns_true_once_emptied() {
+        let ring = Arc::new(PcmRing::new(4));
+        ring.write(&[1.0, 2.0]);
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let ring = Arc::clone(&ring);
+            std::thread::spawn(move || {
+                let _ = tx.send(ring.wait_drained(Duration::from_secs(2)));
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        let mut out = [0.0; 2];
+        ring.read(&mut out);
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the drain waiter must wake on read");
+        worker.join().expect("the waiter must not panic");
+        assert!(result);
+    }
+
+    #[test]
+    fn wait_drained_times_out_when_not_drained() {
+        let ring = PcmRing::new(4);
+        ring.write(&[1.0, 2.0]);
+        assert!(!ring.wait_drained(Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn wait_ready_returns_true_when_samples_arrive_and_false_on_timeout() {
+        let ring = Arc::new(PcmRing::new(4));
+        assert!(!ring.wait_ready(2, Duration::from_millis(15)));
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let ring = Arc::clone(&ring);
+            std::thread::spawn(move || {
+                let _ = tx.send(ring.wait_ready(2, Duration::from_secs(2)));
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        ring.write(&[1.0, 2.0]);
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the ready waiter must wake on write");
+        worker.join().expect("the waiter must not panic");
+        assert!(result);
+    }
+
     #[test]
     fn rational_schedule_has_no_drift_at_44100_and_44101() {
         for rate in [44100, 44101] {

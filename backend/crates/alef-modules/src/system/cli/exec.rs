@@ -19,6 +19,9 @@ const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 /// How many bytes one read of a pipe takes at the most.
 const READ_CHUNK: usize = 64 * 1024;
 
+/// How long stdout/stderr may still be read after the direct child exited.
+const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
 /// The characters a shell would act on: none of them may reach one without the right `*`.
 const OPERATORS: &str = ";&|<>$`(){}\n\r%^!*?[]~#";
 
@@ -170,6 +173,7 @@ pub(crate) type SpawnOverride = Option<
 >;
 
 /// Reads a pipe under the output limit; a tree that writes more than it may is killed.
+#[allow(dead_code)]
 async fn read_capped<R: AsyncRead + Unpin>(
     mut reader: R,
     killer: Killer,
@@ -189,6 +193,58 @@ async fn read_capped<R: AsyncRead + Unpin>(
                 ErrorCode::InvalidArgument,
                 format!("the process wrote more than 16 MiB on {pipe}"),
             ));
+        }
+    }
+}
+
+/// Reads a pipe under the output limit until the direct child exits, then drains briefly so a
+/// descendant that inherited the pipe cannot hold the run open.
+async fn read_capped_until_exit<R: AsyncRead + Unpin>(
+    mut reader: R,
+    killer: Killer,
+    pipe: &str,
+    mut exited: tokio::sync::watch::Receiver<bool>,
+) -> Result<Vec<u8>, AlefError> {
+    let mut out = Vec::new();
+    let mut buffer = vec![0_u8; READ_CHUNK];
+    loop {
+        tokio::select! {
+            res = reader.read(&mut buffer) => match res {
+                Ok(0) => return Ok(out),
+                Ok(count) => {
+                    out.extend_from_slice(&buffer[..count]);
+                    if out.len() > OUTPUT_LIMIT {
+                        killer.kill();
+                        return Err(AlefError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("the process wrote more than 16 MiB on {pipe}"),
+                        ));
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            },
+            done = exited.wait_for(|&done| done) => {
+                let _ = done;
+                break;
+            }
+        }
+    }
+    let deadline = tokio::time::Instant::now() + EXIT_DRAIN_GRACE;
+    loop {
+        match tokio::time::timeout_at(deadline, reader.read(&mut buffer)).await {
+            Ok(Ok(0)) => return Ok(out),
+            Ok(Ok(count)) => {
+                out.extend_from_slice(&buffer[..count]);
+                if out.len() > OUTPUT_LIMIT {
+                    killer.kill();
+                    return Err(AlefError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("the process wrote more than 16 MiB on {pipe}"),
+                    ));
+                }
+            }
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => return Ok(out),
         }
     }
 }
@@ -297,6 +353,7 @@ pub(crate) async fn run(
     let stdout = child.stdout.take().expect("stdout was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
     let work = async {
+        let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
         let input = async move {
             if let (Some(body), Some(mut stdin)) = (body, stdin) {
                 // A child may deliberately close stdin before consuming the body.
@@ -312,12 +369,13 @@ pub(crate) async fn run(
         let exit = async {
             let status = child.wait().await?;
             killer.disarm();
+            let _ = exited_tx.send(true);
             Ok::<_, AlefError>(status)
         };
         let ((), out, err, status) = tokio::try_join!(
             input,
-            read_capped(stdout, killer.clone(), "stdout"),
-            read_capped(stderr, killer.clone(), "stderr"),
+            read_capped_until_exit(stdout, killer.clone(), "stdout", exited_rx.clone()),
+            read_capped_until_exit(stderr, killer.clone(), "stderr", exited_rx),
             exit,
         )?;
         #[cfg(unix)]
@@ -784,5 +842,18 @@ mod tests {
     fn an_io_error_of_the_spawn_keeps_its_code() {
         let error: AlefError = io::Error::from(io::ErrorKind::NotFound).into();
         assert_eq!(error.code, ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn read_capped_returns_collected_output_when_descendant_keeps_pipe_open() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"hello").await.unwrap();
+        let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
+        exited_tx.send(true).unwrap();
+        let out = read_capped_until_exit(reader, Killer::inert(), "stdout", exited_rx)
+            .await
+            .unwrap();
+        assert_eq!(out, b"hello".to_vec());
+        drop(writer);
     }
 }

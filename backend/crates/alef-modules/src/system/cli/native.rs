@@ -7,7 +7,7 @@ use std::{
     ffi::{OsStr, OsString},
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     time::Duration,
@@ -15,8 +15,50 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Storage::FileSystem::*,
-    System::{Pipes::CreatePipe, Threading::*},
+    System::{Console::GetConsoleWindow, Pipes::CreatePipe, Threading::*},
 };
+
+static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Pipes stay non-inheritable until `CreateProcessW` runs under `SPAWN_LOCK`; this guard makes
+/// exactly the three stdio ends inheritable and clears the flag again when dropped.
+struct InheritGuard([HANDLE; 3]);
+impl InheritGuard {
+    fn new(handles: [HANDLE; 3]) -> Result<Self, AlefError> {
+        for h in handles {
+            // SAFETY: caller owns valid handles.
+            if unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        Ok(Self(handles))
+    }
+}
+impl Drop for InheritGuard {
+    fn drop(&mut self) {
+        for h in self.0 {
+            // SAFETY: handles remain owned by spawn() for the duration of the guard.
+            unsafe {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+/// Adds `CREATE_NO_WINDOW` only when the caller has no console to hand the child.
+fn process_creation_flags(has_console: bool) -> u32 {
+    let mut flags =
+        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+    if !has_console {
+        flags |= CREATE_NO_WINDOW;
+    }
+    flags
+}
+
+/// Doubles the poll interval up to a 50 ms cap.
+pub(super) fn next_poll_delay(current: Duration) -> Duration {
+    (current * 2).min(Duration::from_millis(50))
+}
 
 pub(crate) struct Child {
     process: OwnedHandle,
@@ -36,19 +78,28 @@ impl Child {
         if let Some(status) = self.status {
             return Ok(status);
         }
-        loop {
-            // SAFETY: process remains owned; zero timeout never blocks.
-            match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
-                WAIT_OBJECT_0 => break,
-                WAIT_TIMEOUT => tokio::time::sleep(Duration::from_millis(5)).await,
-                _ => return Err(std::io::Error::last_os_error()),
+        // SAFETY: the owned handle is valid; cloning it yields an independent handle to the
+        // same process object.
+        let handle = self.process.as_handle().try_clone_to_owned()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let raw = handle.as_raw_handle();
+            // SAFETY: the cloned handle keeps the process object alive during the wait.
+            if unsafe { WaitForSingleObject(raw, INFINITE) } != WAIT_OBJECT_0 {
+                let _ = tx.send(Err(std::io::Error::last_os_error()));
+                return;
             }
-        }
-        let mut code = 0;
-        // SAFETY: owned exited process and valid output pointer.
-        if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+            let mut code = 0;
+            // SAFETY: exited process and valid output pointer.
+            if unsafe { GetExitCodeProcess(raw, &mut code) } == 0 {
+                let _ = tx.send(Err(std::io::Error::last_os_error()));
+                return;
+            }
+            let _ = tx.send(Ok(code));
+        });
+        let code = rx
+            .await
+            .map_err(|_| std::io::Error::other("wait task cancelled"))??;
         let status = std::process::ExitStatus::from_raw(code);
         self.status = Some(status);
         Ok(status)
@@ -127,7 +178,7 @@ fn pipe(input: bool, piped: bool) -> Result<(OwnedHandle, Option<OwnedHandle>), 
     let mut security: windows_sys::Win32::Security::SECURITY_ATTRIBUTES =
         unsafe { std::mem::zeroed() };
     security.nLength = std::mem::size_of_val(&security) as u32;
-    security.bInheritHandle = 1;
+    security.bInheritHandle = 0;
     if !piped {
         let name = wide(OsStr::new("NUL"))?;
         // SAFETY: terminated device path, valid security pointer, synchronous open.
@@ -160,11 +211,9 @@ fn pipe(input: bool, piped: bool) -> Result<(OwnedHandle, Option<OwnedHandle>), 
             OwnedHandle::from_raw_handle(w),
         )
     };
+    // Neither end is inheritable here; `InheritGuard` opts the three stdio ends in only around
+    // `CreateProcessW` so the parent endpoint can never be inherited and hold EOF open.
     let (child, parent) = if input { (r, w) } else { (w, r) };
-    // SAFETY: owned parent endpoint; disable inheritance so child cannot hold its own EOF open.
-    if unsafe { SetHandleInformation(parent.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
     Ok((child, Some(parent)))
 }
 /// One `PROC_THREAD_ATTRIBUTE_LIST` slot, shared by the native child and the pseudo console.
@@ -379,6 +428,12 @@ pub(crate) fn spawn(
     let (input, stdin) = pipe(true, pipes.stdin)?;
     let (output, stdout) = pipe(false, pipes.stdout)?;
     let (error, stderr) = pipe(false, pipes.stderr)?;
+    let spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let inherit_guard = InheritGuard::new([
+        input.as_raw_handle(),
+        output.as_raw_handle(),
+        error.as_raw_handle(),
+    ])?;
     let handles = [
         input.as_raw_handle(),
         output.as_raw_handle(),
@@ -402,22 +457,25 @@ pub(crate) fn spawn(
     startup.hStdInput = input.as_raw_handle();
     startup.hStdOutput = output.as_raw_handle();
     startup.hStdError = error.as_raw_handle();
+    let has_console = !unsafe { GetConsoleWindow() }.is_null();
     // SAFETY: terminated buffers and live stdio handles; primary thread starts suspended.
-    if unsafe {
+    let created = unsafe {
         CreateProcessW(
             exe.as_ptr(),
             line.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             1,
-            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            process_creation_flags(has_console),
             environment.as_ptr().cast(),
             cwd.as_ptr(),
             startup,
             &mut info,
         )
-    } == 0
-    {
+    };
+    drop(inherit_guard);
+    drop(spawn_guard);
+    if created == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     // SAFETY: successful creation transfers two distinct handles.
@@ -584,6 +642,59 @@ mod tests {
             entries(&block).contains(&expected),
             "the surrogate value survives the environment block"
         );
+    }
+
+    #[test]
+    fn create_no_window_is_added_only_without_console() {
+        let base = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+        let with_console = process_creation_flags(true);
+        assert_eq!(with_console, base);
+        assert_eq!(with_console & CREATE_NO_WINDOW, 0);
+        let without_console = process_creation_flags(false);
+        assert_eq!(without_console, base | CREATE_NO_WINDOW);
+        assert_ne!(without_console & CREATE_NO_WINDOW, 0);
+    }
+
+    #[test]
+    fn poll_delay_backs_off_to_fifty_millis() {
+        let mut delay = Duration::from_millis(5);
+        for expected in [10, 20, 40, 50, 50] {
+            delay = next_poll_delay(delay);
+            assert_eq!(delay, Duration::from_millis(expected));
+        }
+    }
+
+    #[test]
+    fn created_pipe_handles_are_not_inheritable() {
+        for (input, piped) in [(true, true), (false, true), (true, false), (false, false)] {
+            let (child, parent) = pipe(input, piped).expect("pipe");
+            let mut flags = 0;
+            // SAFETY: live owned handle and valid output pointer.
+            assert_ne!(
+                unsafe { GetHandleInformation(child.as_raw_handle(), &mut flags) },
+                0,
+                "input={input} piped={piped}"
+            );
+            assert_eq!(
+                flags & HANDLE_FLAG_INHERIT,
+                0,
+                "child input={input} piped={piped}"
+            );
+            if let Some(parent) = parent {
+                let mut flags = 0;
+                // SAFETY: live owned handle and valid output pointer.
+                assert_ne!(
+                    unsafe { GetHandleInformation(parent.as_raw_handle(), &mut flags) },
+                    0,
+                    "input={input} piped={piped}"
+                );
+                assert_eq!(
+                    flags & HANDLE_FLAG_INHERIT,
+                    0,
+                    "parent input={input} piped={piped}"
+                );
+            }
+        }
     }
 
     #[test]

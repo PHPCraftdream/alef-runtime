@@ -243,6 +243,7 @@ impl Terminal {
     }
     pub(super) async fn write(&self, bytes: Bytes) -> Result<(), AlefError> {
         let mut offset = 0;
+        let mut delay = Duration::from_millis(5);
         while offset < bytes.len() {
             let written = {
                 let guard = self.write.lock().unwrap_or_else(|e| e.into_inner());
@@ -284,7 +285,10 @@ impl Terminal {
             };
             offset += written;
             if written == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(delay).await;
+                delay = super::super::native::next_poll_delay(delay);
+            } else {
+                delay = Duration::from_millis(5);
             }
         }
         Ok(())
@@ -345,6 +349,7 @@ impl Drop for Terminal {
 impl Child {
     pub(super) async fn wait(self) -> Result<std::process::ExitStatus, AlefError> {
         use std::os::windows::process::ExitStatusExt;
+        let mut delay = Duration::from_millis(5);
         loop {
             // SAFETY: process handle remains owned; zero timeout is nonblocking.
             match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
@@ -354,7 +359,8 @@ impl Child {
                 }
                 _ => {}
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(delay).await;
+            delay = super::super::native::next_poll_delay(delay);
         }
         let mut code = 0;
         // SAFETY: process exited and the owned handle remains valid; code is writable.

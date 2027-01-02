@@ -11,115 +11,174 @@ fn frame_pixels(width: u32, height: u32) -> Option<u64> {
     Some(u64::from(width) * u64::from(height))
 }
 
+/// Returns the RGBA output length when `src` holds exactly `width * height` pixels of
+/// `src_channels` bytes each.
+fn checked_out_len(src: &[u8], width: u32, height: u32, src_channels: u64) -> Option<usize> {
+    let pixels = frame_pixels(width, height)?;
+    if src.len() as u64 != pixels * src_channels {
+        return None;
+    }
+    usize::try_from(pixels * 4).ok()
+}
+
 /// Reorders an `RGB8` buffer to `RGBA` with an opaque alpha; `None` unless the length matches
 /// `width * height * 3`.
 pub fn rgba_from_rgb(src: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let pixels = frame_pixels(width, height)?;
-    if src.len() as u64 != pixels * 3 {
-        return None;
-    }
-    let out_len = usize::try_from(pixels * 4).ok()?;
-    let mut out = Vec::with_capacity(out_len);
-    for px in src.chunks_exact(3) {
-        out.extend_from_slice(px);
-        out.push(255);
-    }
-    Some(out)
+    let mut out = Vec::new();
+    rgba_from_rgb_into(src, width, height, &mut out).then_some(out)
 }
 
 /// Expands a single-channel `GRAY8` buffer to `RGBA`; `None` unless the length matches
 /// `width * height`.
 pub fn rgba_from_gray(src: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let pixels = frame_pixels(width, height)?;
-    if src.len() as u64 != pixels {
-        return None;
-    }
-    let out_len = usize::try_from(pixels * 4).ok()?;
-    let mut out = Vec::with_capacity(out_len);
-    for &y in src {
-        out.extend_from_slice(&[y, y, y, 255]);
-    }
-    Some(out)
+    let mut out = Vec::new();
+    rgba_from_gray_into(src, width, height, &mut out).then_some(out)
 }
 
 /// Converts packed `YUYV422` (Y0 U Y1 V per four bytes) to `RGBA` with the BT.601 studio-swing
 /// matrix; `None` unless the length matches `width * height * 2` and the width is even.
 pub fn rgba_from_yuyv(src: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    if !width.is_multiple_of(2) {
-        return None;
-    }
-    let pixels = frame_pixels(width, height)?;
-    if src.len() as u64 != pixels * 2 {
-        return None;
-    }
-    let out_len = usize::try_from(pixels * 4).ok()?;
-    let mut out = Vec::with_capacity(out_len);
-    for pair in src.chunks_exact(4) {
-        let (y0, u, y1, v) = (pair[0], pair[1], pair[2], pair[3]);
-        for y in [y0, y1] {
-            out.extend_from_slice(&yuv_to_rgba(y, u, v));
-        }
-    }
-    Some(out)
+    let mut out = Vec::new();
+    rgba_from_yuyv_into(src, width, height, &mut out).then_some(out)
 }
 
 /// Converts an `NV12` frame (a full-resolution Y plane followed by quarter-resolution
 /// interleaved UV, U first) to `RGBA`; `None` unless the width and height are even and the
 /// length matches `width * height * 3 / 2`. Both pixels of each 2x2 block share one chroma.
 pub fn rgba_from_nv12(src: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-        return None;
-    }
-    let pixels = frame_pixels(width, height)?;
-    if src.len() as u64 != pixels + pixels / 2 {
-        return None;
-    }
-    let out_len = usize::try_from(pixels * 4).ok()?;
-    let chroma_stride = usize::try_from(width).ok()?;
-    let luma_stride = usize::try_from(width).ok()?;
-    let mut out = Vec::with_capacity(out_len);
-    for row in 0..usize::try_from(height).ok()? {
-        let chroma_row = row / 2;
-        for column in 0..luma_stride {
-            let chroma = chroma_row * chroma_stride + (column / 2) * 2;
-            out.extend_from_slice(&yuv_to_rgba(
-                src[row * luma_stride + column],
-                src[pixels as usize + chroma],
-                src[pixels as usize + chroma + 1],
-            ));
-        }
-    }
-    Some(out)
+    let mut out = Vec::new();
+    rgba_from_nv12_into(src, width, height, &mut out).then_some(out)
 }
 
 /// Reverses a packed `BGR8` buffer to `RGBA` with an opaque alpha; `None` unless the length
 /// matches `width * height * 3`.
 pub fn rgba_from_bgr(src: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let pixels = frame_pixels(width, height)?;
-    if src.len() as u64 != pixels * 3 {
-        return None;
-    }
-    let out_len = usize::try_from(pixels * 4).ok()?;
-    let mut out = Vec::with_capacity(out_len);
-    for px in src.chunks_exact(3) {
-        out.extend_from_slice(&[px[2], px[1], px[0], 255]);
-    }
-    Some(out)
+    let mut out = Vec::new();
+    rgba_from_bgr_into(src, width, height, &mut out).then_some(out)
 }
 
-/// The shared BT.601 studio-swing matrix: one pixel per call, opaque alpha.
+/// Writes the `RGB8` to `RGBA` conversion into `out`, reusing its allocation. Returns `false`
+/// (leaving `out` untouched) unless the length matches `width * height * 3`.
+pub fn rgba_from_rgb_into(src: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> bool {
+    let Some(out_len) = checked_out_len(src, width, height, 3) else {
+        return false;
+    };
+    out.resize(out_len, 0);
+    for (px, dst) in src.chunks_exact(3).zip(out.chunks_exact_mut(4)) {
+        dst[0] = px[0];
+        dst[1] = px[1];
+        dst[2] = px[2];
+        dst[3] = 255;
+    }
+    true
+}
+
+/// Writes the `GRAY8` to `RGBA` expansion into `out`, reusing its allocation. Returns `false`
+/// (leaving `out` untouched) unless the length matches `width * height`.
+pub fn rgba_from_gray_into(src: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> bool {
+    let Some(out_len) = checked_out_len(src, width, height, 1) else {
+        return false;
+    };
+    out.resize(out_len, 0);
+    for (&y, dst) in src.iter().zip(out.chunks_exact_mut(4)) {
+        dst[0] = y;
+        dst[1] = y;
+        dst[2] = y;
+        dst[3] = 255;
+    }
+    true
+}
+
+/// Writes the packed `YUYV422` to `RGBA` conversion into `out`, reusing its allocation. Returns
+/// `false` (leaving `out` untouched) unless the length matches `width * height * 2` and the
+/// width is even.
+pub fn rgba_from_yuyv_into(src: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> bool {
+    if !width.is_multiple_of(2) {
+        return false;
+    }
+    let Some(out_len) = checked_out_len(src, width, height, 2) else {
+        return false;
+    };
+    out.resize(out_len, 0);
+    for (pair, dst) in src.chunks_exact(4).zip(out.chunks_exact_mut(8)) {
+        let (y0, u, y1, v) = (pair[0], pair[1], pair[2], pair[3]);
+        dst[..4].copy_from_slice(&yuv_to_rgba(y0, u, v));
+        dst[4..].copy_from_slice(&yuv_to_rgba(y1, u, v));
+    }
+    true
+}
+
+/// Writes the `NV12` to `RGBA` conversion into `out`, reusing its allocation. Returns `false`
+/// (leaving `out` untouched) unless the width and height are even and the length matches
+/// `width * height * 3 / 2`. Both pixels of each 2x2 block share one chroma.
+pub fn rgba_from_nv12_into(src: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> bool {
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return false;
+    }
+    let Some(pixel_count) = frame_pixels(width, height) else {
+        return false;
+    };
+    if src.len() as u64 != pixel_count + pixel_count / 2 {
+        return false;
+    }
+    let Ok(pixels) = usize::try_from(pixel_count) else {
+        return false;
+    };
+    let Ok(out_len) = usize::try_from(pixel_count * 4) else {
+        return false;
+    };
+    let Ok(stride) = usize::try_from(width) else {
+        return false;
+    };
+    let Ok(rows) = usize::try_from(height) else {
+        return false;
+    };
+    out.resize(out_len, 0);
+    for row in 0..rows {
+        let chroma_row = row / 2;
+        let luma_row = &src[row * stride..(row + 1) * stride];
+        let out_row = &mut out[row * stride * 4..(row + 1) * stride * 4];
+        for (column_pair, (luma_pair, dst)) in luma_row
+            .chunks_exact(2)
+            .zip(out_row.chunks_exact_mut(8))
+            .enumerate()
+        {
+            let chroma = chroma_row * stride + column_pair * 2;
+            let u = src[pixels + chroma];
+            let v = src[pixels + chroma + 1];
+            dst[..4].copy_from_slice(&yuv_to_rgba(luma_pair[0], u, v));
+            dst[4..].copy_from_slice(&yuv_to_rgba(luma_pair[1], u, v));
+        }
+    }
+    true
+}
+
+/// Writes the packed `BGR8` to `RGBA` reversal into `out`, reusing its allocation. Returns
+/// `false` (leaving `out` untouched) unless the length matches `width * height * 3`.
+pub fn rgba_from_bgr_into(src: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> bool {
+    let Some(out_len) = checked_out_len(src, width, height, 3) else {
+        return false;
+    };
+    out.resize(out_len, 0);
+    for (px, dst) in src.chunks_exact(3).zip(out.chunks_exact_mut(4)) {
+        dst[0] = px[2];
+        dst[1] = px[1];
+        dst[2] = px[0];
+        dst[3] = 255;
+    }
+    true
+}
+
+/// Integer BT.601 studio-swing conversion (16-bit fixed point, opaque alpha).
+#[inline]
 fn yuv_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
-    let yf = f32::from(y) - 16.0;
-    let uf = f32::from(u) - 128.0;
-    let vf = f32::from(v) - 128.0;
-    let r = 1.164 * yf + 1.596 * vf;
-    let g = 1.164 * yf - 0.391 * uf - 0.813 * vf;
-    let b = 1.164 * yf + 2.018 * uf;
-    [clamp_u8(r), clamp_u8(g), clamp_u8(b), 255]
-}
-
-fn clamp_u8(value: f32) -> u8 {
-    value.round().clamp(0.0, 255.0) as u8
+    let cy = (i32::from(y) - 16) * 76_284;
+    let cu = i32::from(u) - 128;
+    let cv = i32::from(v) - 128;
+    let r = ((cy + 104_597 * cv + 32_768) >> 16).clamp(0, 255) as u8;
+    let g = ((cy - 25_624 * cu - 53_281 * cv + 32_768) >> 16).clamp(0, 255) as u8;
+    let b = ((cy + 132_252 * cu + 32_768) >> 16).clamp(0, 255) as u8;
+    [r, g, b, 255]
 }
 
 #[cfg(test)]
@@ -244,5 +303,32 @@ mod tests {
         assert_eq!(out, vec![1, 2, 3, 255, 4, 5, 6, 255]);
         // Kills a mutation of the BGR length check.
         assert_eq!(rgba_from_bgr(&[3, 2, 1], 2, 1), None);
+    }
+
+    #[test]
+    fn into_helpers_reuse_existing_buffer() {
+        let mut out = vec![0xAAu8; 64];
+        // Shrinks the oversized buffer and overwrites every byte.
+        assert!(rgba_from_yuyv_into(&[235, 128, 16, 128], 2, 1, &mut out));
+        assert_eq!(out, vec![255, 255, 255, 255, 0, 0, 0, 255]);
+        // Grows the buffer and overwrites it completely, leaving no stale tail.
+        assert!(rgba_from_yuyv_into(
+            &[235, 128, 16, 128, 235, 128, 16, 128],
+            4,
+            1,
+            &mut out
+        ));
+        assert_eq!(out.len(), 16);
+        assert_eq!(
+            out,
+            vec![
+                255, 255, 255, 255, 0, 0, 0, 255,
+                255, 255, 255, 255, 0, 0, 0, 255,
+            ]
+        );
+        // Shrinking again drops the trailing pixels instead of keeping stale bytes.
+        assert!(rgba_from_yuyv_into(&[235, 128, 16, 128], 2, 1, &mut out));
+        assert_eq!(out.len(), 8);
+        assert_eq!(out, vec![255, 255, 255, 255, 0, 0, 0, 255]);
     }
 }

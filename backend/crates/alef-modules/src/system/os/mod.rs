@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `os`: platform facts, power notifications, and the desktop theme.
-use std::{process::Command, sync::Arc, sync::OnceLock};
+use std::sync::{Arc, OnceLock};
+#[cfg(not(windows))]
+use std::process::Command;
 
 use alef_core::{
     registry::{dispatch::Registry, host::Host},
@@ -8,6 +10,11 @@ use alef_core::{
     AlefError, ErrorCode,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
+    REG_SZ,
+};
 
 use self::power::{PowerBackend, PowerSink};
 use crate::json;
@@ -36,6 +43,7 @@ pub struct OsInfo {
     pub hostname: String,
 }
 
+#[cfg(not(windows))]
 fn output_of(program: &str, arguments: &[&str]) -> Option<String> {
     let output = Command::new(program).args(arguments).output().ok()?;
     output
@@ -45,6 +53,7 @@ fn output_of(program: &str, arguments: &[&str]) -> Option<String> {
 }
 
 /// The first `N.N.N[.N]` token of `text` (`Microsoft Windows [Version 10.0.19045.6456]`).
+#[cfg(test)]
 fn first_version(text: &str) -> Option<String> {
     text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
         .find(|token| {
@@ -57,6 +66,7 @@ fn first_version(text: &str) -> Option<String> {
 }
 
 /// `VERSION_ID` of an `os-release` file, without quotes.
+#[cfg(any(not(windows), test))]
 fn os_release_version(text: &str) -> Option<String> {
     text.lines()
         .find_map(|line| line.strip_prefix("VERSION_ID="))
@@ -69,10 +79,116 @@ fn os_release_version(text: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Formats a Windows version as `major.minor.build[.ubr]`.
+#[cfg(any(windows, test))]
+fn format_windows_version(
+    major: u32,
+    minor: u32,
+    build: &str,
+    ubr: Option<u32>,
+) -> Option<String> {
+    let build = build.trim();
+    if build.is_empty() {
+        return None;
+    }
+    Some(match ubr {
+        Some(ubr) => format!("{major}.{minor}.{build}.{ubr}"),
+        None => format!("{major}.{minor}.{build}"),
+    })
+}
+
+#[cfg(windows)]
+fn wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Reads one registry value as its type and raw bytes.
+#[cfg(windows)]
+fn query_registry(key: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
+    let name = wide_null(name);
+    let (mut kind, mut size) = (0, 0);
+    // SAFETY: open key, terminated value name, and a size query with a null data pointer.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let mut data = vec![0_u8; size as usize];
+    // SAFETY: `data` holds room for the `size` bytes the call writes.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            data.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    data.truncate(size as usize);
+    Some((kind, data))
+}
+
+#[cfg(windows)]
+fn query_registry_dword(key: HKEY, name: &str) -> Option<u32> {
+    let (kind, data) = query_registry(key, name)?;
+    if kind != REG_DWORD || data.len() < std::mem::size_of::<u32>() {
+        return None;
+    }
+    Some(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+}
+
+#[cfg(windows)]
+fn query_registry_string(key: HKEY, name: &str) -> Option<String> {
+    let (kind, data) = query_registry(key, name)?;
+    if kind != REG_SZ {
+        return None;
+    }
+    let units: Vec<u16> = data
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// Reads the release from `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`.
+#[cfg(windows)]
+fn read_windows_version() -> Option<String> {
+    let path = wide_null("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: machine root, terminated subkey path and valid output handle pointer.
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+        return None;
+    }
+    let major = query_registry_dword(key, "CurrentMajorVersionNumber");
+    let minor = query_registry_dword(key, "CurrentMinorVersionNumber");
+    let build = query_registry_string(key, "CurrentBuildNumber")
+        .or_else(|| query_registry_dword(key, "CurrentBuildNumber").map(|value| value.to_string()));
+    let ubr = query_registry_dword(key, "UBR");
+    // SAFETY: the key was opened successfully and is no longer used.
+    unsafe {
+        RegCloseKey(key);
+    }
+    format_windows_version(major?, minor?, &build?, ubr)
+}
+
 fn read_version() -> String {
-    let found = if cfg!(windows) {
-        output_of("cmd", &["/C", "ver"]).and_then(|text| first_version(&text))
-    } else if cfg!(target_os = "macos") {
+    #[cfg(windows)]
+    let found = read_windows_version();
+    #[cfg(not(windows))]
+    let found = if cfg!(target_os = "macos") {
         output_of("sw_vers", &["-productVersion"]).map(|text| text.trim().to_owned())
     } else {
         std::fs::read_to_string("/etc/os-release")
@@ -197,6 +313,20 @@ mod tests {
         );
         assert_eq!(first_version("a..b 1..2").as_deref(), None);
         assert_eq!(first_version("").as_deref(), None);
+    }
+
+    #[test]
+    fn windows_version_is_formatted_with_optional_ubr() {
+        assert_eq!(
+            format_windows_version(10, 0, "19045", Some(6456)).as_deref(),
+            Some("10.0.19045.6456")
+        );
+        assert_eq!(
+            format_windows_version(10, 0, " 19045 ", None).as_deref(),
+            Some("10.0.19045")
+        );
+        assert_eq!(format_windows_version(10, 0, "   ", Some(1)), None);
+        assert_eq!(format_windows_version(10, 0, "", None), None);
     }
 
     #[test]

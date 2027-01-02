@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The `audio` commands: opening a sink the page writes its samples to. Opening needs the `audio`
 //! permission; the samples arrive as the body of `audio.write` and are only counted, never kept.
-use std::{future::Future, pin::Pin, sync::Arc, sync::Mutex};
+use std::{future::Future, pin::Pin, sync::Arc, sync::Mutex, time::Duration};
 
 use alef_core::session::BlockingExecutor;
 use alef_core::{
@@ -64,6 +64,9 @@ const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long the resource cleanup waits for each step (the fold, the forwarder, the publisher).
 const CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long `audio.close` waits for the playback ring to drain into the device.
+const PLAYBACK_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Awaits both tasks of an opened sink, then removes and drops the resource (the drain above
 /// already did its teardown work; its close would wait on the same `closing` lock).
@@ -257,7 +260,7 @@ pub(crate) fn register_on(
                         return Err(error);
                     }
                 };
-                json(&json!({ "sink": sink_id.0, "stream": stream_id.0 }))
+                json(&json!({ "sink": sink_id.0, "stream": stream_id.0, "rate": sink.rate() }))
             }
         })?;
     registry
@@ -318,6 +321,12 @@ pub(crate) fn register_on(
                 }
                 Ok(Ok(())) => {}
             }
+            // Let the device consume what was queued before the sink closes; never on teardown.
+            let drain_sink = sink.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                drain_sink.drain_output(PLAYBACK_DRAIN_TIMEOUT);
+            })
+            .await;
             // The drain above did the teardown work; drop the resource without closing it again
             // (its close would wait on the same `closing` lock).
             tear_down(&ctx, id).await;
@@ -407,6 +416,18 @@ mod tests {
 
     /// An audio backend that hands out one real sink and remembers it, so a test can install the
     /// write gate on the very sink the fold owns.
+    /// An audio backend whose sink reports a negotiated device rate.
+    #[derive(Debug)]
+    struct RatedAudio;
+
+    impl AudioBackend for RatedAudio {
+        fn open(&self) -> Result<crate::media::device::backend::AudioSink, AlefError> {
+            let sink = crate::media::device::backend::AudioSink::new();
+            sink.set_rate(48_000);
+            Ok(sink)
+        }
+    }
+
     #[derive(Debug, Default)]
     struct GatedAudio {
         created: Mutex<Option<crate::media::device::backend::AudioSink>>,
@@ -728,6 +749,25 @@ mod tests {
         tokio::time::timeout(WAIT, ctx.session.close())
             .await
             .expect("the session must close in time");
+    }
+
+    #[tokio::test]
+    async fn audio_open_reports_the_configured_rate() {
+        let (registry, ctx, _sink) = opened().await;
+        let reply = reply_of(&registry, &ctx, "audio.open", serde_json::Value::Null).await;
+        assert!(reply.get("rate").is_some());
+        assert!(reply["rate"].is_null());
+        let mut rated = Registry::default();
+        register(&mut rated, Arc::new(RatedAudio)).unwrap();
+        let rated_ctx = CallContext::new(session().await, permissions(true));
+        let reply = reply_of(&rated, &rated_ctx, "audio.open", serde_json::Value::Null).await;
+        assert_eq!(reply["rate"], 48_000);
+        tokio::time::timeout(WAIT, ctx.session.close())
+            .await
+            .expect("the session must close in time");
+        tokio::time::timeout(WAIT, rated_ctx.session.close())
+            .await
+            .expect("the rated session must close in time");
     }
 
     #[tokio::test]

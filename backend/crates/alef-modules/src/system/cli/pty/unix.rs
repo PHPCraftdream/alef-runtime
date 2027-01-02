@@ -121,6 +121,7 @@ impl Terminal {
     }
     pub(super) async fn write(&self, bytes: Bytes) -> Result<(), AlefError> {
         let mut offset = 0;
+        let mut delay = Duration::from_millis(5);
         while offset < bytes.len() {
             let count = {
                 let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,7 +136,10 @@ impl Terminal {
             };
             offset += count;
             if count == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(50));
+            } else {
+                delay = Duration::from_millis(5);
             }
         }
         Ok(())
@@ -158,12 +162,14 @@ impl Child {
         let child = child
             .downcast_mut::<std::process::Child>()
             .ok_or_else(|| error("portable-pty did not return a native Unix child"))?;
+        let mut delay = Duration::from_millis(5);
         loop {
             if let Some(status) = child.try_wait()? {
                 self.killer.disarm();
                 return Ok(status);
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(50));
         }
     }
 }

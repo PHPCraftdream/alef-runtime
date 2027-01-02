@@ -300,10 +300,24 @@ mod tests {
         }
         assert!(matches!(buffer.pop(), Some(super::OutputItem::End)));
     }
+
+    #[test]
+    fn poll_delay_doubles_up_to_fifty_milliseconds() {
+        let mut delay = Duration::from_millis(5);
+        for expected in [10, 20, 40, 50, 50] {
+            delay = super::next_poll_delay(delay);
+            assert_eq!(delay, Duration::from_millis(expected));
+        }
+    }
 }
 
 const READ_CHUNK: usize = 32 * 1024;
 const OUTPUT_LIMIT: usize = 256 * 1024;
+
+/// Doubles the idle poll delay up to 50ms.
+fn next_poll_delay(current: Duration) -> Duration {
+    (current * 2).min(Duration::from_millis(50))
+}
 
 /// How much the pump may read now. A running child is held back (backpressure) once the buffer
 /// is full; after it has exited, or when the page or the session is gone, ConPTY is drained
@@ -515,11 +529,19 @@ async fn open(
                 let drain = terminal.clone();
                 let pump = tokio::spawn(async move {
                     let mut buffer = vec![0; 32 * 1024];
+                    let mut poll_delay = Duration::from_millis(5);
                     loop {
                         match drain.0.read(&mut buffer) {
-                            Ok(Some(0)) | Err(_) => break,
-                            Ok(None) => tokio::time::sleep(Duration::from_millis(5)).await,
-                            Ok(Some(_)) => {}
+                            Ok(Some(0)) => {
+                                tokio::task::yield_now().await;
+                                break;
+                            }
+                            Err(_) => break,
+                            Ok(None) => {
+                                tokio::time::sleep(poll_delay).await;
+                                poll_delay = next_poll_delay(poll_delay);
+                            }
+                            Ok(Some(_)) => poll_delay = Duration::from_millis(5),
                         }
                     }
                 });
@@ -543,6 +565,7 @@ async fn open(
         let capture = buffer.clone();
         pumps.spawn(async move {
             let mut bytes = vec![0; READ_CHUNK];
+            let mut poll_delay = Duration::from_millis(5);
             loop {
                 let available = loop {
                     let held = capture.lock().unwrap_or_else(|e| e.into_inner()).length;
@@ -562,15 +585,22 @@ async fn open(
                     }
                 };
                 match read.0.read(&mut bytes[..available]) {
-                    Ok(Some(0)) => break,
+                    Ok(Some(0)) => {
+                        tokio::task::yield_now().await;
+                        break;
+                    }
                     Ok(Some(n)) => {
+                        poll_delay = Duration::from_millis(5);
                         if *capture_shutdown.borrow() || consumed.has_changed().is_err() {
                             continue;
                         }
                         capture.lock().unwrap_or_else(|e| e.into_inner()).push(&bytes[..n]);
                         changed_tx.send_replace(());
                     }
-                    Ok(None) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    Ok(None) => {
+                        tokio::time::sleep(poll_delay).await;
+                        poll_delay = next_poll_delay(poll_delay);
+                    }
                     Err(error) => {
                         read.0.abandon_output();
                         capture.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);

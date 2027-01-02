@@ -5,7 +5,7 @@
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Condvar, Mutex, OnceLock,
     },
     time::Duration,
@@ -19,7 +19,8 @@ use nokhwa::utils::{
 use nokhwa::{Camera, NokhwaError};
 
 use super::convert::{
-    rgba_from_bgr, rgba_from_gray, rgba_from_nv12, rgba_from_rgb, rgba_from_yuyv,
+    rgba_from_bgr_into, rgba_from_gray_into, rgba_from_nv12_into, rgba_from_rgb_into,
+    rgba_from_yuyv_into,
 };
 use crate::media::{
     device::queue::{unix_ms, CameraFrame},
@@ -35,6 +36,8 @@ const REQUEST_HEIGHT: u32 = 720;
 const ID_PREFIX: &str = "system-";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(1);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVICE_QUEUE: usize = 8;
 const CONVERTIBLE: [FrameFormat; 5] = [
     FrameFormat::RAWRGB,
@@ -45,6 +48,16 @@ const CONVERTIBLE: [FrameFormat; 5] = [
 ];
 static CAMERA_BUSY: AtomicBool = AtomicBool::new(false);
 static CAMERA_SERVICE: OnceLock<Result<CameraService, AlefError>> = OnceLock::new();
+static LEASE_RELEASED: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static CAMERA_LIST_CACHE: OnceLock<Mutex<Option<Vec<CameraInfo>>>> = OnceLock::new();
+
+fn lease_released() -> &'static (Mutex<bool>, Condvar) {
+    LEASE_RELEASED.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+fn list_cache() -> &'static Mutex<Option<Vec<CameraInfo>>> {
+    CAMERA_LIST_CACHE.get_or_init(|| Mutex::new(None))
+}
 
 type OpenResult = Result<(u32, u32, f64), AlefError>;
 enum Request {
@@ -82,16 +95,22 @@ pub struct SystemCamera;
 impl CameraBackend for SystemCamera {
     fn list(&self) -> Result<Vec<CameraInfo>, AlefError> {
         if CAMERA_BUSY.load(Ordering::Acquire) {
-            return Err(busy());
+            let cached = list_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            return cached.ok_or_else(busy);
         }
         let (reply, receipt) = mpsc::sync_channel(1);
         service()?
             .sender
             .try_send(Request::List(reply))
             .map_err(|_| busy())?;
-        receipt
+        let list = receipt
             .recv_timeout(OPEN_TIMEOUT)
-            .map_err(|_| service_timeout())?
+            .map_err(|_| service_timeout())??;
+        *list_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(list.clone());
+        Ok(list)
     }
 
     fn open(&self, id: &str, fps: f64) -> Result<Arc<DeviceStream<CameraFrame>>, AlefError> {
@@ -99,7 +118,7 @@ impl CameraBackend for SystemCamera {
         if !fps.is_finite() || !(1.0..=120.0).contains(&fps) {
             return Err(invalid("fps must be a number between 1 and 120".to_owned()));
         }
-        let lease = CameraLease::acquire()?;
+        let lease = CameraLease::acquire_wait(CLOSE_RELEASE_TIMEOUT)?;
         let service = match service() {
             Ok(service) => service,
             Err(error) => {
@@ -133,31 +152,40 @@ impl CameraBackend for SystemCamera {
             crate::media::virtuals::FRAME_QUEUE,
             interval,
             move || cleanup.stop(),
-            move |seq, queue| match consumer.pop(wait) {
-                Pop::Frame(slot) => CameraFrame {
-                    width: slot.width,
-                    height: slot.height,
-                    seq,
-                    timestamp_ms: slot.captured_ms,
-                    dropped: queue.drops(),
-                    payload: Bytes::from(slot.payload),
-                },
-                Pop::Stopped => {
-                    queue.close();
-                    terminal_frame(width, height, seq, queue.drops())
-                }
-                Pop::Failed(error) => {
-                    queue.fail(error);
-                    terminal_frame(width, height, seq, queue.drops())
-                }
-                Pop::TimedOut => {
-                    eprintln!("ALEF_MEDIA_CAMERA_STUCK");
-                    consumer.stop();
-                    queue.fail(AlefError::new(
-                        ErrorCode::NotAvailable,
-                        "camera frame timed out",
-                    ));
-                    terminal_frame(width, height, seq, queue.drops())
+            move |seq, queue| {
+                let wait = if seq == 0 { FIRST_FRAME_TIMEOUT } else { wait };
+                match consumer.pop(wait) {
+                    Pop::Frame(slot) => {
+                        let evicted = consumer.take_evicted();
+                        if evicted > 0 {
+                            queue.add_drops(evicted);
+                        }
+                        CameraFrame {
+                            width: slot.width,
+                            height: slot.height,
+                            seq,
+                            timestamp_ms: slot.captured_ms,
+                            dropped: queue.drops(),
+                            payload: Bytes::from(slot.payload),
+                        }
+                    }
+                    Pop::Stopped => {
+                        queue.close();
+                        terminal_frame(width, height, seq, queue.drops())
+                    }
+                    Pop::Failed(error) => {
+                        queue.fail(error);
+                        terminal_frame(width, height, seq, queue.drops())
+                    }
+                    Pop::TimedOut => {
+                        eprintln!("ALEF_MEDIA_CAMERA_STUCK");
+                        consumer.stop();
+                        queue.fail(AlefError::new(
+                            ErrorCode::NotAvailable,
+                            "camera frame timed out",
+                        ));
+                        terminal_frame(width, height, seq, queue.drops())
+                    }
                 }
             },
         )
@@ -166,16 +194,42 @@ impl CameraBackend for SystemCamera {
 
 struct CameraLease;
 impl CameraLease {
-    fn acquire() -> Result<Self, AlefError> {
-        CAMERA_BUSY
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| busy())
+    /// Takes the lease immediately or waits up to `timeout` for the holder to release it.
+    fn acquire_wait(timeout: Duration) -> Result<Self, AlefError> {
+        let take = || {
+            CAMERA_BUSY
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        };
+        if take() {
+            return Ok(Self);
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let (lock, released) = lease_released();
+        let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            *flag = false;
+            if take() {
+                return Ok(Self);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(busy());
+            }
+            let (next, _) = released
+                .wait_timeout(flag, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            flag = next;
+        }
     }
 }
 impl Drop for CameraLease {
     fn drop(&mut self) {
         CAMERA_BUSY.store(false, Ordering::Release);
+        let (lock, released) = lease_released();
+        let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *flag = true;
+        released.notify_all();
     }
 }
 fn busy() -> AlefError {
@@ -295,6 +349,7 @@ struct Shared {
     closed: AtomicBool,
     stop: AtomicBool,
     failure: Mutex<Option<AlefError>>,
+    evicted: AtomicU64,
 }
 impl Shared {
     fn new() -> Self {
@@ -304,6 +359,7 @@ impl Shared {
             closed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             failure: Mutex::new(None),
+            evicted: AtomicU64::new(0),
         }
     }
     fn is_stopped(&self) -> bool {
@@ -317,10 +373,14 @@ impl Shared {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if slots.len() >= crate::media::virtuals::FRAME_QUEUE {
             slots.pop_front();
+            self.evicted.fetch_add(1, Ordering::Relaxed);
         }
         slots.push_back(slot);
         drop(slots);
         self.available.notify_one();
+    }
+    fn take_evicted(&self) -> u64 {
+        self.evicted.swap(0, Ordering::AcqRel)
     }
     fn fail(&self, error: AlefError) {
         *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
@@ -365,22 +425,31 @@ impl Shared {
 }
 fn capture(camera: &mut Camera, shared: &Shared) {
     // Native frame calls pace capture; do not sleep after a successful read.
+    let mut payload = Vec::new();
     while !shared.is_stopped() {
         match camera.frame() {
             Ok(frame) => {
+                if shared.is_stopped() {
+                    break;
+                }
                 let width = frame.resolution().width();
                 let height = frame.resolution().height();
-                match rgba(frame.source_frame_format(), frame.buffer(), width, height) {
-                    Some(payload) => shared.push(Slot {
+                if rgba_into(
+                    frame.source_frame_format(),
+                    frame.buffer(),
+                    width,
+                    height,
+                    &mut payload,
+                ) {
+                    shared.push(Slot {
                         width,
                         height,
-                        payload,
+                        payload: std::mem::take(&mut payload),
                         captured_ms: unix_ms(),
-                    }),
-                    None => {
-                        shared.fail(open_unavailable());
-                        break;
-                    }
+                    });
+                } else {
+                    shared.fail(open_unavailable());
+                    break;
                 }
             }
             Err(_) => {
@@ -465,14 +534,20 @@ fn frame_pixel(format: FrameFormat) -> Option<PixelFormat> {
         _ => return None,
     })
 }
-fn rgba(format: FrameFormat, data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+fn rgba_into(
+    format: FrameFormat,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) -> bool {
     match format {
-        FrameFormat::RAWRGB => rgba_from_rgb(data, width, height),
-        FrameFormat::RAWBGR => rgba_from_bgr(data, width, height),
-        FrameFormat::YUYV => rgba_from_yuyv(data, width, height),
-        FrameFormat::NV12 => rgba_from_nv12(data, width, height),
-        FrameFormat::GRAY => rgba_from_gray(data, width, height),
-        _ => None,
+        FrameFormat::RAWRGB => rgba_from_rgb_into(data, width, height, out),
+        FrameFormat::RAWBGR => rgba_from_bgr_into(data, width, height, out),
+        FrameFormat::YUYV => rgba_from_yuyv_into(data, width, height, out),
+        FrameFormat::NV12 => rgba_from_nv12_into(data, width, height, out),
+        FrameFormat::GRAY => rgba_from_gray_into(data, width, height, out),
+        _ => false,
     }
 }
 fn terminal_frame(width: u32, height: u32, seq: u64, dropped: u64) -> CameraFrame {
@@ -527,6 +602,67 @@ fn list_error() -> AlefError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static LEASE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn shared_push_counts_evictions_into_take_evicted() {
+        let shared = Shared::new();
+        for i in 0..(crate::media::virtuals::FRAME_QUEUE + 2) {
+            shared.push(Slot {
+                width: 1,
+                height: 1,
+                payload: vec![i as u8; 4],
+                captured_ms: 0,
+            });
+        }
+        assert_eq!(shared.take_evicted(), 2);
+        assert_eq!(shared.take_evicted(), 0);
+    }
+
+    #[test]
+    fn camera_lease_acquire_wait_unblocks_when_dropped() {
+        let _serial = LEASE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lease = CameraLease::acquire_wait(Duration::ZERO).expect("the lease must be free");
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let acquired = CameraLease::acquire_wait(Duration::from_secs(2));
+            let _ = tx.send(acquired.is_ok());
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        drop(lease);
+        let ok = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the waiter must wake on release");
+        worker.join().expect("the waiter must not panic");
+        assert!(ok);
+    }
+
+    #[test]
+    fn camera_list_cache_is_returned_while_busy() {
+        let _serial = LEASE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = vec![CameraInfo {
+            id: "system-0".to_owned(),
+            label: "cached".to_owned(),
+            width: 640,
+            height: 480,
+            fps: 30.0,
+        }];
+        *list_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(cached.clone());
+        let lease = CameraLease::acquire_wait(Duration::ZERO).expect("the lease must be free");
+        assert!(CAMERA_BUSY.load(Ordering::Acquire));
+        let listed = SystemCamera
+            .list()
+            .expect("the cached list must be returned while busy");
+        assert_eq!(listed, cached);
+        drop(lease);
+        *list_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[test]
+    fn first_frame_timeout_is_five_seconds() {
+        assert!(FIRST_FRAME_TIMEOUT >= Duration::from_secs(5));
+    }
+
     #[test]
     fn fixed_error_mappings_are_stable() {
         #[cfg(target_os = "macos")]
