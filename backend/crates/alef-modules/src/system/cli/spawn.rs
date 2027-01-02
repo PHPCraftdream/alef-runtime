@@ -73,23 +73,46 @@ fn closed(message: String) -> AlefError {
 }
 
 /// Whether the name of an environment variable may not be given: the ones that steer how a program
-/// is found and started, and the dynamic linkers' own.
+/// is found and started, the shells' own hooks, and the dynamic linkers' and CoreCLR's.
 fn refused_env(name: &str) -> bool {
-    let path_like = ["PATH", "PATHEXT", "COMSPEC"].iter().any(|banned| {
+    let exact = [
+        "PATH",
+        "PATHEXT",
+        "COMSPEC",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "BASH_ENV",
+        "ENV",
+        "DOTNET_STARTUP_HOOKS",
+    ];
+    let prefixes = ["LD_", "DYLD_", "BASH_FUNC_", "COR_", "CORECLR_"];
+    let equals = |banned: &str| {
         if cfg!(windows) {
-            banned.eq_ignore_ascii_case(name)
+            name.len() == banned.len() && name.as_bytes().eq_ignore_ascii_case(banned.as_bytes())
         } else {
-            *banned == name
+            name == banned
         }
-    });
-    path_like || name.starts_with("LD_") || name.starts_with("DYLD_")
+    };
+    let starts_with = |prefix: &str| {
+        if cfg!(windows) {
+            name.len() >= prefix.len()
+                && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        } else {
+            name.starts_with(prefix)
+        }
+    };
+    exact.iter().any(|banned| equals(banned)) || prefixes.iter().any(|prefix| starts_with(prefix))
 }
 
 /// The pairs the page may add to the environment of a child: none of the refused ones, unless the
-/// right is `*`.
+/// right is `*`, and none at all with a shell unless the right is `*`. The `env` denylist is not a
+/// security boundary on its own; it only keeps the obvious ways to steer what a program runs and
+/// finds out of the hands of a page without `*`.
 pub(crate) fn check_env(
     env: Option<Vec<(String, String)>>,
     wildcard: bool,
+    shell: bool,
 ) -> Result<Vec<(String, String)>, AlefError> {
     let env = env.unwrap_or_default();
     if env
@@ -99,6 +122,12 @@ pub(crate) fn check_env(
         return Err(AlefError::new(
             ErrorCode::InvalidArgument,
             "malformed environment pair",
+        ));
+    }
+    if !wildcard && shell && !env.is_empty() {
+        return Err(AlefError::new(
+            ErrorCode::InvalidArgument,
+            "environment variables with a shell need permissions.cli.exec: [*]",
         ));
     }
     if !wildcard {
@@ -425,16 +454,53 @@ mod tests {
     }
 
     #[test]
+    fn the_shell_and_runtime_hooks_are_refused() {
+        for name in [
+            "BASH_FUNC_git%%",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "PS4",
+            "BASH_ENV",
+            "ENV",
+            "COR_ENABLE_PROFILING",
+            "COR_PROFILER_PATH",
+            "CORECLR_ENABLE_PROFILING",
+            "DOTNET_STARTUP_HOOKS",
+        ] {
+            assert!(refused_env(name), "{name}");
+        }
+        assert_eq!(refused_env("cor_enable_profiling"), cfg!(windows));
+        assert_eq!(refused_env("bash_func_git%%"), cfg!(windows));
+        assert!(!refused_env("ALEF_X"));
+        assert!(!refused_env("MY_LD_X"));
+    }
+
+    #[test]
     fn a_refused_pair_is_an_error_naming_the_variable() {
-        let error = check_env(Some(vec![("PATH".to_owned(), "x".to_owned())]), false).unwrap_err();
+        let error = check_env(
+            Some(vec![("PATH".to_owned(), "x".to_owned())]),
+            false,
+            false,
+        )
+        .unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         assert!(error.message.contains("PATH"));
-        assert!(check_env(Some(vec![("PATH".to_owned(), "x".to_owned())]), true).is_ok());
-        assert!(check_env(None, false).unwrap().is_empty());
+        assert!(check_env(Some(vec![("PATH".to_owned(), "x".to_owned())]), true, false).is_ok());
+        assert!(check_env(None, false, false).unwrap().is_empty());
         for (name, value) in [("", "x"), ("A=B", "x"), ("A\0", "x"), ("A", "x\0y")] {
             let pair = Some(vec![(name.to_owned(), value.to_owned())]);
-            let error = check_env(pair, true).unwrap_err();
+            let error = check_env(pair, true, false).unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidArgument, "{name:?}={value:?}");
         }
+    }
+
+    #[test]
+    fn a_shell_without_the_right_star_refuses_any_environment() {
+        let pair = Some(vec![("FOO".to_owned(), "bar".to_owned())]);
+        let error = check_env(pair, false, true).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(check_env(None, false, true).unwrap().is_empty());
+        assert!(check_env(Some(Vec::new()), false, true).unwrap().is_empty());
+        assert!(check_env(Some(vec![("FOO".to_owned(), "bar".to_owned())]), true, true).is_ok());
     }
 }

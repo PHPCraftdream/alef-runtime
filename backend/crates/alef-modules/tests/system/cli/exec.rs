@@ -342,6 +342,87 @@ async fn an_env_pair_named_path_is_refused_unless_the_right_is_star() {
 }
 
 #[tokio::test]
+async fn an_env_pair_under_a_shell_needs_the_right_star() {
+    // Without `*`, a shell cannot carry any environment variable at all.
+    let fixture = app(&["node", "cmd.exe", "sh"]).await;
+    let error = fixture
+        .call(
+            "cli.exec",
+            json!({
+                "commandLine": "node -v",
+                "shell": true,
+                "env": [["FOO", "bar"]]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+
+    // Without `*`, a shell without an environment still runs.
+    let reply = fixture
+        .call("cli.exec", json!({"commandLine": "node -v", "shell": true}))
+        .await
+        .unwrap();
+    assert_eq!(reply["code"], 0);
+
+    // With `*`, the shell may carry an environment.
+    let fixture = app(&["*"]).await;
+    let reply = fixture
+        .call(
+            "cli.exec",
+            json!({
+                "commandLine": "echo alef-cli-ok",
+                "shell": true,
+                "env": [["FOO", "bar"]]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["code"], 0);
+}
+
+#[tokio::test]
+async fn the_shell_and_runtime_env_hooks_are_refused_without_the_right_star() {
+    let fixture = app(&["node"]).await;
+    for name in [
+        "BASH_FUNC_git%%",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "BASH_ENV",
+        "ENV",
+        "COR_ENABLE_PROFILING",
+        "COR_PROFILER_PATH",
+        "CORECLR_ENABLE_PROFILING",
+        "DOTNET_STARTUP_HOOKS",
+    ] {
+        let error = fixture
+            .call(
+                "cli.exec",
+                json!({
+                    "commandLine": "node -v",
+                    "env": [[name, "x"]]
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{name}");
+        assert!(error.message.contains(name), "{name}: {}", error.message);
+    }
+    let reply = fixture
+        .call(
+            "cli.exec",
+            json!({
+                "commandLine": r#"node -e "process.stdout.write(process.env.ALEF_SAFE)""#,
+                "env": [["ALEF_SAFE", "ok"]]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["stdout"], "ok");
+}
+
+#[tokio::test]
 async fn an_unlisted_env_pair_still_reaches_the_child() {
     let fixture = app(&["node"]).await;
     let reply = fixture
@@ -355,6 +436,37 @@ async fn an_unlisted_env_pair_still_reaches_the_child() {
         .await
         .expect("the run works");
     assert_eq!(reply["stdout"], "marker");
+}
+
+#[tokio::test]
+async fn an_empty_quoted_argument_reaches_the_program() {
+    let fixture = app(&["node"]).await;
+    let reply = exec(
+        &fixture,
+        r#"node -e "process.stdout.write(JSON.stringify(process.argv.slice(1)))" a "" b"#,
+    )
+    .await;
+    assert_eq!(reply["code"], 0);
+    let args: serde_json::Value = serde_json::from_str(reply["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(args, json!(["a", "", "b"]));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn shell_line_starting_and_ending_with_quotes_survives_cmd() {
+    let fixture = app(&["*"]).await;
+    let reply = fixture
+        .call(
+            "cli.exec",
+            json!({
+                "commandLine": r#""node" -e "console.log('ok')""#,
+                "shell": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["code"], 0);
+    assert_eq!(reply["stdout"].as_str().unwrap().trim(), "ok");
 }
 
 /// cmd.exe looks in the working folder first; a program planted there by the application itself
